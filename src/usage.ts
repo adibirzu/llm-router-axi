@@ -158,13 +158,8 @@ function resolvePool(
   }
 
   if (providerName === "agy") {
-    const agy = policy.pools.agy;
-    if (declared === "gemini" || agy.gemini.includes(declared)) {
-      return poolFromWindows(agy.gemini, "gemini");
-    }
-    if (declared === "nonGemini" || declared === "claude_gpt" || agy.nonGemini.includes(declared)) {
-      return poolFromWindows(agy.nonGemini, "nonGemini");
-    }
+    const pool = agyPool(policy, declared);
+    if (pool) return poolFromWindows(policy.pools.agy[pool], pool);
   }
   if (providerName === "cursor") {
     const cursor = policy.pools.cursor;
@@ -319,10 +314,52 @@ function isOpencodeGoCandidate(policy: Policy, candidate: Candidate): boolean {
 }
 
 /**
- * Every pool name and window id the policy declares for a provider. A
- * candidate that declares no pool may draw on any of them.
+ * Whose models each agy pool serves. The two pool keys are fixed by the
+ * policy schema, but the window ids under them are whatever telemetry calls
+ * them, so the vendors hang on the key and never on how a window is spelled.
  */
-export function providerPoolNames(policy: Policy, provider: string): string[] {
+const AGY_POOL_VENDORS = {
+  gemini: ["gemini"],
+  nonGemini: ["claude", "codex"],
+} as const;
+
+type AgyPool = keyof typeof AGY_POOL_VENDORS;
+
+/** The agy pool a declared pool name, legacy alias, or window id belongs to. */
+function agyPool(policy: Policy, declared: string): AgyPool | undefined {
+  const agy = policy.pools.agy;
+  if (declared === "gemini" || agy.gemini.includes(declared)) return "gemini";
+  if (declared === "nonGemini" || declared === "claude_gpt" || agy.nonGemini.includes(declared)) {
+    return "nonGemini";
+  }
+  return undefined;
+}
+
+/**
+ * The names that say whose model a candidate may run, as evidence for vendor
+ * families when its model id names no vendor. An agy candidate gives the
+ * vendors of its pool; one with no pool, or a pool that cannot be placed, is
+ * priced provider-wide and gives every vendor agy serves. Any other provider
+ * gives the pool and window names it draws on, or, with none, every name the
+ * policy declares for it.
+ */
+export function poolEvidence(
+  policy: Policy,
+  candidate: Candidate,
+  profile?: EngineProfile,
+): string[] {
+  const provider = profile?.provider ?? candidate.provider;
+  if (provider === "agy") {
+    const pool = candidate.pool ? agyPool(policy, candidate.pool) : undefined;
+    return pool ? [...AGY_POOL_VENDORS[pool]] : Object.values(AGY_POOL_VENDORS).flat();
+  }
+  const drawn = [
+    candidate.pool,
+    profile?.poolLabel,
+    profile?.quotaWindow,
+    ...(profile?.poolWindows ?? []),
+  ].filter((item): item is string => typeof item === "string");
+  if (drawn.length > 0) return drawn;
   const declared = Object.entries(policy.pools).find(([name]) => name === provider)?.[1];
   return Object.values(declared ?? {})
     .flat()

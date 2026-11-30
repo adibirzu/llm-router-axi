@@ -89,8 +89,10 @@ llm-router-axi explain --seat critic --exclude-family claude
   `NO_ELIGIBLE_CANDIDATE`.
 - **Unmetered local.** A candidate with `provider: "local"` (harness
   `opencode` or `local`) needs no quota telemetry and has no quota window to
-  expire. It is skipped only by a cooldown or a full llama.cpp slot pool. Its
-  model id may not carry a metered prefix such as `opencode-go/`.
+  expire. It is skipped only by a cooldown or a full llama.cpp slot pool. It
+  must name its model, with no prefix or a local-gateway one (`local/`,
+  `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), and the name may not be a
+  cloud vendor's (`claude-`, `gpt-`, `gemini-`, `grok-`).
 - **xhigh loop guard.** `lead`, `worker`, and `critic` step an `xhigh` effort
   down to `high` and refuse an xhigh model. `--allow-xhigh` or policy
   `routing.allowXhighInLoops: true` lifts the guard for a benchmark run.
@@ -122,10 +124,14 @@ yourself. Codex plugins are disabled by `--disable plugins`; a server listed
 under `mcp_servers` in the Codex config still loads unless you name it in
 `--mcp-servers`.
 
-The `--flags` line cannot say whether zero MCP is guaranteed. `--json` can:
-`mcp.enforced` is `true` for claude, `true` for codex once servers are named,
-and `false` for opencode and every other harness, where zero MCP rests on the
-harness's own configuration.
+The `--flags` line cannot say whether zero MCP is guaranteed. `--json` can.
+`mcp.enforced` is `true` only for claude, whose flag shuts out every server;
+naming servers never makes codex `enforced`. `mcp.coverage` says what the
+flags do cover: `complete` (claude), `named` (codex with `--mcp-servers`),
+`plugins-only` (codex without), or `none` (opencode, any other harness, and
+`project` mode). One caveat for claude: an enterprise `managed-mcp.json` keeps
+exclusive control over MCP servers and loads its own regardless of launch
+flags.
 
 ## Commands
 

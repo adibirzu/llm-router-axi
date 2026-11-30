@@ -81,8 +81,10 @@ harness names from the candidate enum, without repeats. On a route for that
 project, a candidate on a fenced harness is refused before pricing with
 `harness <h> is excluded for project <p>` and keeps its chain rank in
 `explain`. The fence is the first gate: a fenced candidate never has its
-profile resolved, so one that would fail to resolve cannot abort the route
-ahead of an eligible candidate. The fence applies to whichever chain the route uses: a kind lane,
+profile resolved or its telemetry read, so one that would fail to resolve,
+or whose telemetry row is malformed, cannot abort the route ahead of an
+eligible candidate. Under `preferExpiring` it ranks as a candidate with no
+future reset. The fence applies to whichever chain the route uses: a kind lane,
 a seat lane, or the project's own `candidateGroup` / `candidates`. The chain
 keeps its order and loses only the fenced entries, so each seat keeps its own
 doctrine. It composes with `--exclude-family`, and a chain left with no
@@ -228,12 +230,25 @@ harness is `opencode` (opencode as the client) or `local`. Any other native
 harness paired with it is refused as before with
 `native harness <h> requires provider <p>`.
 
-Because the provider is never priced, its model id may not name a metered
-route. A model that starts with `opencode-go/`, `opencode/`, `anthropic/`,
-`openai/`, `google/`, `xai/`, `cursor/`, `claude/`, `codex/`, or `agy/` is
-refused with `provider local cannot run a metered model (<prefix> prefix)`.
-Otherwise a Go model declared as local would route as free with the Go quota
-at zero. `policy validate`, `route`, and `select` share the check.
+Because the provider is never priced, a local candidate must prove its model
+is local. The rule is positive, not a list of known cloud routes, and
+`policy validate`, `route`, and `select` share it:
+
+- **A model id is required.** An omitted or blank one is refused with
+  `provider local requires a model id`: with no `--model`, the harness would
+  launch on whatever default it is configured with, which may be a cloud one.
+- **At most one prefix, and only a local gateway.** `local/`, `litellm/`,
+  `vllm/`, `ollama/`, and `lmstudio/` are accepted. Any other prefix
+  (`openrouter/`, `opencode-go/`, `openai/`, ...) and any second prefix
+  (`litellm/openai/...`) is refused with
+  `provider local cannot run a metered model (<prefix>/ prefix)`.
+- **Not a cloud vendor's name.** A name that starts with `claude-`, `gpt-`,
+  `gemini-`, or `grok-`, bare or behind a local prefix, is refused with
+  `provider local cannot run a metered model (<family> family)`.
+
+Plain aliases such as `adi-qwen3.8-flash-next` or `gemma4` pass. Without the
+rule a Go model declared as local would route as free with the Go quota at
+zero.
 
 - It has no telemetry row and no pool. The router never prices it, so missing,
   stale, or undated usage telemetry does not hold it back, and it has no quota
@@ -288,13 +303,22 @@ is `gemini`, and `agy` running `claude-opus-5-5-high` or `agy/opus-5-5-high`
 is `gemini` and `claude`.
 
 When the model id names no vendor (it is omitted, unrecognised, or only a
-harness prefix), the candidate counts as every vendor its pools can serve.
-The pools are the one it resolved to, read from the pool name and its window
-ids, or, for a candidate with no pool that is priced provider-wide, every
-pool the policy declares for its provider. So an `agy` candidate on the
-`claude_gpt_*` pool with no recognisable model is `gemini`, `claude`, and
-`codex`, and so is an `agy` candidate that declares neither model nor pool. A
-recognised model vendor is the only thing that narrows this.
+harness prefix), the candidate counts as every vendor its pool can serve.
+
+For `agy` that comes from the pool's identity, never from how its windows are
+spelled. The two pool keys are fixed by the schema: `gemini` serves `gemini`,
+and `nonGemini` serves `claude` and `codex`. A candidate's `pool` is placed
+by name, by the legacy `claude_gpt` alias, or by membership in
+`pools.agy.gemini` / `pools.agy.nonGemini`, so renaming the window ids to
+anything at all changes nothing. An `agy` candidate with no pool is priced
+provider-wide, and one whose pool cannot be placed is unknown; both count as
+every vendor `agy` serves. So a model-less `agy` candidate on `nonGemini`,
+and one that declares neither model nor pool, are `gemini`, `claude`, and
+`codex`.
+
+For any other provider the evidence is the pool and window names the
+candidate draws on, or, with none, every name the policy declares for that
+provider. A recognised model vendor is the only thing that narrows a pool.
 
 `--exclude-family <vendor[,vendor]>` on `route` and `explain` takes family
 names or aliases, and an unknown name is a usage error. A candidate in any
@@ -429,28 +453,44 @@ CLI's zero-MCP launch flags:
 
 With `--flags` the harness flags follow the fm-spawn flags on the same line,
 and nothing else is printed. With `--json` or TOON the decision carries
-`mcp{mode, enforced, harnessFlags[], note?}`, which keeps the two sets apart.
+`mcp{mode, enforced, coverage, harnessFlags[], note?}`, which keeps the two sets apart.
 The harness flags are not fm-spawn flags: `fm-spawn` reads an unknown flag as
 a positional argument, so a caller feeding it uses `--mcp-mode project` or
 passes `mcp.harnessFlags` to the harness itself. `explain` emits no launch
 flags and does not accept either flag.
 
-`enforced` says whether the emitted flags account for every MCP server the
-caller knows of. A caller that needs zero MCP reads it from `--json`; the
-`--flags` line cannot carry it.
+Two fields say how far the flags go. A caller that needs zero MCP reads them
+from `--json`; the `--flags` line cannot carry them.
 
-| Harness | `enforced` in `none` |
-|---|---|
-| `claude` | `true`: the strict flag shuts out every server |
-| `codex` | `true` once `--mcp-servers` names servers, `false` with none named |
-| `opencode` | `false`: zero MCP rests on its own config |
-| any other | `false`: no flag is verified |
-| any, in `project` mode | `false`: zero MCP was not asked for |
+- `enforced` is `true` only when the harness CLI itself guarantees zero MCP
+  servers from the emitted flags. It is a guarantee, so naming servers never
+  turns it on: the router cannot see which other servers a harness has
+  configured.
+- `coverage` says what the flags do switch off: `complete` (every server),
+  `named` (plugins plus the servers named in `--mcp-servers`), `plugins-only`
+  (plugin-provided servers and nothing else), or `none` (nothing; the
+  harness's own configuration decides).
+
+| Launch | `enforced` | `coverage` |
+|---|---|---|
+| `claude`, `none` | `true` | `complete` |
+| `codex`, `none`, `--mcp-servers` named | `false` | `named` |
+| `codex`, `none`, none named | `false` | `plugins-only` |
+| `opencode`, `none` | `false` | `none` |
+| any other harness, `none` | `false` | `none` |
+| any harness, `project` | `false` | `none` |
 
 For codex, `--disable plugins` covers plugin-provided servers. A server under
 `mcp_servers` in the Codex config still loads unless it is named in
-`--mcp-servers`. The router cannot read that config, so `enforced: true`
-covers the named servers only, and the `note` says so.
+`--mcp-servers`, and one that is not named still loads either way, which is
+why codex is never `enforced`. The `note` says so.
+
+For claude, `complete` holds for user, project, local, and plugin servers.
+An enterprise `managed-mcp.json` is the exception: it keeps exclusive control
+over MCP servers, so where an organization deploys one, Claude Code loads the
+servers it declares whatever the launch flags say (checked against claude
+2.1.332, whose own messages read "has exclusive control over MCP servers").
+The router cannot see that file; the claude plan's `note` carries the caveat.
 
 `--mcp-servers` takes plain identifiers only, is refused outside `none` mode,
 and never echoes a refused value. It is honoured or refused, never dropped:

@@ -269,11 +269,14 @@ describe("a metered model on the local provider", () => {
     expect(text).toContain("/projects/fenced/candidates/0");
   });
 
-  it("leaves a plain or vendor-neutral local model id valid", () => {
+  it("leaves a plain alias and an explicit local-gateway prefix valid", () => {
     expect(validatePolicy(localPolicy([
       LOCAL,
-      { harness: "opencode", provider: "local", model: "qwen/qwen3.8-flash" },
-      { harness: "local", provider: "local" },
+      { harness: "local", provider: "local", model: "gemma4" },
+      { harness: "opencode", provider: "local", model: "adi-glm53-flash-exl3" },
+      ...["local/", "litellm/", "vllm/", "ollama/", "lmstudio/"].map((prefix) => ({
+        harness: "opencode", provider: "local", model: `${prefix}qwen3.8-flash`,
+      })),
     ]))).toMatchObject({ ok: true });
   });
 
@@ -312,5 +315,67 @@ describe("a metered model on the local provider", () => {
     const result = await run(["select", input, "--now", NOW]);
     expect(result.exitCode).toBe(2);
     expect(result.output).toContain("provider local cannot run a metered model");
+  });
+});
+
+describe("positive local-model identity", () => {
+  const REFUSED: Array<[string, Json, string]> = [
+    ["an aggregator prefix", { harness: "opencode", provider: "local", model: "openrouter/openai/gpt-5" },
+      "provider local cannot run a metered model (openrouter/ prefix)"],
+    ["an unlisted prefix", { harness: "opencode", provider: "local", model: "qwen/qwen3.8-flash" },
+      "provider local cannot run a metered model (qwen/ prefix)"],
+    ["an omitted model", { harness: "opencode", provider: "local" },
+      "provider local requires a model id"],
+    ["an omitted model on the local harness", { harness: "local", provider: "local" },
+      "provider local requires a model id"],
+    ["a cloud model family", { harness: "opencode", provider: "local", model: "claude-opus-5-5" },
+      "provider local cannot run a metered model (claude- family)"],
+    ["a cloud model family behind a local prefix",
+      { harness: "opencode", provider: "local", model: "litellm/gpt-6.2-sol" },
+      "provider local cannot run a metered model (gpt- family)"],
+    ["a gemini model", { harness: "local", provider: "local", model: "Gemini-4-neon-high" },
+      "provider local cannot run a metered model (gemini- family)"],
+    ["a grok model", { harness: "local", provider: "local", model: "grok-5" },
+      "provider local cannot run a metered model (grok- family)"],
+  ];
+
+  it.each(REFUSED)("policy validate refuses %s", (_label, candidate, message) => {
+    const result = validatePolicy(localPolicy([candidate]));
+    expect(result.ok).toBe(false);
+    const text = JSON.stringify(result);
+    expect(text).toContain("/kinds/ship/medium/candidates/0");
+    expect(text).toContain(message);
+  });
+
+  it.each(REFUSED)("route refuses %s with exit 2", async (_label, candidate, message) => {
+    sandbox.writePolicy(localPolicy([candidate]));
+    const result = await run(["route", ...SHIP, "--flags"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain(message);
+    expect(result.output).not.toContain("--harness");
+  });
+
+  it.each(REFUSED)("select refuses %s with exit 2", async (_label, candidate, message) => {
+    const result = await run(["select", JSON.stringify([candidate]), "--now", NOW]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain(message);
+  });
+
+  it.each(REFUSED)("a profile cannot be built from %s", (_label, candidate, message) => {
+    const resolved = candidateToProfile(
+      cloneDefault() as unknown as Policy,
+      candidate as unknown as Parameters<typeof candidateToProfile>[1],
+      "medium",
+      { available: false, reason: "none" },
+    );
+    expect(resolved).toEqual({ error: message });
+  });
+
+  it("refuses a blank model in select, where the schema is not in front", async () => {
+    const result = await run([
+      "select", '[{"harness":"local","provider":"local","model":" "}]', "--now", NOW,
+    ]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("provider local requires a model id");
   });
 });

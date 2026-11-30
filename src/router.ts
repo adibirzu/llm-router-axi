@@ -29,7 +29,7 @@ import {
   candidatePoolName,
   candidateToProfile,
   nextQuotaReset,
-  providerPoolNames,
+  poolEvidence,
 } from "./usage.js";
 
 interface DecisionCandidate {
@@ -171,7 +171,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
           harness: candidate.harness,
           provider: candidate.provider,
           ...(candidate.model ? { model: candidate.model } : {}),
-          pools: candidate.pool ? [candidate.pool] : providerPoolNames(policy, candidate.provider),
+          pools: poolEvidence(policy, candidate),
         }),
         fenced: `harness ${candidate.harness} is excluded for project ${project}`,
       });
@@ -195,13 +195,18 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         harness: profile.harness,
         provider: profile.provider,
         ...(profile.model ? { model: profile.model } : {}),
-        pools: drawnPools(policy, candidate, profile),
+        pools: poolEvidence(policy, candidate, profile),
       }),
     });
   }
 
   if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
-    const resets = new Map(routed.map(({ profile }) => [profile, nextQuotaReset(profile, quota, now)]));
+    // A fenced candidate is already refused: its telemetry is never read, so
+    // a malformed row for it cannot break the ranking of the rest.
+    const resets = new Map(routed.map(({ profile, fenced }) => [
+      profile,
+      fenced === undefined ? nextQuotaReset(profile, quota, now) : Infinity,
+    ]));
     routed.sort((a, b) => {
       const left = resets.get(a.profile) ?? Infinity;
       const right = resets.get(b.profile) ?? Infinity;
@@ -348,19 +353,4 @@ function refusal(profile: EngineProfile, detail: string): CandidateEvaluation {
     detail,
     spendPriority: null,
   };
-}
-
-/**
- * The pools a routed candidate may draw on, as evidence of whose model it
- * runs: the pool it resolved to, or, when it resolved to none and is priced
- * provider-wide, every pool the policy declares for its provider.
- */
-function drawnPools(policy: Policy, candidate: Candidate, profile: EngineProfile): string[] {
-  const drawn = [
-    candidate.pool,
-    profile.poolLabel,
-    profile.quotaWindow,
-    ...(profile.poolWindows ?? []),
-  ].filter((item): item is string => typeof item === "string");
-  return drawn.length > 0 ? drawn : providerPoolNames(policy, profile.provider);
 }

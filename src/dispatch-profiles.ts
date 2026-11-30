@@ -70,22 +70,35 @@ export function nativeCompatible(harness: string, provider: string): boolean {
 }
 
 /**
- * Model-id prefixes that name a metered or cloud route. The local provider is
- * never priced, so a model under one of these would spend a subscription
- * while the router called it free.
+ * The only prefixes a local model id may carry: each names a gateway or
+ * runtime that serves models from this fleet's own hardware.
  */
-const METERED_MODEL_PREFIXES = [
-  "opencode-go/",
-  "opencode/",
-  "anthropic/",
-  "openai/",
-  "google/",
-  "xai/",
-  "cursor/",
-  "claude/",
-  "codex/",
-  "agy/",
-] as const;
+const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"];
+
+/** Model-name openings that belong to a metered cloud vendor. */
+const CLOUD_MODEL_FAMILIES = ["claude-", "gpt-", "gemini-", "grok-"];
+
+/**
+ * Why a model id is not a local model, or null when it is. The local
+ * provider is never priced, so this is a positive rule rather than a list of
+ * known cloud routes: a model must be named (an omitted one would leave the
+ * harness on whatever default it is configured with), it may sit behind one
+ * local-gateway prefix and no other, and its name may not be a cloud
+ * vendor's.
+ */
+function localModelRefusal(model: string | undefined): string | null {
+  const segments = (model ?? "").trim().toLowerCase().split("/");
+  const name = segments.pop() ?? "";
+  if (name === "") return "provider local requires a model id";
+  const foreign = segments.find(
+    (segment, index) => index > 0 || !LOCAL_GATEWAY_PREFIXES.includes(segment),
+  );
+  if (foreign !== undefined) {
+    return `provider local cannot run a metered model (${foreign}/ prefix)`;
+  }
+  const family = CLOUD_MODEL_FAMILIES.find((item) => name.startsWith(item));
+  return family ? `provider local cannot run a metered model (${family} family)` : null;
+}
 
 /**
  * Why a harness/provider/model identity can never launch, or null when it
@@ -100,12 +113,7 @@ export function identityRefusal(
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
   }
-  if (provider === LOCAL_PROVIDER) {
-    const id = (model ?? "").toLowerCase();
-    const prefix = METERED_MODEL_PREFIXES.find((item) => id.startsWith(item));
-    if (prefix) return `provider local cannot run a metered model (${prefix} prefix)`;
-  }
-  return null;
+  return provider === LOCAL_PROVIDER ? localModelRefusal(model) : null;
 }
 
 export interface DispatchProfile {

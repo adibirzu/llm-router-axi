@@ -43,6 +43,7 @@ describe("mcpPlan", () => {
     expect(mcpPlan("claude", "project", [])).toEqual({
       mode: "project",
       enforced: false,
+      coverage: "none",
       harnessFlags: [],
     });
   });
@@ -51,6 +52,7 @@ describe("mcpPlan", () => {
     expect(mcpPlan("agy", "none", [])).toEqual({
       mode: "none",
       enforced: false,
+      coverage: "none",
       harnessFlags: [],
       note: "no verified zero-MCP launch flag for harness agy",
     });
@@ -134,27 +136,48 @@ describe("route --json mcp block", () => {
 
 describe("zero-MCP enforcement signal", () => {
   it.each([
-    ["claude", [], true],
-    ["claude", ["demo"], true],
-    ["codex", [], false],
-    ["codex", ["demo"], true],
-    ["opencode", [], false],
-    ["agy", [], false],
-  ] as const)("reports %s with servers %j as enforced=%s", (harness, servers, enforced) => {
-    expect(mcpPlan(harness, "none", [...servers]).enforced).toBe(enforced);
+    ["claude", [], true, "complete"],
+    ["claude", ["demo"], true, "complete"],
+    ["codex", [], false, "plugins-only"],
+    ["codex", ["demo"], false, "named"],
+    ["opencode", [], false, "none"],
+    ["agy", [], false, "none"],
+  ] as const)(
+    "reports %s with servers %j as enforced=%s, coverage=%s",
+    (harness, servers, enforced, coverage) => {
+      expect(mcpPlan(harness, "none", [...servers])).toMatchObject({ enforced, coverage });
+    },
+  );
+
+  it("never calls a project-mode launch enforced", () => {
+    for (const harness of ["claude", "codex", "opencode", "agy"]) {
+      expect(mcpPlan(harness, "project", [])).toMatchObject({ enforced: false, coverage: "none" });
+    }
   });
 
-  it("carries enforced in the JSON decision", async () => {
-    const claude = await route("claude", ["--seat", "lead", "--json"]);
-    expect(JSON.parse(claude.output)).toMatchObject({ mcp: { mode: "none", enforced: true } });
-    const codex = await route("codex", ["--seat", "lead", "--json"]);
-    expect(JSON.parse(codex.output)).toMatchObject({ mcp: { enforced: false } });
-    const named = await route("codex", ["--seat", "lead", "--mcp-servers", "demo", "--json"]);
-    const plan = (JSON.parse(named.output) as { mcp: { enforced: boolean; note: string } }).mcp;
-    expect(plan.enforced).toBe(true);
+  it("carries enforced and coverage in the JSON decision", async () => {
+    const claude = await route("claude", ["--seat", "lead", "--mcp-mode", "none", "--json"]);
+    expect(JSON.parse(claude.output)).toMatchObject({
+      mcp: { mode: "none", enforced: true, coverage: "complete" },
+    });
+    const codex = await route("codex", ["--seat", "lead", "--mcp-mode", "none", "--json"]);
+    expect(JSON.parse(codex.output)).toMatchObject({
+      mcp: { mode: "none", enforced: false, coverage: "plugins-only" },
+    });
+    const named = await route("codex", [
+      "--seat", "lead", "--mcp-mode", "none", "--mcp-servers", "demo", "--json",
+    ]);
+    const plan = (JSON.parse(named.output) as { mcp: Record<string, unknown> }).mcp;
+    expect(plan).toMatchObject({ mode: "none", enforced: false, coverage: "named" });
     expect(plan.note).toContain("not named");
     const opencode = await route("opencode", ["--seat", "lead", "--json"]);
-    expect(JSON.parse(opencode.output)).toMatchObject({ mcp: { enforced: false } });
+    expect(JSON.parse(opencode.output)).toMatchObject({
+      mcp: { enforced: false, coverage: "none" },
+    });
+  });
+
+  it("notes that a managed MCP config overrides claude's strict flag", () => {
+    expect(mcpPlan("claude", "none", []).note).toContain("managed-mcp.json");
   });
 });
 

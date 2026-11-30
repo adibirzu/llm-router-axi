@@ -67,7 +67,8 @@ effort, an optional \`effortCap\`, a candidate chain, and optional per-difficult
 \`tiers\`. A policy without \`seats\` routes by kind only. A candidate with
 \`provider: "local"\` (harness \`opencode\` or \`local\`) is the unmetered local
 gateway: it needs no quota telemetry and is held back only by a cooldown or a
-full llama.cpp slot pool. \`examples/policy.neon-pstack.json\` is a complete
+full llama.cpp slot pool. It must name a model that is plainly local: no
+prefix or a local-gateway one, and not a cloud vendor's model name. \`examples/policy.neon-pstack.json\` is a complete
 seat policy to copy from.
 
 The same file carries the in-run step-down doctrine under \`modelFallback\`
@@ -122,9 +123,10 @@ step an \`xhigh\` effort down to \`high\` and refuse an xhigh model unless
 flags: \`--strict-mcp-config\` for claude, \`--disable plugins\` for codex plus
 \`-c mcp_servers.<name>.enabled=false\` for each \`--mcp-servers\` name, and
 nothing for opencode, which has no such flag. \`--json\` carries the same under
-\`mcp{mode,enforced,harnessFlags,note}\`; \`enforced\` is true for claude, true for
-codex once servers are named, and false elsewhere. Naming \`--mcp-servers\` for
-a harness that cannot switch them off exits 2. fm-spawn does not take harness-native flags,
+\`mcp{mode,enforced,coverage,harnessFlags,note}\`. \`enforced\` is true only for
+claude; \`coverage\` is \`complete\` (claude), \`named\` or \`plugins-only\`
+(codex with or without \`--mcp-servers\`), or \`none\`. Naming \`--mcp-servers\`
+for a harness that cannot switch them off exits 2. fm-spawn does not take harness-native flags,
 so pass \`--mcp-mode project\` or read \`mcp.harnessFlags\` when feeding it.
 
 \`select\` accepts firstmate's rule/profile-array input shape

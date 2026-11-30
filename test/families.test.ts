@@ -274,6 +274,96 @@ describe("route --exclude-family", () => {
     expect(lead.json).toMatchObject({ harness: "agy", families: ["gemini", "claude", "codex"] });
   });
 
+  describe("with opaque agy window ids", () => {
+    const CLAUDE = { harness: "claude", provider: "claude" };
+    const CODEX = { harness: "codex", provider: "codex" };
+
+    function opaquePolicy(agy: Json): Json {
+      const policy = reviewPolicy();
+      ((policy.pools as Json).agy as Json).gemini = ["opaqueG5h", "opaqueGWeekly"];
+      ((policy.pools as Json).agy as Json).nonGemini = ["opaque5h", "opaqueWeekly"];
+      const chain = [agy, CLAUDE, CODEX];
+      policy.seats = {
+        lead: { effort: "high", candidates: chain },
+        critic: { effort: "high", candidates: chain },
+        grader: { effort: "medium", candidates: chain },
+      };
+      return policy;
+    }
+
+    function opaqueUsage(): string {
+      return sandbox.writeJson("opaque.json", usage([
+        fresh("claude", 80),
+        fresh("codex", 80),
+        {
+          provider: "agy",
+          state: { status: "fresh", stale: false },
+          windows: ["opaqueG5h", "opaqueGWeekly", "opaque5h", "opaqueWeekly"].map((id) => ({
+            id,
+            percentRemaining: 80,
+          })),
+        },
+      ]));
+    }
+
+    /** Explain a route and return the selection plus the agy row (always first). */
+    async function opaque(args: string[]): Promise<{ selected: Json; agy: Json }> {
+      const result = await run([
+        "explain", ...args, "--usage-json", opaqueUsage(), "--now", NOW, "--json",
+      ]);
+      expect(result.exitCode).toBe(0);
+      const explained = JSON.parse(result.output) as { selected: Json; candidates: Json[] };
+      return { selected: explained.selected, agy: explained.candidates[0] as Json };
+    }
+
+    it.each([
+      ["critic", { harness: "agy", provider: "agy", pool: "nonGemini" }],
+      ["grader", { harness: "agy", provider: "agy" }],
+    ] as const)("keeps a model-less agy %s in claude and codex", async (seat, agy) => {
+      sandbox.writePolicy(opaquePolicy(agy));
+      for (const [excluded, picked] of [["claude", "codex"], ["codex", "claude"]] as const) {
+        const explained = await opaque(["--seat", seat, "--exclude-family", excluded]);
+        expect(explained).toMatchObject({
+          selected: { harness: picked },
+          agy: {
+            harness: "agy", decision: "refused", families: ["gemini", "claude", "codex"],
+            reason: `candidate provider=agy unavailable: vendor family ${excluded} is excluded`,
+          },
+        });
+      }
+    });
+
+    it("keeps the gemini pool to gemini alone", async () => {
+      sandbox.writePolicy(opaquePolicy({ harness: "agy", provider: "agy", pool: "gemini" }));
+      const explained = await opaque(["--seat", "critic", "--exclude-family", "claude"]);
+      expect(explained).toMatchObject({
+        selected: { harness: "agy" },
+        agy: { harness: "agy", decision: "eligible", families: ["gemini"] },
+      });
+    });
+
+    it("lets a recognised model narrow the shared pool", async () => {
+      sandbox.writePolicy(opaquePolicy({
+        harness: "agy", provider: "agy", pool: "nonGemini", model: "gpt-6.1-terra",
+      }));
+      const explained = await opaque(["--seat", "critic", "--exclude-family", "claude"]);
+      expect(explained).toMatchObject({
+        selected: { harness: "agy" },
+        agy: { harness: "agy", decision: "eligible", families: ["gemini", "codex"] },
+      });
+    });
+
+    it("treats an agy pool it cannot place as every vendor agy serves", async () => {
+      sandbox.writePolicy(opaquePolicy({ harness: "agy", provider: "agy", pool: "opaque5h" }));
+      const placed = await opaque(["--seat", "lead"]);
+      expect(placed.agy).toMatchObject({ harness: "agy", families: ["gemini", "claude", "codex"] });
+
+      sandbox.writePolicy(opaquePolicy({ harness: "agy", provider: "agy", pool: "mystery" }));
+      const unplaced = await opaque(["--seat", "lead"]);
+      expect(unplaced.agy).toMatchObject({ harness: "agy", families: ["gemini", "claude", "codex"] });
+    });
+  });
+
   it("puts --exclude-family in the suggested command for a critic", async () => {
     sandbox.writePolicy(reviewPolicy());
     const result = await run([

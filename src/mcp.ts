@@ -9,11 +9,19 @@ export const MCP_MODE_VALUES = ["none", "project"] as const;
  */
 export type McpMode = (typeof MCP_MODE_VALUES)[number];
 
+/**
+ * How much of the harness's MCP surface the emitted flags switch off.
+ * `complete`: every server. `named`: plugins plus the servers named in
+ * `--mcp-servers`. `plugins-only`: plugin-provided servers and nothing else.
+ * `none`: nothing; the harness's own configuration decides.
+ */
+export type McpCoverage = "complete" | "named" | "plugins-only" | "none";
+
 interface ZeroMcp {
   /** Launch flags that take the harness toward zero MCP servers. */
   flags: readonly string[];
-  /** Whether those flags alone leave no MCP server running. */
-  complete: boolean;
+  /** What those flags cover with no server named. */
+  coverage: McpCoverage;
   /** Extra flags that switch off one configured server, where the harness has them. */
   perServer?: (name: string) => string[];
   /** What the flags do not cover, with no server named. */
@@ -28,10 +36,15 @@ interface ZeroMcp {
  * guessing one.
  */
 const ZERO_MCP: Readonly<Record<string, ZeroMcp>> = {
-  claude: { flags: ["--strict-mcp-config"], complete: true },
+  claude: {
+    flags: ["--strict-mcp-config"],
+    coverage: "complete",
+    note:
+      "an enterprise managed-mcp.json keeps exclusive control over MCP servers: where one is deployed, Claude Code loads the servers it declares whatever the launch flags say",
+  },
   codex: {
     flags: ["--disable", "plugins"],
-    complete: false,
+    coverage: "plugins-only",
     perServer: (name) => ["-c", `mcp_servers.${name}.enabled=false`],
     note:
       "plugins are disabled; a server configured under mcp_servers still loads unless it is named in --mcp-servers, which adds -c mcp_servers.<name>.enabled=false for each",
@@ -40,7 +53,7 @@ const ZERO_MCP: Readonly<Record<string, ZeroMcp>> = {
   },
   opencode: {
     flags: [],
-    complete: false,
+    coverage: "none",
     note:
       "opencode has no MCP launch flag; it starts no MCP server unless its own config declares one under mcp",
   },
@@ -49,12 +62,12 @@ const ZERO_MCP: Readonly<Record<string, ZeroMcp>> = {
 export interface McpPlan {
   mode: McpMode;
   /**
-   * Whether the emitted flags account for every MCP server the caller knows
-   * of: always for a harness whose flag is complete, and for a per-server
-   * harness once servers are named. False means zero MCP rests on the
-   * harness's own configuration, and `note` says why.
+   * True only when the harness CLI itself guarantees zero MCP servers from
+   * the emitted flags. Naming servers never makes it true: the router cannot
+   * see which other servers the harness has configured.
    */
   enforced: boolean;
+  coverage: McpCoverage;
   /** Harness-native launch flags, separate from the fm-spawn axes. */
   harnessFlags: string[];
   note?: string;
@@ -67,9 +80,11 @@ export interface McpPlan {
  * report a launch the caller did not ask for.
  */
 export function mcpPlan(harness: string, mode: McpMode, servers: string[]): McpPlan {
-  if (mode === "project") return { mode, enforced: false, harnessFlags: [] };
+  if (mode === "project") {
+    return { mode, enforced: false, coverage: "none", harnessFlags: [] };
+  }
   const zero = Object.hasOwn(ZERO_MCP, harness) ? ZERO_MCP[harness] : undefined;
-  if (servers.length > 0 && !zero?.complete && !zero?.perServer) {
+  if (servers.length > 0 && zero?.coverage !== "complete" && !zero?.perServer) {
     throw new AxiError(
       `harness ${harness} cannot switch off named MCP servers (--mcp-servers)`,
       "VALIDATION_ERROR",
@@ -83,15 +98,18 @@ export function mcpPlan(harness: string, mode: McpMode, servers: string[]): McpP
     return {
       mode,
       enforced: false,
+      coverage: "none",
       harnessFlags: [],
       note: `no verified zero-MCP launch flag for harness ${harness}`,
     };
   }
   const named = zero.perServer ? servers : [];
+  const coverage = named.length > 0 ? "named" : zero.coverage;
   const note = named.length > 0 ? zero.namedNote : zero.note;
   return {
     mode,
-    enforced: zero.complete || named.length > 0,
+    enforced: coverage === "complete",
+    coverage,
     harnessFlags: [...zero.flags, ...named.flatMap(zero.perServer ?? (() => []))],
     ...(note ? { note } : {}),
   };

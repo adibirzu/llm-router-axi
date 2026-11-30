@@ -279,3 +279,49 @@ describe("reserved project slugs", () => {
     expect(JSON.stringify(result)).toContain("/projects");
   });
 });
+
+describe("a fenced candidate with malformed telemetry", () => {
+  it("is never read for reset ranking, so an eligible candidate still routes", async () => {
+    const policy = fencePolicy({ excludeHarnesses: ["agy"], preferExpiring: true });
+    ((policy.kinds as Json).ship as Json).medium = {
+      effort: "medium",
+      candidates: [
+        { harness: "agy", provider: "agy", pool: "gemini" },
+        { harness: "codex", provider: "codex" },
+      ],
+    };
+    sandbox.writePolicy(policy);
+    const telemetry = sandbox.writeJson("malformed.json", usage([
+      { provider: "agy", state: { status: "fresh", stale: false }, windows: {} },
+      {
+        provider: "codex",
+        state: { status: "fresh", stale: false },
+        windows: [{ id: "weekly", percentRemaining: 80, resetsAt: "2026-01-02T00:00:00Z" }],
+      },
+    ]));
+    const args = [
+      "--kind", "ship", "--difficulty", "medium", "--project", "fenced",
+      "--usage-json", telemetry, "--now", NOW, "--json",
+    ];
+
+    const routed = await run(["route", ...args]);
+    expect(routed.exitCode).toBe(0);
+    expect(JSON.parse(routed.output)).toMatchObject({ harness: "codex", fallbacks: [] });
+
+    const explained = await run(["explain", ...args]);
+    expect(explained.exitCode).toBe(0);
+    const { selected, candidates } = JSON.parse(explained.output) as {
+      selected: Json;
+      candidates: Json[];
+    };
+    expect(selected).toMatchObject({ harness: "codex" });
+    expect(candidates).toHaveLength(2);
+    expect(candidates.find((row) => row.harness === "agy")).toMatchObject({
+      decision: "refused",
+      reason: "candidate provider=agy unavailable: harness agy is excluded for project fenced",
+    });
+    expect(candidates.find((row) => row.harness === "codex")).toMatchObject({
+      decision: "eligible",
+    });
+  });
+});
