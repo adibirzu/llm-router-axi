@@ -223,7 +223,7 @@ export const POLICY_SCHEMA = {
     },
     projects: {
       type: "object",
-      propertyNames: { pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+      propertyNames: { pattern: "^[a-z0-9]+(?:[.-][a-z0-9]+)*$" },
       additionalProperties: { $ref: "#/definitions/projectRouting" },
       description: "Optional routing preferences keyed by exact project slug.",
     },
@@ -359,6 +359,14 @@ export const POLICY_SCHEMA = {
         preferExpiring: {
           type: "boolean",
           description: "Override spendPriority.preferExpiring for this project.",
+        },
+        excludeHarnesses: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { $ref: "#/definitions/harness" },
+          description:
+            "Harnesses this project never routes to. Dropped from whichever chain the route uses (kind lane, seat, or the project's own), which otherwise keeps its order.",
         },
       },
     },

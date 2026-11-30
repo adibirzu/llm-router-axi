@@ -180,11 +180,17 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
+  const fenced = projectRule?.excludeHarnesses ?? [];
   const refused: CandidateEvaluation[] = [];
   const open: RoutedCandidate[] = [];
   for (const route of routed) {
     const family = route.families.find((item) => excluded.includes(item));
-    if (family !== undefined) {
+    if (fenced.includes(route.candidate.harness)) {
+      refused.push(refusal(
+        route.profile,
+        `harness ${route.candidate.harness} is excluded for project ${project}`,
+      ));
+    } else if (family !== undefined) {
       refused.push(refusal(route.profile, `vendor family ${family} is excluded`));
     } else if (excluded.length > 0 && route.families.length === 0) {
       // No harness, provider, or model name places this candidate, so it

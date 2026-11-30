@@ -57,8 +57,9 @@ reviewers are Grok/Gemini(agy)/Cursor.
 
 Pass \`--project <slug>\` to \`route\` or \`explain\` to apply the matching
 \`projects\` policy rule. A rule can override the candidate chain, lane effort,
-reserve, and reset preference. Unlisted projects use the kind and difficulty
-lane.
+reserve, and reset preference. A rule can also set \`excludeHarnesses\` to
+fence harnesses out of that project on every kind and seat route. Unlisted
+projects use the kind and difficulty lane.
 
 An optional \`seats\` block adds seat lanes (\`router\`, \`lead\`, \`worker\`,
 \`critic\`, \`scribe\`, \`grader\`) for \`route --seat\`. Each seat declares an

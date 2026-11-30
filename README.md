@@ -77,6 +77,9 @@ llm-router-axi explain --seat critic --exclude-family claude
 - **Seat lanes.** `--seat` needs no `--kind`. A seat declares `effort`, an
   optional `effortCap`, a candidate chain, and optional `tiers` that
   `--difficulty` selects. A `--project` rule still overrides the chain.
+- **Project fences.** A project rule may set `excludeHarnesses`, for example
+  `["agy", "cursor"]`. Routes for that project drop those harnesses from
+  whichever kind or seat chain they use and keep the rest in order.
 - **Cross-family review.** `--exclude-family <vendor[,vendor]>` drops every
   candidate in those vendor families. A candidate belongs to the families of
   its harness, provider, and model, so `--exclude-family claude` drops native

@@ -59,7 +59,7 @@ Top-level routing keys are listed below. The schema rejects unknown keys.
 | `pools` | Split-pool window ids: cursor `auto_usage`/`api_usage`, agy `gemini_5h`/`gemini_weekly` vs `claude_gpt_5h`/`claude_gpt_weekly`, opencode `opencode-go`/`opencode`. |
 | `spendPriority` | `weight`, `tieBreaker` (`least-recent-use` \| `declared-order`), `preferKnown`, and optional `preferExpiring`. |
 | `candidateGroups` | Named, ordered candidate lists. |
-| `projects` | Optional overrides keyed by project slug. |
+| `projects` | Optional overrides keyed by project slug (lowercase names joined by `-` or `.`, such as `pentforge.app`). |
 | `seats` | Optional seat lanes keyed by seat name (§2.5). |
 | `kinds` | Lanes keyed by kind, then difficulty. |
 | `modelFallback` / `_model_fallback` | harness to ordered model ids for in-run step-down (below). |
@@ -75,6 +75,19 @@ ordered list of group references and inline candidates. A rule with neither
 field inherits the lane's candidates. `effort` overrides the lane default,
 and effort declared by a candidate still takes precedence. `reservePercent`
 overrides the routing reserve for the selected project.
+
+`excludeHarnesses` fences harnesses out of a project. It takes one or more
+harness names from the candidate enum, without repeats. On a route for that
+project, a candidate on a fenced harness is refused before pricing with
+`harness <h> is excluded for project <p>` and keeps its chain rank in
+`explain`. The fence applies to whichever chain the route uses: a kind lane,
+a seat lane, or the project's own `candidateGroup` / `candidates`. The chain
+keeps its order and loses only the fenced entries, so each seat keeps its own
+doctrine. It composes with `--exclude-family`, and a chain left with no
+eligible candidate fails closed with `NO_ELIGIBLE_CANDIDATE`; the router
+never falls back to a fenced harness. `policy validate` refuses a rule whose
+fence removes every candidate of the project's own chain. A project with no
+rule, or a rule with no fence, routes the full chain.
 
 `spendPriority.preferExpiring` enables reset ranking. A project's
 `preferExpiring` overrides that setting. The router uses the earliest future
@@ -273,9 +286,7 @@ every candidate is excluded, or none of the rest is eligible, the route exits
 `1` with `NO_ELIGIBLE_CANDIDATE`.
 
 Because an `agy` candidate is always in `gemini`, excluding `gemini` drops
-every `agy` candidate whatever model it runs. A project fenced to `agy` alone
-therefore has no critic for Gemini-authored work and fails closed. Route that
-review without `--project`.
+every `agy` candidate whatever model it runs.
 
 **xhigh guard.** `lead`, `worker`, and `critic` run once per loop iteration.
 In those seats the router caps the effort at `high`, and refuses a candidate
@@ -307,7 +318,12 @@ plus a grader. `test/example-policy.test.ts` validates it through
 - `grok` and `cursor` appear only at the tail of the `scout` kind. They are in
   no `ship` or `review` lane and in no `lead`, `worker`, `critic`, or `grader`
   seat.
-- `projects.cyb01` to `cyb06` fence the Paperclip CYB projects to `agy`.
+- `projects.cyb01` to `cyb06` and `projects["pentforge.app"]` are the
+  Paperclip CYB repos. Each sets `excludeHarnesses: ["agy", "cursor"]`, so
+  every seat keeps its own chain there minus those two harnesses: lead and
+  critic route to `claude` and `codex`, router and worker to `local` and
+  OpenCode. `projects.aetherops` is a non-CYB project with no fence, where
+  `agy` routes as declared.
 - The `lead` seat's `hard` tier asks for `xhigh`, and
   `routing.allowXhighInLoops` is `false`, so it launches at `high` unless
   `--allow-xhigh` is passed.
@@ -456,8 +472,9 @@ reason` — plus the `selected` candidate and `capacity` verdict, so an operator
 can see why each candidate was accepted or dropped. A lane skipped by a
 429-derived cooldown carries `cooldown: "429 at <iso>"` beside its reason.
 Rejection reasons are the frozen selector strings, not new prose. The
-exceptions are the three gates the selector never had: the vendor-family
-exclusion, the xhigh model refusal (§2.7), and the local slot pool (§2.6).
+exceptions are the four gates the selector never had: the project harness
+fence, the vendor-family exclusion, the xhigh model refusal (§2.7), and the
+local slot pool (§2.6).
 A seat or `--exclude-family` explain adds `effort` and `families` to every row
 and `seat` / `excludedFamilies` to the descriptor; a plain kind explain keeps
 its original columns. `--json` gives `families` as an array; TOON joins them
@@ -649,8 +666,9 @@ implement it; `src/usage.ts` owns provider identity and pool pricing, and
 
 1. **Resolve the lane.** Join `(kind, difficulty)` to a lane, or resolve the
    seat lane and its tier (§2.5), and expand its ordered candidate chain.
-   Drop candidates in an excluded vendor family and, in a guarded loop seat,
-   xhigh models (§2.7).
+   Drop candidates on a harness the project fences out (§2 Project routing),
+   in an excluded vendor family, and, in a guarded loop seat, xhigh models
+   (§2.7).
 2. **Load telemetry.** A fresh cached `usage-axi` document when one exists,
    else `usage-axi --json --full` (or `--usage-json`). The subprocess budget is
    200s to clear the measured 82-180s OpenUsage refresh, and a successful read is

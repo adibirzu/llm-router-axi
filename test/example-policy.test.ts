@@ -134,17 +134,40 @@ describe("examples/policy.neon-pstack.json", () => {
     }
   });
 
-  it("fences the six Paperclip CYB projects to agy", () => {
-    const slugs = ["cyb01", "cyb02", "cyb03", "cyb04", "cyb05", "cyb06"];
-    expect(Object.keys(example.projects ?? {})).toEqual(expect.arrayContaining(slugs));
-    for (const slug of slugs) {
-      const rule = example.projects?.[slug];
-      const chain = resolveLaneCandidates(example, {
-        effort: "medium",
-        candidates: rule?.candidateGroup ? [rule.candidateGroup] : rule?.candidates ?? [],
+  const FENCED = ["cyb01", "cyb02", "cyb03", "cyb04", "cyb05", "cyb06", "pentforge.app"];
+
+  it("fences agy and cursor out of the Paperclip CYB projects", () => {
+    expect(Object.keys(example.projects ?? {})).toEqual(expect.arrayContaining(FENCED));
+    for (const slug of FENCED) {
+      expect(example.projects?.[slug]).toEqual({
+        excludeHarnesses: ["agy", "cursor"],
+        preferExpiring: false,
       });
-      expect(chain.length).toBeGreaterThan(0);
-      for (const candidate of chain) expect(candidate.harness).toBe("agy");
+    }
+  });
+
+  it("leaves a non-CYB project free to use agy", () => {
+    const rule = example.projects?.["aetherops"];
+    expect(rule).toBeDefined();
+    expect(rule?.excludeHarnesses ?? []).not.toContain("agy");
+  });
+
+  it("declares no agy-only fence group", () => {
+    expect(Object.keys(example.candidateGroups)).not.toContain("cyb-agy-fence");
+    for (const [name, group] of Object.entries(example.candidateGroups)) {
+      if (name.startsWith("agy-")) continue;
+      expect(group.every((candidate) => candidate.harness === "agy")).toBe(false);
+    }
+  });
+
+  it("leaves every seat of a fenced project a candidate outside the fence", () => {
+    for (const seat of SEAT_VALUES) {
+      for (const tier of TIERS) {
+        const open = seatChain(seat, tier).filter(
+          (candidate) => candidate.harness !== "agy" && candidate.harness !== "cursor",
+        );
+        expect(open.length, `${seat}/${tier ?? "base"}`).toBeGreaterThan(0);
+      }
     }
   });
 });
@@ -239,22 +262,127 @@ describe("routing the neon-pstack template", () => {
     ).toMatchObject({ harness: "claude", effort: "xhigh" });
   });
 
-  it("keeps a CYB project inside the agy fence for an authoring seat", async () => {
+  const SLOTS_FULL = { llamaSlotFree: false, llamaSlotsBusy: 2, llamaSlotsTotal: 2 };
+
+  async function explain(args: string[], file: string): Promise<Record<string, unknown>> {
+    const result = await run(["explain", ...args, "--usage-json", file, "--now", NOW, "--json"]);
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.output) as Record<string, unknown>;
+  }
+
+  function harnessesPicked(decision: Record<string, unknown>): string[] {
+    const fallbacks = decision.fallbacks as Array<{ harness: string }>;
+    return [decision.harness as string, ...fallbacks.map((item) => item.harness)];
+  }
+
+  it("routes a CYB lead to claude, then codex, and never to agy or cursor", async () => {
     install();
-    expect(await json(["--seat", "worker", "--project", "cyb01"])).toMatchObject({
-      harness: "agy",
-      model: "gemini-4-neon-high",
-      families: ["gemini"],
-    });
+    const decision = await json(["--seat", "lead", "--project", "cyb02"]);
+    expect(decision).toMatchObject({ harness: "claude", model: "claude-opus-5-5" });
+    expect(harnessesPicked(decision)).toEqual(["claude", "claude", "codex", "codex"]);
+
+    const claudeSpent = sandbox.writeJson(
+      "claude-spent.json",
+      usage([fresh("claude", 5), fresh("codex", 80), freshAgy()]),
+    );
+    const next = await run([
+      "route", "--seat", "lead", "--project", "cyb02",
+      "--usage-json", claudeSpent, "--now", NOW, "--json",
+    ]);
+    expect(JSON.parse(next.output)).toMatchObject({ harness: "codex", model: "gpt-6.2-sol" });
+
+    const onlyAgy = sandbox.writeJson(
+      "only-agy.json",
+      usage([fresh("claude", 5), fresh("codex", 5), freshAgy()]),
+    );
+    const none = await run([
+      "route", "--seat", "lead", "--project", "cyb02", "--usage-json", onlyAgy, "--now", NOW,
+    ]);
+    expect(none.exitCode).toBe(1);
+    expect(none.output).toContain("code: NO_ELIGIBLE_CANDIDATE");
+    expect(none.output).toContain("harness agy is excluded for project cyb02");
   });
 
-  it("fails a CYB critic closed rather than review agy work with agy", async () => {
+  it("routes a CYB critic to codex when Claude authored", async () => {
     install();
-    const result = await run([
-      "route", "--seat", "critic", "--project", "cyb01", "--exclude-family", "gemini",
-      "--usage-json", cloud(), "--now", NOW,
+    const decision = await json([
+      "--seat", "critic", "--project", "cyb02", "--exclude-family", "claude",
     ]);
-    expect(result.exitCode).toBe(1);
-    expect(result.output).toContain("code: NO_ELIGIBLE_CANDIDATE");
+    expect(decision).toMatchObject({ harness: "codex", model: "gpt-6.2-sol" });
+    expect(harnessesPicked(decision)).toEqual(["codex", "codex"]);
+  });
+
+  it("routes a CYB critic to claude when Codex authored", async () => {
+    install();
+    const decision = await json([
+      "--seat", "critic", "--project", "cyb02", "--exclude-family", "codex",
+    ]);
+    expect(decision).toMatchObject({ harness: "claude", model: "claude-opus-5-5" });
+    expect(harnessesPicked(decision)).toEqual(["claude", "claude"]);
+  });
+
+  it("routes a CYB router seat to local, then opencode, and never to agy", async () => {
+    install();
+    expect(await json(["--seat", "router", "--project", "cyb02"])).toMatchObject({
+      harness: "opencode",
+      provider: "local",
+    });
+
+    const explained = await explain(["--seat", "router", "--project", "cyb02"], cloud(SLOTS_FULL));
+    expect(explained).toMatchObject({ selected: { harness: "opencode", provider: "opencode" } });
+    const rows = explained.candidates as Array<{ harness: string; decision: string; reason: string }>;
+    const agy = rows.filter((row) => row.harness === "agy");
+    expect(agy.length).toBeGreaterThan(0);
+    for (const row of agy) {
+      expect(row).toMatchObject({
+        decision: "refused",
+        reason: "candidate provider=agy unavailable: harness agy is excluded for project cyb02",
+      });
+    }
+  });
+
+  it("applies the same fence to pentforge.app", async () => {
+    install();
+    const explained = await explain(["--seat", "router", "--project", "pentforge.app"], cloud(SLOTS_FULL));
+    expect(explained).toMatchObject({ selected: { harness: "opencode", provider: "opencode" } });
+  });
+
+  it("fences cursor out of a CYB scout lane while grok stays routable", async () => {
+    install();
+    const cloudOnly = sandbox.writeJson(
+      "cloud-only.json",
+      usage(
+        [freshAgy(), fresh("cursor", 80, "auto_usage"), fresh("grok", 80)],
+        SLOTS_FULL,
+      ),
+    );
+    const args = ["--kind", "scout", "--difficulty", "easy", "--usage-json", cloudOnly, "--now", NOW, "--json"];
+    const fenced = await run(["route", ...args, "--project", "cyb02"]);
+    expect(JSON.parse(fenced.output)).toMatchObject({ harness: "grok", fallbacks: [] });
+  });
+
+  it("still routes a non-CYB project to agy when agy is next in the chain", async () => {
+    install();
+    const decision = JSON.parse((await run([
+      "route", "--seat", "router", "--project", "aetherops",
+      "--usage-json", cloud(SLOTS_FULL), "--now", NOW, "--json",
+    ])).output) as Record<string, unknown>;
+    expect(decision).toMatchObject({
+      harness: "agy",
+      model: "gemini-4-neon-low",
+      families: ["gemini"],
+    });
+
+    const scout = sandbox.writeJson(
+      "scout.json",
+      usage([freshAgy(), fresh("cursor", 80, "auto_usage"), fresh("grok", 80)], SLOTS_FULL),
+    );
+    const open = await run([
+      "route", "--kind", "scout", "--difficulty", "easy", "--project", "aetherops",
+      "--usage-json", scout, "--now", NOW, "--json",
+    ]);
+    expect(harnessesPicked(JSON.parse(open.output) as Record<string, unknown>)).toEqual(
+      ["agy", "agy", "grok", "cursor"],
+    );
   });
 });

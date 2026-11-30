@@ -53,6 +53,12 @@ export type ProjectRouting = {
   effort?: Effort;
   reservePercent?: number;
   preferExpiring?: boolean;
+  /**
+   * Harnesses this project never routes to. The fence drops them from
+   * whichever chain the route uses (a kind lane, a seat, or the project's
+   * own), so every lane keeps its order and loses only the fenced entries.
+   */
+  excludeHarnesses?: Harness[];
 } & (
   | { candidateGroup?: string; candidates?: never }
   | { candidateGroup?: never; candidates: DifficultyLane["candidates"] }

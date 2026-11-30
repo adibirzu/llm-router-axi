@@ -1,6 +1,7 @@
 import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
+import { resolveLaneCandidates } from "./resolve.js";
 import type { Policy } from "./types.js";
 
 export interface PolicyIssue {
@@ -155,5 +156,29 @@ function checkGroupReferences(policy: Policy): PolicyIssue[] {
     });
   }
 
+  if (issues.length === 0) issues.push(...checkProjectFences(policy));
+
+  return issues;
+}
+
+/**
+ * A project that declares its own chain and fences every harness in it could
+ * never route anything. Lanes and seats are not checked here: the same fence
+ * legitimately empties some of them and leaves others standing.
+ */
+function checkProjectFences(policy: Policy): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  for (const [slug, project] of Object.entries(policy.projects ?? {})) {
+    const fenced = project.excludeHarnesses ?? [];
+    const own = project.candidateGroup ? [project.candidateGroup] : project.candidates;
+    if (fenced.length === 0 || !own) continue;
+    const chain = resolveLaneCandidates(policy, { effort: "medium", candidates: own });
+    if (chain.every((candidate) => fenced.includes(candidate.harness))) {
+      issues.push({
+        path: `/projects/${slug}/excludeHarnesses`,
+        message: "excludes every candidate of the project's own chain",
+      });
+    }
+  }
   return issues;
 }
