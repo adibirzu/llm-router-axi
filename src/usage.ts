@@ -325,14 +325,19 @@ const AGY_POOL_VENDORS = {
 
 type AgyPool = keyof typeof AGY_POOL_VENDORS;
 
-/** The agy pool a declared pool name, legacy alias, or window id belongs to. */
+/**
+ * The agy pool a declared pool belongs to. The two canonical keys win over
+ * everything, so a window that happens to be named like a key cannot move a
+ * candidate out of the pool it declared. Otherwise the legacy alias and
+ * window membership place it, and a name both pools claim goes to
+ * `nonGemini`: when the evidence conflicts, the candidate is the multi-vendor
+ * one.
+ */
 function agyPool(policy: Policy, declared: string): AgyPool | undefined {
+  if (declared === "gemini" || declared === "nonGemini") return declared;
   const agy = policy.pools.agy;
-  if (declared === "gemini" || agy.gemini.includes(declared)) return "gemini";
-  if (declared === "nonGemini" || declared === "claude_gpt" || agy.nonGemini.includes(declared)) {
-    return "nonGemini";
-  }
-  return undefined;
+  if (declared === "claude_gpt" || agy.nonGemini.includes(declared)) return "nonGemini";
+  return agy.gemini.includes(declared) ? "gemini" : undefined;
 }
 
 /**

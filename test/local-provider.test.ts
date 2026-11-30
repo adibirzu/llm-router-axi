@@ -329,15 +329,52 @@ describe("positive local-model identity", () => {
     ["an omitted model on the local harness", { harness: "local", provider: "local" },
       "provider local requires a model id"],
     ["a cloud model family", { harness: "opencode", provider: "local", model: "claude-opus-5-5" },
-      "provider local cannot run a metered model (claude- family)"],
+      "provider local cannot run a metered model (claude family)"],
     ["a cloud model family behind a local prefix",
       { harness: "opencode", provider: "local", model: "litellm/gpt-6.2-sol" },
-      "provider local cannot run a metered model (gpt- family)"],
+      "provider local cannot run a metered model (codex family)"],
     ["a gemini model", { harness: "local", provider: "local", model: "Gemini-4-neon-high" },
-      "provider local cannot run a metered model (gemini- family)"],
+      "provider local cannot run a metered model (gemini family)"],
     ["a grok model", { harness: "local", provider: "local", model: "grok-5" },
-      "provider local cannot run a metered model (grok- family)"],
+      "provider local cannot run a metered model (grok family)"],
+    ["an OpenAI o-series model behind a local prefix",
+      { harness: "opencode", provider: "local", model: "litellm/o3" },
+      "provider local cannot run a metered model (codex family)"],
+    ["a Claude model nickname behind a local prefix",
+      { harness: "opencode", provider: "local", model: "vllm/opus-5-5" },
+      "provider local cannot run a metered model (claude family)"],
+    ...(["o1", "o3", "o4-mini", "sol", "terra", "gpt5"] as const).map((model) => [
+      `the bare codex model ${model}`,
+      { harness: "local", provider: "local", model },
+      "provider local cannot run a metered model (codex family)",
+    ] as [string, Json, string]),
+    ...(["opus-5-5", "sonnet-5", "haiku-5-5", "fable-5-2"] as const).map((model) => [
+      `the bare claude model ${model}`,
+      { harness: "local", provider: "local", model },
+      "provider local cannot run a metered model (claude family)",
+    ] as [string, Json, string]),
+    ["a cursor route name", { harness: "local", provider: "local", model: "cursor-fast" },
+      "provider local cannot run a metered model (cursor family)"],
+    ["an opencode route name", { harness: "local", provider: "local", model: "ollama/opencode-zen" },
+      "provider local cannot run a metered model (opencode family)"],
   ];
+
+  it.each([
+    "adi-glm53-flash-exl3",
+    "adi-qwen3.8-flash-next",
+    "gemma4",
+    "vllm/qwen3.8-flash-next",
+    "litellm/local-qwen",
+  ])("still admits the local model %s everywhere", async (model) => {
+    const candidate = { harness: "opencode", provider: "local", model };
+    expect(validatePolicy(localPolicy([candidate]))).toMatchObject({ ok: true });
+    sandbox.writePolicy(localPolicy([candidate]));
+    const routed = await run(["route", ...SHIP, "--flags"]);
+    expect(routed.exitCode).toBe(0);
+    expect(routed.output.trim()).toBe(`--harness opencode --model ${model} --effort medium`);
+    const selected = await run(["select", JSON.stringify([candidate]), "--now", NOW]);
+    expect(selected.exitCode).toBe(0);
+  });
 
   it.each(REFUSED)("policy validate refuses %s", (_label, candidate, message) => {
     const result = validatePolicy(localPolicy([candidate]));

@@ -176,8 +176,11 @@ describe("zero-MCP enforcement signal", () => {
     });
   });
 
-  it("notes that a managed MCP config overrides claude's strict flag", () => {
-    expect(mcpPlan("claude", "none", []).note).toContain("managed-mcp.json");
+  it("notes that claude refuses the strict flag under a managed MCP config", () => {
+    const note = mcpPlan("claude", "none", []).note ?? "";
+    expect(note).toContain("managed-mcp.json");
+    expect(note).toContain("refuses to start with --strict-mcp-config");
+    expect(note).not.toContain("loads the servers");
   });
 });
 

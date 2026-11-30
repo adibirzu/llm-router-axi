@@ -40,7 +40,7 @@ const ZERO_MCP: Readonly<Record<string, ZeroMcp>> = {
     flags: ["--strict-mcp-config"],
     coverage: "complete",
     note:
-      "an enterprise managed-mcp.json keeps exclusive control over MCP servers: where one is deployed, Claude Code loads the servers it declares whatever the launch flags say",
+      "where an enterprise managed-mcp.json is present, Claude Code refuses to start with --strict-mcp-config, so a zero-MCP claude launch is not available there",
   },
   codex: {
     flags: ["--disable", "plugins"],

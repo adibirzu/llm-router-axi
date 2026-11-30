@@ -91,8 +91,8 @@ llm-router-axi explain --seat critic --exclude-family claude
   `opencode` or `local`) needs no quota telemetry and has no quota window to
   expire. It is skipped only by a cooldown or a full llama.cpp slot pool. It
   must name its model, with no prefix or a local-gateway one (`local/`,
-  `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), and the name may not be a
-  cloud vendor's (`claude-`, `gpt-`, `gemini-`, `grok-`).
+  `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), and the name may not read as
+  a cloud vendor's model (`o3`, `opus-5-5`, `gemini-4-neon-high`, ...).
 - **xhigh loop guard.** `lead`, `worker`, and `critic` step an `xhigh` effort
   down to `high` and refuse an xhigh model. `--allow-xhigh` or policy
   `routing.allowXhighInLoops: true` lifts the guard for a benchmark run.
@@ -129,9 +129,9 @@ The `--flags` line cannot say whether zero MCP is guaranteed. `--json` can.
 naming servers never makes codex `enforced`. `mcp.coverage` says what the
 flags do cover: `complete` (claude), `named` (codex with `--mcp-servers`),
 `plugins-only` (codex without), or `none` (opencode, any other harness, and
-`project` mode). One caveat for claude: an enterprise `managed-mcp.json` keeps
-exclusive control over MCP servers and loads its own regardless of launch
-flags.
+`project` mode). One caveat for claude: where an enterprise `managed-mcp.json`
+is present, Claude Code refuses to start with `--strict-mcp-config`, so the
+zero-MCP launch fails there instead of running.
 
 ## Commands
 

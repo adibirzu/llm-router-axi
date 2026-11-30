@@ -79,6 +79,8 @@ describe("candidateFamilies", () => {
     ["o3", ["gemini", "codex"]],
     ["o4-mini", ["gemini", "codex"]],
     ["gpt5-codex", ["gemini", "codex"]],
+    ["sol", ["gemini", "codex"]],
+    ["terra-6-1", ["gemini", "codex"]],
   ])("reads the vendor from the model name %s", (model, families) => {
     expect(candidateFamilies({ harness: "agy", provider: "agy", model })).toEqual(families);
   });
@@ -361,6 +363,92 @@ describe("route --exclude-family", () => {
       sandbox.writePolicy(opaquePolicy({ harness: "agy", provider: "agy", pool: "mystery" }));
       const unplaced = await opaque(["--seat", "lead"]);
       expect(unplaced.agy).toMatchObject({ harness: "agy", families: ["gemini", "claude", "codex"] });
+    });
+  });
+
+  describe("agy pool identity when names collide", () => {
+    const CLAUDE = { harness: "claude", provider: "claude" };
+    const CODEX = { harness: "codex", provider: "codex" };
+
+    function collidingPolicy(pools: { gemini: string[]; nonGemini: string[] }, pool: string): Json {
+      const policy = reviewPolicy();
+      Object.assign((policy.pools as Json).agy as Json, pools);
+      const chain = [{ harness: "agy", provider: "agy", pool }, CLAUDE, CODEX];
+      policy.seats = {
+        lead: { effort: "high", candidates: chain },
+        critic: { effort: "high", candidates: chain },
+      };
+      return policy;
+    }
+
+    function telemetry(windows: string[]): string {
+      return sandbox.writeJson("colliding.json", usage([
+        fresh("claude", 80),
+        fresh("codex", 80),
+        {
+          provider: "agy",
+          state: { status: "fresh", stale: false },
+          windows: windows.map((id) => ({ id, percentRemaining: 80 })),
+        },
+      ]));
+    }
+
+    async function explainAgy(args: string[], windows: string[]): Promise<{ selected: Json; agy: Json }> {
+      const result = await run([
+        "explain", ...args, "--usage-json", telemetry(windows), "--now", NOW, "--json",
+      ]);
+      expect(result.exitCode).toBe(0);
+      const explained = JSON.parse(result.output) as { selected: Json; candidates: Json[] };
+      return { selected: explained.selected, agy: explained.candidates[0] as Json };
+    }
+
+    const CASES: Array<[string, { gemini: string[]; nonGemini: string[] }, string]> = [
+      ["the canonical key nonGemini is also a gemini window id",
+        { gemini: ["nonGemini"], nonGemini: ["opaque5h", "opaqueWeekly"] }, "nonGemini"],
+      ["a raw window id sits in both pools",
+        { gemini: ["shared", "g2"], nonGemini: ["shared", "n2"] }, "shared"],
+      ["the legacy alias claude_gpt is also a gemini window id",
+        { gemini: ["claude_gpt"], nonGemini: ["opaque5h", "opaqueWeekly"] }, "claude_gpt"],
+    ];
+
+    it.each(CASES)("stays multi-vendor when %s", async (_label, pools, pool) => {
+      sandbox.writePolicy(collidingPolicy(pools, pool));
+      const windows = [...new Set([...pools.gemini, ...pools.nonGemini])];
+      for (const [excluded, picked] of [["claude", "codex"], ["codex", "claude"]] as const) {
+        const explained = await explainAgy(["--seat", "critic", "--exclude-family", excluded], windows);
+        expect(explained).toMatchObject({
+          selected: { harness: picked },
+          agy: {
+            harness: "agy", decision: "refused", families: ["gemini", "claude", "codex"],
+            reason: `candidate provider=agy unavailable: vendor family ${excluded} is excluded`,
+          },
+        });
+      }
+    });
+
+    it("prices the colliding pool on the non-Gemini windows it is attributed to", async () => {
+      sandbox.writePolicy(collidingPolicy(
+        { gemini: ["nonGemini"], nonGemini: ["opaque5h", "opaqueWeekly"] }, "nonGemini",
+      ));
+      const explained = await explainAgy(["--seat", "lead"], ["nonGemini", "opaque5h", "opaqueWeekly"]);
+      expect(explained.agy).toMatchObject({
+        decision: "eligible",
+        families: ["gemini", "claude", "codex"],
+        reason: expect.stringContaining("opaque5h"),
+      });
+    });
+
+    it("keeps the canonical key gemini to gemini even when it is a non-Gemini window id", async () => {
+      sandbox.writePolicy(collidingPolicy(
+        { gemini: ["g5h", "gWeekly"], nonGemini: ["gemini", "n2"] }, "gemini",
+      ));
+      const explained = await explainAgy(
+        ["--seat", "critic", "--exclude-family", "claude"], ["g5h", "gWeekly", "gemini", "n2"],
+      );
+      expect(explained).toMatchObject({
+        selected: { harness: "agy" },
+        agy: { decision: "eligible", families: ["gemini"], reason: expect.stringContaining("g5h") },
+      });
     });
   });
 

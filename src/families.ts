@@ -38,7 +38,7 @@ const FAMILY_BY_ALIAS = byName(FAMILY_ALIASES);
  */
 const MODEL_VENDOR_BY_NAME = byName({
   claude: ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"],
-  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4"],
+  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4", "sol", "terra"],
   gemini: ["gemini", "google"],
   grok: ["grok", "xai"],
   local: ["local", "litellm"],
@@ -76,6 +76,22 @@ function familiesIn(
     }
   }
   return found;
+}
+
+/**
+ * Every family a bare model name points at: the vendor it names, plus any
+ * harness or vendor alias in it. This is the widest reading, for a caller
+ * that must rule a metered route out rather than attribute one. It is the
+ * same table candidate families are read from, so a name cannot be one
+ * vendor's model when selecting and no vendor's when admitting.
+ */
+export function modelFamilies(model: string): Family[] {
+  return [
+    ...new Set([
+      ...familiesIn([model], MODEL_VENDOR_BY_NAME),
+      ...familiesIn([model], FAMILY_BY_ALIAS),
+    ]),
+  ];
 }
 
 export interface CandidateIdentity {

@@ -242,9 +242,14 @@ is local. The rule is positive, not a list of known cloud routes, and
   (`openrouter/`, `opencode-go/`, `openai/`, ...) and any second prefix
   (`litellm/openai/...`) is refused with
   `provider local cannot run a metered model (<prefix>/ prefix)`.
-- **Not a cloud vendor's name.** A name that starts with `claude-`, `gpt-`,
-  `gemini-`, or `grok-`, bare or behind a local prefix, is refused with
-  `provider local cannot run a metered model (<family> family)`.
+- **Not a cloud vendor's name.** The name, bare or behind a local prefix, is
+  read by the same recognizer that assigns vendor families (§2.7), together
+  with the family alias table. If it points at any family but `local` (for
+  example `o3`, `gpt5`, `sol`, `opus-5-5`, `gemini-4-neon-high`,
+  `cursor-fast`), it is refused with
+  `provider local cannot run a metered model (<family> family)`. One table
+  serves both jobs, so a name cannot be a cloud model when a critic is chosen
+  and a free one when a local candidate is admitted.
 
 Plain aliases such as `adi-qwen3.8-flash-next` or `gemma4` pass. Without the
 rule a Go model declared as local would route as free with the Go quota at
@@ -291,7 +296,7 @@ A candidate's families come from two kinds of evidence, read separately.
    is `opencode` and `local`.
 2. **Whose model it is.** The model id is matched against model-vendor names
    only: `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `fable` for
-   `claude`; `codex`, `openai`, `gpt`, `chatgpt`, `o1`, `o3`, `o4` for
+   `claude`; `codex`, `openai`, `gpt`, `chatgpt`, `o1`, `o3`, `o4`, `sol`, `terra` for
    `codex`; `gemini`, `google` for `gemini`; `grok`, `xai` for `grok`;
    `local`, `litellm` for `local`. Harness names are not in this list, so a
    harness prefix in a model id (`agy/opus-5-5-high`, `opencode/big-pickle`)
@@ -308,9 +313,12 @@ harness prefix), the candidate counts as every vendor its pool can serve.
 For `agy` that comes from the pool's identity, never from how its windows are
 spelled. The two pool keys are fixed by the schema: `gemini` serves `gemini`,
 and `nonGemini` serves `claude` and `codex`. A candidate's `pool` is placed
-by name, by the legacy `claude_gpt` alias, or by membership in
-`pools.agy.gemini` / `pools.agy.nonGemini`, so renaming the window ids to
-anything at all changes nothing. An `agy` candidate with no pool is priced
+in this order: a canonical key (`gemini`, `nonGemini`) first, then the legacy
+`claude_gpt` alias or membership in `pools.agy.nonGemini`, then membership in
+`pools.agy.gemini`. So a window that happens to be named like a key cannot
+move a candidate out of the pool it declared, a name both pools list counts
+as `nonGemini`, and renaming the window ids to anything at all changes
+nothing. Pricing uses the same placement. An `agy` candidate with no pool is priced
 provider-wide, and one whose pool cannot be placed is unknown; both count as
 every vendor `agy` serves. So a model-less `agy` candidate on `nonGemini`,
 and one that declares neither model nor pool, are `gemini`, `claude`, and
@@ -486,11 +494,13 @@ For codex, `--disable plugins` covers plugin-provided servers. A server under
 why codex is never `enforced`. The `note` says so.
 
 For claude, `complete` holds for user, project, local, and plugin servers.
-An enterprise `managed-mcp.json` is the exception: it keeps exclusive control
-over MCP servers, so where an organization deploys one, Claude Code loads the
-servers it declares whatever the launch flags say (checked against claude
-2.1.332, whose own messages read "has exclusive control over MCP servers").
-The router cannot see that file; the claude plan's `note` carries the caveat.
+An enterprise `managed-mcp.json` is the exception. It keeps exclusive control
+over MCP servers, and where one is present Claude Code refuses to start with
+`--strict-mcp-config` at all ("You cannot use --strict-mcp-config when an
+enterprise MCP config is present", checked against claude 2.1.332). So on
+such a machine the emitted launch fails rather than starting with managed
+servers, and a zero-MCP claude launch is not available. The router cannot see
+that file; the claude plan's `note` carries the caveat.
 
 `--mcp-servers` takes plain identifiers only, is refused outside `none` mode,
 and never echoes a refused value. It is honoured or refused, never dropped:

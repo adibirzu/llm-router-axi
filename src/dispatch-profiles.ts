@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { AxiError } from "axi-sdk-js";
 
+import { modelFamilies } from "./families.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
@@ -75,16 +76,15 @@ export function nativeCompatible(harness: string, provider: string): boolean {
  */
 const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"];
 
-/** Model-name openings that belong to a metered cloud vendor. */
-const CLOUD_MODEL_FAMILIES = ["claude-", "gpt-", "gemini-", "grok-"];
-
 /**
  * Why a model id is not a local model, or null when it is. The local
  * provider is never priced, so this is a positive rule rather than a list of
  * known cloud routes: a model must be named (an omitted one would leave the
  * harness on whatever default it is configured with), it may sit behind one
- * local-gateway prefix and no other, and its name may not be a cloud
- * vendor's.
+ * local-gateway prefix and no other, and its name may not point at any
+ * family but `local`. The name is read by the same recognizer that assigns
+ * vendor families, so `o3` or `opus-5-5` is as much a cloud model here as it
+ * is when a critic is chosen.
  */
 function localModelRefusal(model: string | undefined): string | null {
   const segments = (model ?? "").trim().toLowerCase().split("/");
@@ -96,8 +96,8 @@ function localModelRefusal(model: string | undefined): string | null {
   if (foreign !== undefined) {
     return `provider local cannot run a metered model (${foreign}/ prefix)`;
   }
-  const family = CLOUD_MODEL_FAMILIES.find((item) => name.startsWith(item));
-  return family ? `provider local cannot run a metered model (${family} family)` : null;
+  const cloud = modelFamilies(name).find((family) => family !== "local");
+  return cloud ? `provider local cannot run a metered model (${cloud} family)` : null;
 }
 
 /**
