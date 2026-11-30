@@ -162,10 +162,14 @@ function resolvePool(
   if (providerName === "agy") {
     // The same placement that attributes the candidate's vendors prices it,
     // so it is admitted on the quota of the pool it is counted in: that
-    // pool's live windows when telemetry reports it by id, else the policy's.
+    // pool's live windows when telemetry reports it under its canonical id or
+    // its legacy alias, else the policy's. The declared name is not looked up
+    // again: once placed, a raw window id cannot re-home the candidate onto a
+    // telemetry pool that happens to share its name.
     const pool = agyPool(policy, declared);
     if (pool) {
-      return poolFromWindows(liveById(pool) ?? liveById(declared) ?? policy.pools.agy[pool], pool);
+      const live = liveById(pool) ?? (pool === "nonGemini" ? liveById("claude_gpt") : undefined);
+      return poolFromWindows(live ?? policy.pools.agy[pool], pool);
     }
   }
 

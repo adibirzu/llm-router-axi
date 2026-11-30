@@ -329,11 +329,17 @@ provider. A recognised model vendor is the only thing that narrows a pool.
 
 Pricing uses the same placement, so a candidate is admitted on the quota of
 the pool its vendors are read from. An `agy` candidate placed in a pool is
-priced on that pool's live windows when telemetry reports a pool with that
-exact id, else on the policy's window list for it. It is never priced on
-another pool that merely lists the name as a window. The same holds for every
-provider: a telemetry pool is matched by exact id across all pools first, and
-by window membership only when no pool has that id.
+priced on that pool's live windows when telemetry reports a pool under the
+canonical id (`gemini`, `nonGemini`) or, for `nonGemini`, the legacy
+`claude_gpt` id. Otherwise it is priced on the policy's window list for that
+pool. The name the candidate declared is not looked up again: a raw window id
+that the policy places in a pool cannot re-home the candidate onto a
+telemetry pool that shares its name, and a pool that merely lists the name as
+a window never prices it.
+
+For every other provider, and for an `agy` pool the policy cannot place, a
+telemetry pool is matched by exact id across all pools first, and by window
+membership only when no pool has that id.
 
 `--exclude-family <vendor[,vendor]>` on `route` and `explain` takes family
 names or aliases, and an unknown name is a usage error. A candidate in any
