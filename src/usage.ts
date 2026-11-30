@@ -133,7 +133,9 @@ function usageProvider(
  * Price a candidate on its own pool when it declares one; otherwise the
  * conservative provider-wide minimum. Policy `pools` and usage-axi `pools[]`
  * both feed the mapping, so a policy pool name and a raw window id are both
- * expressible.
+ * expressible. The declared pool is resolved to one identity (see `agyPool`
+ * for agy), and that identity both prices the candidate here and names its
+ * vendors in `poolEvidence`.
  */
 function resolvePool(
   policy: Policy,
@@ -150,17 +152,28 @@ function resolvePool(
     return {};
   }
 
-  const livePool = provider?.pools?.find(
-    (item) => item.id === declared || item.windowIds.includes(declared),
-  );
-  if (livePool && livePool.windowIds.length > 0) {
-    return poolFromWindows(livePool.windowIds, livePool.id);
-  }
+  // A pool is found by its exact id across every telemetry pool before any
+  // pool is matched for merely listing the name as a window: a window that
+  // shares a pool's name must not stand in for that pool.
+  const livePools = (provider?.pools ?? []).filter((item) => item.windowIds.length > 0);
+  const liveById = (id: string): string[] | undefined =>
+    livePools.find((item) => item.id === id)?.windowIds;
 
   if (providerName === "agy") {
+    // The same placement that attributes the candidate's vendors prices it,
+    // so it is admitted on the quota of the pool it is counted in: that
+    // pool's live windows when telemetry reports it by id, else the policy's.
     const pool = agyPool(policy, declared);
-    if (pool) return poolFromWindows(policy.pools.agy[pool], pool);
+    if (pool) {
+      return poolFromWindows(liveById(pool) ?? liveById(declared) ?? policy.pools.agy[pool], pool);
+    }
   }
+
+  const livePool =
+    livePools.find((item) => item.id === declared) ??
+    livePools.find((item) => item.windowIds.includes(declared));
+  if (livePool) return poolFromWindows(livePool.windowIds, livePool.id);
+
   if (providerName === "cursor") {
     const cursor = policy.pools.cursor;
     if (declared === cursor.auto || declared === "auto") {

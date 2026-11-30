@@ -318,15 +318,22 @@ in this order: a canonical key (`gemini`, `nonGemini`) first, then the legacy
 `pools.agy.gemini`. So a window that happens to be named like a key cannot
 move a candidate out of the pool it declared, a name both pools list counts
 as `nonGemini`, and renaming the window ids to anything at all changes
-nothing. Pricing uses the same placement. An `agy` candidate with no pool is priced
-provider-wide, and one whose pool cannot be placed is unknown; both count as
-every vendor `agy` serves. So a model-less `agy` candidate on `nonGemini`,
-and one that declares neither model nor pool, are `gemini`, `claude`, and
-`codex`.
+nothing. An `agy` candidate with no pool is priced provider-wide, and one
+whose pool cannot be placed is unknown; both count as every vendor `agy`
+serves. So a model-less `agy` candidate on `nonGemini`, and one that declares
+neither model nor pool, are `gemini`, `claude`, and `codex`.
 
 For any other provider the evidence is the pool and window names the
 candidate draws on, or, with none, every name the policy declares for that
 provider. A recognised model vendor is the only thing that narrows a pool.
+
+Pricing uses the same placement, so a candidate is admitted on the quota of
+the pool its vendors are read from. An `agy` candidate placed in a pool is
+priced on that pool's live windows when telemetry reports a pool with that
+exact id, else on the policy's window list for it. It is never priced on
+another pool that merely lists the name as a window. The same holds for every
+provider: a telemetry pool is matched by exact id across all pools first, and
+by window membership only when no pool has that id.
 
 `--exclude-family <vendor[,vendor]>` on `route` and `explain` takes family
 names or aliases, and an unknown name is a usage error. A candidate in any
