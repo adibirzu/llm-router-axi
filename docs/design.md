@@ -54,12 +54,13 @@ Top-level routing keys are listed below. The schema rejects unknown keys.
 | Key | Meaning |
 |---|---|
 | `version` | Schema version, currently `1`. |
-| `routing` | `reservePercent` (20), `cooldownSeconds` (1800), `telemetryMaxAgeSeconds` (300), `maxFallbacks` (4). |
+| `routing` | `reservePercent` (20), `cooldownSeconds` (1800), `telemetryMaxAgeSeconds` (300), `maxFallbacks` (4), optional `allowXhighInLoops` (false, §2.7). |
 | `capacity` | `agentCeiling` (10, 1-256), `oneSuiteAtATime` (true, legacy alias), `maxConcurrentSuites` (1, 1-32), `memoryFreeReservePercent` (**10**), `maxLoadPerCore` (2, 0-128), `llamaParallel` (2, 1-64), `memoryPressureMax` (`warn`), `maxSwapUsedPercent` (`null`). The bounds are the schema ceilings; the shipped default keeps conservative values. |
 | `pools` | Split-pool window ids: cursor `auto_usage`/`api_usage`, agy `gemini_5h`/`gemini_weekly` vs `claude_gpt_5h`/`claude_gpt_weekly`, opencode `opencode-go`/`opencode`. |
 | `spendPriority` | `weight`, `tieBreaker` (`least-recent-use` \| `declared-order`), `preferKnown`, and optional `preferExpiring`. |
 | `candidateGroups` | Named, ordered candidate lists. |
 | `projects` | Optional overrides keyed by project slug. |
+| `seats` | Optional seat lanes keyed by seat name (§2.5). |
 | `kinds` | Lanes keyed by kind, then difficulty. |
 | `modelFallback` / `_model_fallback` | harness to ordered model ids for in-run step-down (below). |
 | `fallbackLanes` | Ordered harness lanes an exhausted chain moves to. |
@@ -115,7 +116,8 @@ A candidate declares the identity the router needs to price and spawn it:
 ```
 
 - `harness` is one of `claude`, `codex`, `grok`, `cursor`, `agy`, `opencode`
-  (the firstmate selector's native set plus `opencode`).
+  (the firstmate selector's native set plus `opencode`), `copilot`, `cline`,
+  or `local` (§2.6).
 - `provider` is the `usage-axi` provider id used to join telemetry. OpenCode
   profiles carry an explicit provider; `opencode` is valid for either pool and
   lets routing choose the live telemetry row, while `opencode-go` is valid only
@@ -126,8 +128,9 @@ A candidate declares the identity the router needs to price and spawn it:
 - `model` is optional; omitted means the harness default, except for a direct
   `opencode-go` provider profile.
 - `pool` selects the split pool the candidate is priced against (below).
-- `effort` optionally overrides the lane effort; `needs` lists capability
-  requirements (`vision`, `long-context`, `tools`).
+- `effort` (`low`, `medium`, `high`, `xhigh`) optionally overrides the lane
+  effort; `needs` lists capability requirements (`vision`, `long-context`,
+  `tools`).
 
 Groups keep the doctrine declared once. `workers` is the ordered
 `ship`/`scout` chain, `reviewers` is the review chain, `architects` the
@@ -166,6 +169,149 @@ OpenUsage showed Auto at ~99%). `pools` fixes the window ids by name:
 A candidate's `pool` names which one it draws on, so the router prices the
 declared pool instead of a provider-wide minimum.
 
+### 2.5 Seats
+
+A seat is the role a model plays in one task. The six seats are `router`,
+`lead`, `worker`, `critic`, `scribe`, and `grader`. `seats` is optional, and a
+policy without it validates and routes by kind as before. The schema refuses
+an unknown seat name and an unknown key inside a seat or tier.
+
+```json
+"seats": {
+  "lead": {
+    "effort": "high",
+    "candidates": ["claude-top", "codex-top"],
+    "tiers": { "hard": { "effort": "xhigh" } }
+  },
+  "worker": { "effort": "medium", "effortCap": "high", "candidates": ["local"] }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `effort` | The seat's default effort. Required. |
+| `candidates` | The ordered chain of group names and inline candidates. Required. |
+| `effortCap` | The highest effort any candidate in the seat launches at. It lowers the seat effort, a project effort, and a candidate's own `effort` alike. |
+| `tiers.easy` / `.medium` / `.hard` | Overrides for one difficulty. Each may set `effort`, `effortCap`, or `candidates`; an omitted field inherits the seat's. |
+
+`route --seat <seat>` and `explain --seat <seat>` resolve the seat's base lane,
+then lay the `--difficulty` tier over it when the seat declares one. `--kind`
+is not needed and is ignored for candidate selection. Routing a seat the
+policy does not define is a usage error (exit `2`). `policy validate` checks
+every group name in a seat and its tiers.
+
+A `--project` rule applies to a seat route the way it applies to a kind
+route: its `candidateGroup` or `candidates` replaces the seat's chain, its
+`effort` replaces the seat's effort, and the seat's `effortCap` still applies.
+
+The Jev shadow hook compares kind and difficulty, so a seat route skips it.
+
+### 2.6 The local provider
+
+A candidate with `provider: "local"` is the unmetered local gateway. Its
+harness is `opencode` (opencode as the client) or `local`. Any other native
+harness paired with it is refused as before with
+`native harness <h> requires provider <p>`.
+
+- It has no telemetry row and no pool. The router never prices it, so missing,
+  stale, or undated usage telemetry does not hold it back, and it has no quota
+  window to expire. Its reason reads `unmetered local provider`.
+- A cooldown still parks it: `record --provider local --outcome rate_limit`.
+- It is skipped when the llama.cpp slot pool is full. The pool is full when
+  `llamaSlotFree` is `false`, or, when `llamaSlotFree` is unreadable, when
+  `llamaSlotsBusy` has reached the pool size. The size is `llamaSlotsTotal`
+  when measured, else policy `capacity.llamaParallel`, else the probe's own
+  ceiling. With no slot gauge readable the candidate is admitted.
+- A full pool refuses the local candidate only. The route moves to the next
+  candidate, and the spawn verdict in `capacity` is unchanged (§3.2).
+  `capacity --for local-llm` applies the same pool rule as its own purpose.
+- `select` accepts `{"harness":"local"}` and `{"harness":"opencode",
+  "provider":"local"}` profiles under the same rules.
+
+`spendPriority.preferExpiring` ranks candidates with a future quota reset
+first. A local candidate has none, so a policy that wants local ahead of a
+metered lane sets `preferExpiring` to `false` and relies on declared order.
+
+### 2.7 Vendor families and the xhigh loop guard
+
+**Families.** A vendor family is whose model does the work. The families and
+the names each answers to are:
+
+| Family | Also matched by |
+|---|---|
+| `claude` | `anthropic` |
+| `codex` | `openai`, `gpt`, `chatgpt` |
+| `gemini` | `agy`, `google`, `antigravity` |
+| `grok` | `xai` |
+| `cursor` | |
+| `opencode` | |
+| `local` | `litellm` |
+
+A candidate belongs to every family named by its harness, its telemetry
+provider, and its model id. Each string is split on punctuation and a token is
+matched on its leading letters. So `agy` running `gemini-4-neon-high` is
+`gemini`; `agy` running `claude-opus-5-5-high` is `gemini` and `claude`;
+`opencode` on the local provider is `opencode` and `local`. When the model
+names no vendor, the candidate's pool and its window ids stand in, so an `agy`
+candidate on the `claude_gpt_*` pool with no recognisable model counts as
+`gemini`, `claude`, and `codex` rather than as `gemini` alone.
+
+`--exclude-family <vendor[,vendor]>` on `route` and `explain` takes family
+names or aliases, and an unknown name is a usage error. A candidate in any
+excluded family is refused before pricing with
+`vendor family <f> is excluded`, and keeps its chain rank in `explain`. A
+candidate that no family claims (a `copilot` or `cline` candidate with no
+recognisable model) cannot be shown to differ from the author, so under an
+exclusion it is refused too, with
+`unknown vendor family cannot be shown to differ from <families>`. The filter
+works on kind routes and seat routes.
+
+`critic` and `grader` judge another seat's work. Routing either without
+`--exclude-family` is a usage error, so a review can never silently share the
+author's vendor. The author's decision carries `families`; pass them on. When
+every candidate is excluded, or none of the rest is eligible, the route exits
+`1` with `NO_ELIGIBLE_CANDIDATE`.
+
+Because an `agy` candidate is always in `gemini`, excluding `gemini` drops
+every `agy` candidate whatever model it runs. A project fenced to `agy` alone
+therefore has no critic for Gemini-authored work and fails closed. Route that
+review without `--project`.
+
+**xhigh guard.** `lead`, `worker`, and `critic` run once per loop iteration.
+In those seats the router caps the effort at `high`, and refuses a candidate
+whose model id carries an `xhigh` token with
+`xhigh model is refused in loop seat <seat> (pass --allow-xhigh for a
+benchmark run)`. It lowers an effort because the effort axis is the router's
+to set, and refuses a model because rewriting a model id could name one that
+does not exist. `--allow-xhigh` on the call, or policy
+`routing.allowXhighInLoops: true`, lifts the guard. A seat `effortCap` still
+applies either way. `router`, `scribe`, `grader`, and kind lanes are not
+guarded.
+
+When a cap or the guard lowers the picked candidate's effort, the decision
+carries `effortCappedFrom` with the effort the policy declared.
+
+### 2.8 The seat template
+
+`examples/policy.neon-pstack.json` is a complete policy for a five-seat loop
+plus a grader. `test/example-policy.test.ts` validates it through
+`policy validate --file` and routes it, so it cannot drift from the schema.
+
+- `agy` runs five Gemini models on the `gemini` pool and
+  `claude-opus-5-5-high` on the `nonGemini` pool.
+- `claude` runs Opus 5.5 and Fable 5.2. `codex` runs `gpt-6.2-sol` at
+  `medium` effort and `gpt-6.1-terra`.
+- `local` lists three models on the unmetered provider. Every chain that uses
+  OpenCode lists `local` first, then the free Zen ids, then OpenCode Go, and
+  `preferExpiring` is `false` so that order holds.
+- `grok` and `cursor` appear only at the tail of the `scout` kind. They are in
+  no `ship` or `review` lane and in no `lead`, `worker`, `critic`, or `grader`
+  seat.
+- `projects.cyb01` to `cyb06` fence the Paperclip CYB projects to `agy`.
+- The `lead` seat's `hard` tier asks for `xhigh`, and
+  `routing.allowXhighInLoops` is `false`, so it launches at `high` unless
+  `--allow-xhigh` is passed.
+
 ## 3. Command contract
 
 All commands print TOON by default and `--json` as the machine escape hatch.
@@ -190,7 +336,15 @@ route --kind ship|scout|review|architecture|admin
       --surface backend|frontend|docs|infra|mixed
       [--size <changed-lines>] [--needs vision,long-context,tools]
       [--project <name>] [--json] [--usage-json <path>] [--flags]
+route --seat router|lead|worker|critic|scribe|grader
+      [--difficulty easy|medium|hard] [--exclude-family <vendor[,vendor]>]
+      [--allow-xhigh] [--mcp-mode none|project] [--mcp-servers <name[,name]>]
+      [--project <name>] [--json] [--usage-json <path>] [--flags]
 ```
+
+A kind route needs `--kind` and `--difficulty`. A seat route needs only
+`--seat` (§2.5). `--exclude-family` and `--allow-xhigh` are also accepted on a
+kind route and on `explain`.
 
 Inputs are the task descriptor plus a telemetry source (`--usage-json` for a
 fixture, otherwise `usage-axi --json --full`).
@@ -213,6 +367,35 @@ decision:
 - `--flags` prints exactly `--harness X --model Y --effort Z` for `fm-spawn`
   (an unset axis is omitted; nothing else is printed).
 - `reason` and every fallback reuse the selector's diagnostic vocabulary (§5).
+- A kind route with none of the seat flags prints exactly the fields above.
+  A seat or `--exclude-family` route adds `seat`, `families` (the picked
+  candidate's), `excludedFamilies`, and `effortCappedFrom` where they apply.
+
+**MCP mode.** `--mcp-mode none|project` says how many MCP servers the launch
+should start. It defaults to `none` on a seat route and is unset on a kind
+route, which then prints no MCP output at all. `project` emits no flag and
+leaves the harness to load its own configuration. `none` emits the harness
+CLI's zero-MCP launch flags:
+
+| Harness | Flags in `none` | Checked against |
+|---|---|---|
+| `claude` | `--strict-mcp-config` | `claude --help`: with no `--mcp-config`, only that flag's servers load, so none do |
+| `codex` | `--disable plugins`, then `-c mcp_servers.<name>.enabled=false` per `--mcp-servers` name | `codex --help` (`--disable <FEATURE>`, `-c key=value`) and `codex features list` (`plugins`), codex-cli 0.172.0 |
+| `opencode` | none | opencode has no MCP launch flag; it starts no MCP server unless its config declares one under `mcp` |
+| any other | none | no flag is verified, and the plan says so |
+
+With `--flags` the harness flags follow the fm-spawn flags on the same line.
+With `--json` or TOON the decision carries `mcp{mode, harnessFlags[], note?}`,
+which keeps the two sets apart. The harness flags are not fm-spawn flags:
+`fm-spawn` reads an unknown flag as a positional argument, so a caller feeding
+it uses `--mcp-mode project` or passes `mcp.harnessFlags` to the harness
+itself. `--mcp-servers` takes plain identifiers only, is refused outside
+`none` mode, and never echoes a refused value. `explain` emits no launch flags
+and does not accept either flag.
+
+For codex, `--disable plugins` covers plugin-provided servers. A server under
+`mcp_servers` in the Codex config still loads unless it is named in
+`--mcp-servers`; the router cannot read that config, and the `note` says so.
 
 **Chain rank** is the order of the expanded candidate chain after applying
 project rules and any reset preference (1-based). The lowest-ranked *eligible* candidate wins, so
@@ -272,7 +455,13 @@ considered at), `harness, provider, pool, model, decision (eligible|refused),
 reason` — plus the `selected` candidate and `capacity` verdict, so an operator
 can see why each candidate was accepted or dropped. A lane skipped by a
 429-derived cooldown carries `cooldown: "429 at <iso>"` beside its reason.
-Rejection reasons are the frozen selector strings, not new prose.
+Rejection reasons are the frozen selector strings, not new prose. The
+exceptions are the three gates the selector never had: the vendor-family
+exclusion, the xhigh model refusal (§2.7), and the local slot pool (§2.6).
+A seat or `--exclude-family` explain adds `effort` and `families` to every row
+and `seat` / `excludedFamilies` to the descriptor; a plain kind explain keeps
+its original columns. `--json` gives `families` as an array; TOON joins them
+with `+` (`gemini+claude`) so the candidate table stays one row per candidate.
 
 ### 3.3a `check` (explicit override gate)
 
@@ -458,13 +647,16 @@ The order is fixed by selector parity. `src/router.ts` and `src/selector.ts`
 implement it; `src/usage.ts` owns provider identity and pool pricing, and
 `src/capacity.ts` owns the machine verdict.
 
-1. **Resolve the lane.** Join `(kind, difficulty)` to a lane and expand its
-   ordered candidate chain.
+1. **Resolve the lane.** Join `(kind, difficulty)` to a lane, or resolve the
+   seat lane and its tier (§2.5), and expand its ordered candidate chain.
+   Drop candidates in an excluded vendor family and, in a guarded loop seat,
+   xhigh models (§2.7).
 2. **Load telemetry.** A fresh cached `usage-axi` document when one exists,
    else `usage-axi --json --full` (or `--usage-json`). The subprocess budget is
    200s to clear the measured 82-180s OpenUsage refresh, and a successful read is
    cached so the next route is instant. Stale or undated telemetry fails closed.
-3. **Eligibility.** For each candidate: telemetry present and fresh
+3. **Eligibility.** The local provider is admitted without telemetry unless
+   it is in cooldown or its slot pool is full (§2.6). For each other candidate: telemetry present and fresh
    (`telemetryMaxAgeSeconds`), provider not in cooldown, declared
    quota window present and usable, and headroom above `reservePercent`.
    Provider-wide headroom is the minimum across usable windows; a declared
@@ -541,3 +733,4 @@ in the selector: `FM_DISPATCH_QUOTA_AXI=<executable>` and
 - Routing doctrine (`data/captain-shared.md`).
 - `src/policy/schema.ts`, `src/policy.default.json`, `policy.schema.json`.
 - `src/commands/route.ts`, `explain.ts`, `record.ts`, `policy.ts`.
+- `src/seats.ts`, `src/families.ts`, `src/mcp.ts`, `examples/policy.neon-pstack.json`.

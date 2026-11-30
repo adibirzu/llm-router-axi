@@ -55,6 +55,10 @@
           "minimum": 0,
           "maximum": 10,
           "description": "How many alternative candidates to emit after the pick."
+        },
+        "allowXhighInLoops": {
+          "type": "boolean",
+          "description": "Whether a loop seat (lead, worker, critic) may launch at xhigh (default false). When false the router steps an xhigh effort down to high there and refuses an xhigh model, unless route --allow-xhigh is passed."
         }
       }
     },
@@ -277,6 +281,31 @@
       },
       "description": "Optional routing preferences keyed by exact project slug."
     },
+    "seats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "router": {
+          "$ref": "#/definitions/seatRouting"
+        },
+        "lead": {
+          "$ref": "#/definitions/seatRouting"
+        },
+        "worker": {
+          "$ref": "#/definitions/seatRouting"
+        },
+        "critic": {
+          "$ref": "#/definitions/seatRouting"
+        },
+        "scribe": {
+          "$ref": "#/definitions/seatRouting"
+        },
+        "grader": {
+          "$ref": "#/definitions/seatRouting"
+        }
+      },
+      "description": "Optional seat lanes for route --seat: who routes, leads, implements, criticises, writes up, and grades one task. Absent means the policy routes by kind only."
+    },
     "jev": {
       "type": "object",
       "additionalProperties": false,
@@ -354,7 +383,8 @@
       "enum": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ]
     },
     "harness": {
@@ -366,7 +396,8 @@
         "agy",
         "opencode",
         "copilot",
-        "cline"
+        "cline",
+        "local"
       ]
     },
     "candidate": {
@@ -464,6 +495,57 @@
         },
         "candidates": {
           "$ref": "#/definitions/candidateChain"
+        }
+      }
+    },
+    "seatTier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "effort": {
+          "$ref": "#/definitions/effort"
+        },
+        "effortCap": {
+          "$ref": "#/definitions/effort"
+        },
+        "candidates": {
+          "$ref": "#/definitions/candidateChain"
+        }
+      },
+      "description": "Per-difficulty override of a seat; an omitted field inherits the seat's."
+    },
+    "seatRouting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "effort",
+        "candidates"
+      ],
+      "properties": {
+        "effort": {
+          "$ref": "#/definitions/effort"
+        },
+        "effortCap": {
+          "$ref": "#/definitions/effort",
+          "description": "Highest effort any candidate in this seat may launch at."
+        },
+        "candidates": {
+          "$ref": "#/definitions/candidateChain"
+        },
+        "tiers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "easy": {
+              "$ref": "#/definitions/seatTier"
+            },
+            "medium": {
+              "$ref": "#/definitions/seatTier"
+            },
+            "hard": {
+              "$ref": "#/definitions/seatTier"
+            }
+          }
         }
       }
     },

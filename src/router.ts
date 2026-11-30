@@ -1,8 +1,21 @@
 import { AxiError } from "axi-sdk-js";
 
-import { capacityVerdict, type CapacityVerdict } from "./capacity.js";
+import {
+  evaluateGauges,
+  llamaSlotRefusal,
+  mergeGauges,
+  type CapacityVerdict,
+} from "./capacity.js";
+import { candidateFamilies, type Family } from "./families.js";
 import { resolveLaneCandidates } from "./policy/index.js";
-import type { Candidate, Difficulty, Kind, Policy } from "./policy/types.js";
+import type { Candidate, Difficulty, Effort, Kind, Policy, Seat } from "./policy/types.js";
+import {
+  capEffort,
+  isXhighModel,
+  resolveSeatLane,
+  SEAT_TRAITS,
+  type SeatLane,
+} from "./seats.js";
 import {
   profileIdentity,
   selectProfiles,
@@ -20,14 +33,23 @@ interface DecisionCandidate {
   effort?: string;
   provider: string;
   pool?: string;
+  /** Vendor families, on a seat or filtered route. */
+  families?: Family[];
 }
 
 interface Decision {
+  /** Present only on a seat route, so a kind route's shape is unchanged. */
+  seat?: Seat;
   harness: string;
   model?: string;
   effort?: string;
   provider: string;
   pool?: string;
+  /** The picked candidate's vendor families, on a seat or filtered route. */
+  families?: Family[];
+  excludedFamilies?: Family[];
+  /** The effort the policy declared, when a seat cap or the xhigh guard lowered it. */
+  effortCappedFrom?: string;
   reason: string;
   fallbacks: DecisionCandidate[];
   capacity: {
@@ -40,9 +62,15 @@ interface Decision {
 interface RoutedCandidate {
   candidate: Candidate;
   profile: EngineProfile;
+  families: Family[];
+  /** The effort the policy declared, before any seat cap lowered it. */
+  declaredEffort?: string;
 }
 
 export interface RouterResult {
+  /** The seat and exclusions the route ran under; both empty on a plain kind route. */
+  seat?: Seat;
+  excludedFamilies: Family[];
   report: SelectionReport;
   capacity: CapacityVerdict;
   routes: RoutedCandidate[];
@@ -50,25 +78,65 @@ export interface RouterResult {
   decision?: Decision;
 }
 
-interface RouteLaneParams {
+/**
+ * What a route is for: a kind lane, which needs its difficulty, or a seat,
+ * whose difficulty only picks a tier. A seat route ignores any kind.
+ */
+export type LaneTarget =
+  | { kind: Kind; difficulty: Difficulty; seat?: undefined }
+  | { seat: Seat; difficulty?: Difficulty; kind?: Kind };
+
+type RouteLaneParams = LaneTarget & {
   policy: Policy;
-  kind: Kind;
-  difficulty: Difficulty;
   project?: string;
+  /** Vendor families no candidate may belong to (the author's, for a review). */
+  excludeFamilies?: Family[];
+  /** Lift the xhigh loop guard for this route (a benchmark run). */
+  allowXhigh?: boolean;
   quota: QuotaRead;
   state: EngineState;
   now: number;
   home: string;
+};
+
+function targetLane(policy: Policy, target: LaneTarget): SeatLane {
+  if (target.seat === undefined) return policy.kinds[target.kind][target.difficulty];
+  const lane = resolveSeatLane(policy, target.seat, target.difficulty);
+  if (!lane) {
+    throw new AxiError(`policy defines no seat ${target.seat}`, "VALIDATION_ERROR", [
+      "Declare it under `seats` in the policy, or route with --kind and --difficulty",
+      "Run `llm-router-axi policy show --full` to inspect the active policy",
+    ]);
+  }
+  return lane;
 }
 
 /** Resolve the lane, evaluate every candidate, and assemble the decision. */
 export function routeLane(params: RouteLaneParams): RouterResult {
-  const { policy, kind, difficulty, quota, state, now, home } = params;
+  const { policy, quota, state, now, home } = params;
   const { project } = params;
   const projectRule = project && policy.projects && Object.hasOwn(policy.projects, project)
     ? policy.projects[project]
     : undefined;
-  const lane = policy.kinds[kind][difficulty];
+  const lane = targetLane(policy, params);
+  const excluded = params.excludeFamilies ?? [];
+  if (params.seat && SEAT_TRAITS[params.seat].crossFamily && excluded.length === 0) {
+    throw new AxiError(
+      `seat ${params.seat} requires --exclude-family <author vendor family>`,
+      "VALIDATION_ERROR",
+      [
+        `A ${params.seat} must come from a different vendor family than the work's author`,
+        "Pass the `families` of the lead or worker decision, e.g. --exclude-family claude",
+      ],
+    );
+  }
+  // The xhigh loop guard: a loop seat launches at most at `high` and takes no
+  // xhigh model, unless the policy or this call lifts it.
+  const guardXhigh =
+    params.seat !== undefined &&
+    SEAT_TRAITS[params.seat].loop &&
+    !(params.allowXhigh || policy.routing.allowXhighInLoops);
+  const effortCap = guardXhigh ? capEffort<Effort>("high", lane.effortCap) : lane.effortCap;
   const effort = projectRule?.effort ?? lane.effort;
   const candidates = resolveLaneCandidates(policy, {
     effort,
@@ -86,7 +154,21 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         "Fix the candidate in the policy (run `llm-router-axi policy show --full`)",
       ]);
     }
-    routed.push({ candidate, profile: resolved.profile });
+    const { profile } = resolved;
+    const declaredEffort = profile.effort;
+    if (profile.effort) profile.effort = capEffort(profile.effort, effortCap);
+    routed.push({
+      candidate,
+      profile,
+      ...(declaredEffort ? { declaredEffort } : {}),
+      families: candidateFamilies({
+        harness: profile.harness,
+        provider: profile.provider,
+        ...(profile.model ? { model: profile.model } : {}),
+        ...(candidate.pool ? { pool: candidate.pool } : {}),
+        poolWindows: profile.poolWindows ?? (profile.quotaWindow ? [profile.quotaWindow] : []),
+      }),
+    });
   }
 
   if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
@@ -98,43 +180,92 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
-  const profiles = routed.map((item) => item.profile);
-  const report = selectProfiles({
-    profiles,
-    ranks: profiles.map((_, index) => index),
-    quota,
-    settings: {
-      reservePercent: projectRule?.reservePercent ?? policy.routing.reservePercent,
-      telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
-      cooldownSeconds: policy.routing.cooldownSeconds,
-    },
-    now,
-    state,
-    home,
-  });
-  const capacity = capacityVerdict(policy, quota);
+  const refused: CandidateEvaluation[] = [];
+  const open: RoutedCandidate[] = [];
+  for (const route of routed) {
+    const family = route.families.find((item) => excluded.includes(item));
+    if (family !== undefined) {
+      refused.push(refusal(route.profile, `vendor family ${family} is excluded`));
+    } else if (excluded.length > 0 && route.families.length === 0) {
+      // No harness, provider, or model name places this candidate, so it
+      // cannot be shown to differ from the author: fail closed.
+      refused.push(refusal(
+        route.profile,
+        `unknown vendor family cannot be shown to differ from ${excluded.join(", ")}`,
+      ));
+    } else if (guardXhigh && isXhighModel(route.profile.model)) {
+      refused.push(refusal(
+        route.profile,
+        `xhigh model is refused in loop seat ${params.seat} (pass --allow-xhigh for a benchmark run)`,
+      ));
+    } else {
+      open.push(route);
+    }
+  }
+
+  const gauges = mergeGauges(quota);
+  const profiles = open.map((item) => item.profile);
+  const report: SelectionReport = profiles.length > 0
+    ? selectProfiles({
+        profiles,
+        ranks: profiles.map((_, index) => index),
+        quota,
+        settings: {
+          reservePercent: projectRule?.reservePercent ?? policy.routing.reservePercent,
+          telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+          cooldownSeconds: policy.routing.cooldownSeconds,
+        },
+        now,
+        state,
+        home,
+        localRefusal: llamaSlotRefusal(policy.capacity, gauges),
+      })
+    : {
+        ok: false,
+        exitCode: 3,
+        reason: refused.every((item) => item.detail.startsWith("vendor family"))
+          ? "every candidate is in an excluded vendor family"
+          : "every candidate is refused before pricing",
+        evaluations: [],
+        state,
+      };
+  const capacity = evaluateGauges(policy, gauges);
 
   const result: RouterResult = {
+    ...(params.seat ? { seat: params.seat } : {}),
+    excludedFamilies: excluded,
     report,
     capacity,
     routes: routed,
-    evaluations: report.evaluations,
+    evaluations: [...refused, ...report.evaluations],
   };
   if (!report.ok || !report.selected) {
     return result;
   }
 
   const byProfile = new Map<EngineProfile, CandidateEvaluation>();
-  for (const evaluation of report.evaluations) {
+  for (const evaluation of result.evaluations) {
     byProfile.set(evaluation.profile, evaluation);
   }
 
-  const selectedIndex = profiles.indexOf(report.selected);
-  const selectedRoute = routed[selectedIndex];
+  const selectedIndex = routed.findIndex((item) => item.profile === report.selected);
+  const selectedRoute = routed[selectedIndex] as RoutedCandidate;
   const selectedEval = byProfile.get(report.selected);
 
+  // A seat or filtered route reports vendor families, so the caller can pass
+  // them to the next seat's --exclude-family; a plain kind route does not.
+  const describe = (route: RoutedCandidate): DecisionCandidate => ({
+    ...decisionCandidate(policy, route.candidate, route.profile),
+    ...(params.seat || excluded.length > 0 ? { families: route.families } : {}),
+  });
+
   const decision: Decision = {
-    ...decisionCandidate(policy, selectedRoute.candidate, report.selected),
+    ...(params.seat ? { seat: params.seat } : {}),
+    ...describe(selectedRoute),
+    ...(excluded.length > 0 ? { excludedFamilies: excluded } : {}),
+    ...(selectedRoute.declaredEffort && selectedRoute.declaredEffort !== report.selected.effort
+      ? { effortCappedFrom: selectedRoute.declaredEffort }
+      : {}),
     reason: selectedEval?.detail ?? "eligible",
     fallbacks: [],
     capacity: {
@@ -152,7 +283,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     if (profileIdentity(route.profile) === selectedIdentity) continue;
     const evaluation = byProfile.get(route.profile);
     if (!evaluation?.eligible) continue;
-    decision.fallbacks.push(decisionCandidate(policy, route.candidate, route.profile));
+    decision.fallbacks.push(describe(route));
     if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
   }
 
@@ -172,5 +303,18 @@ function decisionCandidate(
     ...(profile.effort ? { effort: profile.effort } : {}),
     provider: profile.provider,
     ...(pool ? { pool } : {}),
+  };
+}
+
+/** A candidate the router itself drops before the selector prices it. */
+function refusal(profile: EngineProfile, detail: string): CandidateEvaluation {
+  return {
+    profile,
+    provider: profile.provider,
+    windowId: null,
+    eligible: false,
+    reason: `candidate provider=${profile.provider} unavailable: ${detail}`,
+    detail,
+    spendPriority: null,
   };
 }

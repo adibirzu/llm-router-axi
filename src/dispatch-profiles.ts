@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { AxiError } from "axi-sdk-js";
 
-import type { EngineProfile } from "./selector.js";
+import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
  * A faithful port of `fm-dispatch-select.mjs`'s `parseProfiles`/`cleanProfile`
@@ -29,6 +29,7 @@ export const VERIFIED_HARNESSES: ReadonlySet<string> = new Set([
   "agy",
   "cline",
   "copilot",
+  LOCAL_PROVIDER,
 ]);
 
 /** Providers a candidate may be metered on (quota telemetry identities). */
@@ -40,6 +41,7 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  LOCAL_PROVIDER,
 ]);
 
 export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
@@ -49,7 +51,23 @@ export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
   ["cursor", "cursor"],
   ["agy", "agy"],
   ["opencode", "opencode"],
+  [LOCAL_PROVIDER, LOCAL_PROVIDER],
 ]);
+
+/**
+ * Whether a harness may be metered on a provider. A native harness takes only
+ * its own provider, except opencode: it is metered on whichever OpenCode row
+ * is live (the quota-axi `opencode-go` identity or the legacy `opencode`
+ * row), and it is also the client that fronts the unmetered local gateway.
+ */
+export function nativeCompatible(harness: string, provider: string): boolean {
+  const native = NATIVE_PROVIDER.get(harness);
+  return (
+    !native ||
+    provider === native ||
+    (harness === "opencode" && (provider === "opencode-go" || provider === LOCAL_PROVIDER))
+  );
+}
 
 export interface DispatchProfile {
   /** The launch/pricing profile handed to the selection engine. */
@@ -128,14 +146,7 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       typeof candidate["provider"] === "string" && candidate["provider"]
         ? (candidate["provider"] as string)
         : undefined;
-    // The opencode harness is metered on whichever OpenCode row is live: the
-    // quota-axi `opencode-go` identity or the legacy `opencode` row, so both
-    // spellings are native-compatible for that harness alone.
-    const nativeOk =
-      !nativeProvider ||
-      !explicitProvider ||
-      explicitProvider === nativeProvider ||
-      (harness === "opencode" && explicitProvider === "opencode-go");
+    const nativeOk = !explicitProvider || nativeCompatible(harness, explicitProvider);
     if (!nativeOk) die(`native harness ${harness} requires provider ${nativeProvider}`);
     const model = typeof candidate["model"] === "string" ? (candidate["model"] as string) : undefined;
     if (

@@ -1,4 +1,4 @@
-export type Effort = "low" | "medium" | "high";
+export type Effort = "low" | "medium" | "high" | "xhigh";
 
 export type Harness =
   | "claude"
@@ -8,11 +8,19 @@ export type Harness =
   | "agy"
   | "opencode"
   | "copilot"
-  | "cline";
+  | "cline"
+  | "local";
 
 export type Kind = "ship" | "scout" | "review" | "architecture" | "admin";
 
 export type Difficulty = "easy" | "medium" | "hard";
+
+/**
+ * The seats of a multi-LLM loop. A seat names the role a model plays in one
+ * task (who routes, leads, implements, criticises, writes up, grades), so the
+ * same task can put different vendors in different chairs.
+ */
+export type Seat = "router" | "lead" | "worker" | "critic" | "scribe" | "grader";
 
 export interface Candidate {
   harness: Harness;
@@ -26,6 +34,19 @@ export interface Candidate {
 export interface DifficultyLane {
   effort: Effort;
   candidates: Array<string | Candidate>;
+}
+
+/** A per-difficulty override of a seat; an omitted field inherits the seat's. */
+export interface SeatTier {
+  effort?: Effort;
+  effortCap?: Effort;
+  candidates?: DifficultyLane["candidates"];
+}
+
+export interface SeatRouting extends DifficultyLane {
+  /** Highest effort any candidate in this seat may launch at. */
+  effortCap?: Effort;
+  tiers?: Partial<Record<Difficulty, SeatTier>>;
 }
 
 export type ProjectRouting = {
@@ -48,6 +69,12 @@ export interface RoutingSettings {
   cooldownSeconds: number;
   telemetryMaxAgeSeconds: number;
   maxFallbacks: number;
+  /**
+   * Whether a loop seat (lead, worker, critic) may launch at `xhigh`. Absent
+   * means false: the router steps an xhigh effort down to `high` there and
+   * refuses an xhigh model, unless `--allow-xhigh` is passed.
+   */
+  allowXhighInLoops?: boolean;
 }
 
 export type MemoryPressureMax = "normal" | "warn" | "ignore";
@@ -155,6 +182,11 @@ export interface Policy {
   spendPriority: SpendPrioritySettings;
   candidateGroups: Record<string, Candidate[]>;
   projects?: Record<string, ProjectRouting>;
+  /**
+   * Optional seat lanes for `route --seat`. Absent means the policy routes by
+   * kind only; older policy files without it keep validating.
+   */
+  seats?: Partial<Record<Seat, SeatRouting>>;
   /**
    * Optional Jev settings (slice 3 shadow hook). Absent means every Jev
    * hook is disabled; older policy files without it keep validating.

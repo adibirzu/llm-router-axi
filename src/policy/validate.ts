@@ -22,7 +22,8 @@ const validateShape = ajv.compile(POLICY_SCHEMA);
  * 1. JSON Schema shape (`policy.schema.json`) — types, ranges, enums, and
  *    `additionalProperties: false` so a typo is refused rather than ignored.
  * 2. Referential integrity the schema cannot express — every candidate group
- *    name a lane references must be declared under `candidateGroups`.
+ *    name a lane, seat, or project references must be declared under
+ *    `candidateGroups`.
  */
 export function validatePolicy(value: unknown): PolicyValidation {
   const issues: PolicyIssue[] = [];
@@ -132,6 +133,17 @@ function checkGroupReferences(policy: Policy): PolicyIssue[] {
       const lane = lanes[difficulty];
       lane.candidates.forEach((entry, index) => {
         checkReference(entry, `/kinds/${kind}/${difficulty}/candidates/${index}`);
+      });
+    }
+  }
+
+  for (const [seat, routing] of Object.entries(policy.seats ?? {})) {
+    routing.candidates.forEach((entry, index) => {
+      checkReference(entry, `/seats/${seat}/candidates/${index}`);
+    });
+    for (const [difficulty, tier] of Object.entries(routing.tiers ?? {})) {
+      tier.candidates?.forEach((entry, index) => {
+        checkReference(entry, `/seats/${seat}/tiers/${difficulty}/candidates/${index}`);
       });
     }
   }

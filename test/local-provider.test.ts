@@ -1,0 +1,238 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { validatePolicy } from "../src/policy/index.js";
+import { cloneDefault, fresh, GENERATED_AT, NOW, run, usage, useSandbox } from "./helpers.js";
+
+const sandbox = useSandbox("local");
+
+type Json = Record<string, unknown>;
+
+const LOCAL = { harness: "opencode", provider: "local", model: "adi-qwen3.8-flash-next" };
+const GO = {
+  harness: "opencode",
+  provider: "opencode",
+  pool: "opencode-go",
+  model: "opencode-go/qwen3.8-flash",
+};
+
+function localPolicy(candidates: unknown[] = [LOCAL, GO]): Json {
+  const policy = cloneDefault() as unknown as Json;
+  (policy.spendPriority as Json).preferExpiring = false;
+  ((policy.kinds as Json).ship as Json).medium = { effort: "medium", candidates };
+  return policy;
+}
+
+/** A machine fixture with every gauge healthy and the given llama slot state. */
+function machine(llama: { free: boolean | null; busy: number | null; total?: number | null }): Json {
+  return {
+    agents: 1,
+    agentCeiling: 50,
+    loadPerCore: 0.1,
+    memoryFreePct: 60,
+    memoryPressure: "normal",
+    swapUsedPct: 5,
+    swapouts: 0,
+    suiteSlotFree: true,
+    suiteCount: 0,
+    llamaParallel: null,
+    llamaSlotsTotal: llama.total ?? null,
+    llamaSlotsBusy: llama.busy,
+    llamaSlotFree: llama.free,
+  };
+}
+
+function useMachine(llama: Parameters<typeof machine>[0]): void {
+  const path = join(sandbox.dir(), "machine.json");
+  writeFileSync(path, JSON.stringify(machine(llama)));
+  process.env.LLM_ROUTER_MACHINE_JSON = path;
+}
+
+function goUsage(extra: Json = {}): string {
+  return sandbox.writeJson("usage.json", {
+    ...(usage([
+      {
+        provider: "opencode-go",
+        state: { status: "fresh", stale: false },
+        windows: [
+          { id: "rolling", percentRemaining: 90, resetsAt: "2026-01-01T03:00:00Z" },
+          { id: "weekly", percentRemaining: 90 },
+        ],
+      },
+    ]) as Json),
+    ...extra,
+  });
+}
+
+const SHIP = ["--kind", "ship", "--difficulty", "medium", "--now", NOW];
+
+describe("policy local candidates", () => {
+  it("accepts provider local on the opencode and local harnesses", () => {
+    const policy = localPolicy([
+      LOCAL,
+      { harness: "local", provider: "local", model: "gemma4" },
+    ]);
+    expect(validatePolicy(policy)).toMatchObject({ ok: true });
+  });
+
+  it("still refuses a harness outside the enum", () => {
+    expect(validatePolicy(localPolicy([{ harness: "ollama", provider: "local" }])).ok).toBe(false);
+  });
+});
+
+describe("route with an unmetered local candidate", () => {
+  it("routes local with no usage telemetry at all", async () => {
+    sandbox.writePolicy(localPolicy([LOCAL]));
+    const result = await run(["route", ...SHIP, "--json"]);
+    expect(result.exitCode).toBe(0);
+    const decision = JSON.parse(result.output) as Json;
+    expect(decision).toMatchObject({
+      harness: "opencode",
+      provider: "local",
+      model: "adi-qwen3.8-flash-next",
+      effort: "medium",
+      reason: "unmetered local provider",
+    });
+    expect(decision.pool).toBeUndefined();
+  });
+
+  it("does not block local on stale telemetry that refuses a metered lane", async () => {
+    sandbox.writePolicy(localPolicy());
+    const stale = sandbox.writeJson("stale.json", {
+      ...(usage([fresh("opencode-go", 90, "rolling")]) as Json),
+      generatedAt: "2025-12-01T00:00:00Z",
+    });
+    const result = await run(["explain", ...SHIP, "--usage-json", stale, "--json"]);
+    expect(JSON.parse(result.output)).toMatchObject({
+      selected: { harness: "opencode", provider: "local" },
+      candidates: [
+        { rank: 1, provider: "local", decision: "eligible",
+          reason: "candidate provider=local eligible: unmetered local provider" },
+        { rank: 2, provider: "opencode-go", decision: "refused" },
+      ],
+    });
+  });
+
+  it("keeps its declared rank ahead of a metered lane", async () => {
+    sandbox.writePolicy(localPolicy());
+    const result = await run(["route", ...SHIP, "--usage-json", goUsage(), "--json"]);
+    expect(JSON.parse(result.output)).toMatchObject({
+      provider: "local",
+      fallbacks: [{ provider: "opencode-go", model: "opencode-go/qwen3.8-flash" }],
+    });
+  });
+
+  it("prints fm-spawn flags for the local harness", async () => {
+    sandbox.writePolicy(localPolicy([{ harness: "local", provider: "local", model: "gemma4" }]));
+    const result = await run(["route", ...SHIP, "--flags"]);
+    expect(result.output.trim()).toBe("--harness local --model gemma4 --effort medium");
+  });
+
+  it("refuses a native harness that claims the local provider", async () => {
+    sandbox.writePolicy(localPolicy([{ harness: "claude", provider: "local" }]));
+    const result = await run(["route", ...SHIP]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("native harness claude requires provider claude");
+  });
+});
+
+describe("local llama slot admission", () => {
+  it("skips local when telemetry reports every slot busy, without refusing the spawn", async () => {
+    sandbox.writePolicy(localPolicy());
+    const usageFile = goUsage({
+      machine: { llamaSlotFree: false, llamaSlotsBusy: 2, llamaSlotsTotal: 2 },
+    });
+    const result = await run(["explain", ...SHIP, "--usage-json", usageFile, "--json"]);
+    const explained = JSON.parse(result.output) as Json;
+    expect(explained).toMatchObject({
+      selected: { provider: "opencode-go" },
+      capacity: { ok: true },
+      candidates: [
+        { provider: "local", decision: "refused",
+          reason: expect.stringContaining("local llama slots are full (2/2)") },
+        { provider: "opencode-go", decision: "eligible" },
+      ],
+    });
+  });
+
+  it("derives a full pool from the busy count and capacity.llamaParallel when llamaSlotFree is null", async () => {
+    const policy = localPolicy();
+    (policy.capacity as Json).llamaParallel = 3;
+    sandbox.writePolicy(policy);
+    useMachine({ free: null, busy: 3 });
+    const full = await run(["route", ...SHIP, "--usage-json", goUsage(), "--json"]);
+    expect(JSON.parse(full.output)).toMatchObject({ provider: "opencode-go" });
+
+    useMachine({ free: null, busy: 2 });
+    const room = await run(["route", ...SHIP, "--usage-json", goUsage(), "--json"]);
+    expect(JSON.parse(room.output)).toMatchObject({ provider: "local" });
+  });
+
+  it("admits local when no slot gauge is readable", async () => {
+    sandbox.writePolicy(localPolicy());
+    useMachine({ free: null, busy: null });
+    const result = await run(["route", ...SHIP, "--usage-json", goUsage(), "--json"]);
+    expect(JSON.parse(result.output)).toMatchObject({ provider: "local" });
+  });
+
+  it("fails closed as NO_ELIGIBLE_CANDIDATE, not a capacity refusal, when only local is listed", async () => {
+    sandbox.writePolicy(localPolicy([LOCAL]));
+    useMachine({ free: false, busy: 2, total: 2 });
+    const result = await run(["route", ...SHIP]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("code: NO_ELIGIBLE_CANDIDATE");
+    expect(result.output).not.toContain("CAPACITY_REFUSED");
+  });
+});
+
+describe("local cooldown", () => {
+  it("parks local after a recorded rate limit like any other provider", async () => {
+    sandbox.writePolicy(localPolicy());
+    const recorded = await run([
+      "record", "--provider", "local", "--outcome", "rate_limit", "--task", "t-1", "--now", NOW,
+    ]);
+    expect(recorded.exitCode).toBe(0);
+    const result = await run(["explain", ...SHIP, "--usage-json", goUsage(), "--json"]);
+    expect(JSON.parse(result.output)).toMatchObject({
+      selected: { provider: "opencode-go" },
+      candidates: [
+        { provider: "local", decision: "refused", reason: expect.stringContaining("cooldown until epoch") },
+        { provider: "opencode-go", decision: "eligible" },
+      ],
+    });
+  });
+});
+
+describe("select with a local profile", () => {
+  it.each([
+    ['[{"harness":"local","model":"gemma4"}]', { harness: "local", provider: "local", model: "gemma4" }],
+    ['[{"harness":"opencode","provider":"local","model":"adi-glm53-flash-exl3"}]',
+      { harness: "opencode", provider: "local", model: "adi-glm53-flash-exl3" }],
+  ])("selects %s without quota telemetry", async (input, launch) => {
+    const result = await run(["select", input, "--now", NOW]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.output)).toEqual(launch);
+  });
+
+  it("refuses local on a native harness with the frozen string", async () => {
+    const result = await run(["select", '[{"harness":"codex","provider":"local"}]', "--now", NOW]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("native harness codex requires provider codex");
+  });
+
+  it("skips a local profile whose slots are full", async () => {
+    const quota = sandbox.writeJson("quota.json", {
+      generatedAt: GENERATED_AT,
+      providers: [fresh("claude", 80)],
+      machine: { llamaSlotFree: false, llamaSlotsBusy: 2, llamaSlotsTotal: 2 },
+    });
+    const result = await run([
+      "select", '[{"harness":"local","model":"gemma4"},{"harness":"claude"}]',
+      "--quota-json", quota, "--now", NOW,
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.output)).toEqual({ harness: "claude", provider: "claude" });
+  });
+});

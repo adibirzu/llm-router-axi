@@ -4,17 +4,14 @@ import { dirname, join } from "node:path";
 
 import { stateDir } from "./policy/index.js";
 import type { Candidate, Policy } from "./policy/types.js";
-import type { EngineProfile, QuotaProvider, QuotaRead, QuotaTelemetry } from "./selector.js";
-
-/** Provider identity is the router's job: native harnesses resolve by name. */
-const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
-  ["claude", "claude"],
-  ["codex", "codex"],
-  ["grok", "grok"],
-  ["cursor", "cursor"],
-  ["agy", "agy"],
-  ["opencode", "opencode"],
-]);
+import { NATIVE_PROVIDER, nativeCompatible } from "./dispatch-profiles.js";
+import {
+  LOCAL_PROVIDER,
+  type EngineProfile,
+  type QuotaProvider,
+  type QuotaRead,
+  type QuotaTelemetry,
+} from "./selector.js";
 
 /**
  * Telemetry identity of the paid OpenCode subscription. quota-axi publishes
@@ -120,14 +117,10 @@ export function loadUsage(
 
 type ProviderResolution = { provider: string } | { error: string };
 
+/** Provider identity is the router's job: native harnesses resolve by name. */
 function resolveProvider(harness: string, provider: string): ProviderResolution {
-  const native = NATIVE_PROVIDER.get(harness);
-  const nativeCompatible =
-    !native ||
-    provider === native ||
-    (harness === "opencode" && provider === OPENCODE_GO_TELEMETRY);
-  if (!nativeCompatible) {
-    return { error: `native harness ${harness} requires provider ${native}` };
+  if (!nativeCompatible(harness, provider)) {
+    return { error: `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}` };
   }
   if (!provider) {
     return { error: `provider identity is unresolved or unsupported for harness ${harness}` };
@@ -161,6 +154,8 @@ function resolvePool(
   providerName: string,
   quota: QuotaRead,
 ): PoolDeclaration {
+  // The local provider is unmetered: there is no pool to price it on.
+  if (providerName === LOCAL_PROVIDER) return {};
   const provider = usageProvider(quota, providerName);
   const declared = candidate.pool ?? opencodeDefaultPool(policy, candidate, provider);
 
@@ -336,7 +331,7 @@ export function candidatePoolName(
   candidate: Candidate,
 ): string | undefined {
   if (candidate.pool) return candidate.pool;
-  if (candidate.harness !== "opencode") return undefined;
+  if (candidate.harness !== "opencode" || candidate.provider === LOCAL_PROVIDER) return undefined;
   const model = candidate.model ?? "";
   if (model.startsWith("opencode-go/")) return policy.pools.opencode.go;
   if (model.startsWith("opencode/")) return policy.pools.opencode.free;

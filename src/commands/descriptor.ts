@@ -1,4 +1,11 @@
-import type { FlagSpec } from "../args.js";
+import { AxiError } from "axi-sdk-js";
+
+import { requireEnum, requireInteger, type FlagSpec, type ParsedArgs } from "../args.js";
+import { FAMILY_ALIASES, FAMILY_VALUES, normalizeFamily, type Family } from "../families.js";
+import type { LaneTarget } from "../router.js";
+import { SEAT_VALUES } from "../seats.js";
+
+export { SEAT_VALUES };
 
 export const KIND_VALUES = [
   "ship",
@@ -47,6 +54,20 @@ export const DESCRIPTOR_FLAGS: FlagSpec[] = [
   },
   { name: "--project", value: "name", description: "Project policy slug" },
   {
+    name: "--seat",
+    value: SEAT_VALUES.join("|"),
+    description: "Route a seat lane from the policy `seats` block instead of a kind lane",
+  },
+  {
+    name: "--exclude-family",
+    value: "vendor[,vendor]",
+    description: `Skip candidates in these vendor families (${FAMILY_VALUES.join("|")})`,
+  },
+  {
+    name: "--allow-xhigh",
+    description: "Lift the xhigh loop guard for this route (a benchmark run)",
+  },
+  {
     name: "--usage-json",
     value: "path",
     description: "Read usage telemetry from this file instead of usage-axi",
@@ -72,3 +93,88 @@ export const DECISION_FIELDS = [
 ] as const;
 
 export const FM_SPAWN_FLAGS = "--harness X --model Y --effort Z" as const;
+
+/** The parsed task descriptor `route` and `explain` share. */
+export interface Descriptor {
+  target: LaneTarget;
+  excludeFamilies: Family[];
+  allowXhigh: boolean;
+  surface?: (typeof SURFACE_VALUES)[number];
+  project?: string;
+  usageJson?: string;
+  now?: number;
+}
+
+/**
+ * Validate the descriptor flags. A seat route needs only `--seat`; a kind
+ * route needs both `--kind` and `--difficulty`.
+ */
+export function parseDescriptor(
+  command: "route" | "explain",
+  { values, booleans }: ParsedArgs,
+): Descriptor {
+  const kind = requireEnum(values.get("--kind"), "--kind", KIND_VALUES);
+  const difficulty = requireEnum(
+    values.get("--difficulty"),
+    "--difficulty",
+    DIFFICULTY_VALUES,
+  );
+  const surface = requireEnum(values.get("--surface"), "--surface", SURFACE_VALUES);
+  const seat = requireEnum(values.get("--seat"), "--seat", SEAT_VALUES);
+  const now = requireInteger(values.get("--now"), "--now");
+
+  let target: LaneTarget;
+  if (seat !== undefined) {
+    target = { seat, ...(difficulty ? { difficulty } : {}), ...(kind ? { kind } : {}) };
+  } else if (kind !== undefined && difficulty !== undefined) {
+    target = { kind, difficulty };
+  } else {
+    const missing = [
+      kind === undefined ? "--kind" : undefined,
+      difficulty === undefined ? "--difficulty" : undefined,
+    ].filter((value): value is string => value !== undefined);
+    throw new AxiError(
+      `${command} is missing required flag${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}`,
+      "VALIDATION_ERROR",
+      [
+        `Usage: llm-router-axi ${command} --kind <kind> --difficulty <level>`,
+        `Or route a seat: llm-router-axi ${command} --seat <${SEAT_VALUES.join("|")}>`,
+      ],
+    );
+  }
+
+  const project = values.get("--project");
+  const usageJson = values.get("--usage-json");
+  return {
+    target,
+    excludeFamilies: parseFamilies(values.get("--exclude-family")),
+    allowXhigh: booleans.has("--allow-xhigh"),
+    ...(surface ? { surface } : {}),
+    ...(project !== undefined ? { project } : {}),
+    ...(usageJson ? { usageJson } : {}),
+    ...(now !== undefined ? { now } : {}),
+  };
+}
+
+/** The descriptor flags that reproduce a target, for a help hint. */
+export function targetFlags(target: LaneTarget): string {
+  if (target.seat !== undefined) {
+    return `--seat ${target.seat}${target.difficulty ? ` --difficulty ${target.difficulty}` : ""}`;
+  }
+  return `--kind ${target.kind} --difficulty ${target.difficulty}`;
+}
+
+function parseFamilies(value: string | undefined): Family[] {
+  const families: Family[] = [];
+  for (const name of (value ?? "").split(",").map((item) => item.trim()).filter(Boolean)) {
+    const family = normalizeFamily(name);
+    if (!family) {
+      throw new AxiError(`invalid value for --exclude-family: ${name}`, "VALIDATION_ERROR", [
+        `--exclude-family takes vendor families: ${FAMILY_VALUES.join(" | ")}`,
+        `aliases: ${FAMILY_VALUES.flatMap((item) => FAMILY_ALIASES[item].slice(1)).join(", ")}`,
+      ]);
+    }
+    if (!families.includes(family)) families.push(family);
+  }
+  return families;
+}

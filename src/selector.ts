@@ -8,6 +8,13 @@ import { createHash } from "node:crypto";
  * firstmate selector; do not reword them.
  */
 
+/**
+ * The unmetered local provider (a self-hosted gateway). It has no quota
+ * telemetry row and no quota window, so it is never priced or aged out; the
+ * only things that hold it back are a cooldown and its own slot pool.
+ */
+export const LOCAL_PROVIDER = "local";
+
 export interface EngineProfile {
   harness: string;
   provider: string;
@@ -462,6 +469,11 @@ export function selectProfiles(params: {
    * spendPriority rotation.
    */
   ranks?: number[];
+  /**
+   * Why the local provider cannot take another agent right now (its slot
+   * pool is full), or null/absent when it can or the pool is unreadable.
+   */
+  localRefusal?: string | null;
 }): SelectionReport {
   const { profiles, quota, settings, now, home } = params;
   const state = structuredCloneState(params.state);
@@ -495,6 +507,25 @@ export function selectProfiles(params: {
           spendPriority: null,
           ...(line ? { cooldown: line } : {}),
         });
+      }
+      continue;
+    }
+    if (provider === LOCAL_PROVIDER) {
+      const refusal = params.localRefusal ?? null;
+      const detail = refusal ?? "unmetered local provider";
+      for (const profile of providerProfiles) {
+        evaluations.push({
+          profile,
+          provider,
+          windowId: null,
+          eligible: refusal === null,
+          reason: `candidate provider=${provider} ${refusal === null ? "eligible" : "unavailable"}: ${detail}`,
+          detail,
+          spendPriority: null,
+        });
+      }
+      if (refusal === null) {
+        eligibleProviders.push({ provider, profiles: providerProfiles, telemetry: { provider } });
       }
       continue;
     }

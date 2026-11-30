@@ -15,6 +15,7 @@ import {
 } from "../policy/index.js";
 import type { Policy } from "../policy/types.js";
 import { collapseHome, helpBlock, toon } from "../render.js";
+import { resolveSeatLane, SEAT_VALUES } from "../seats.js";
 
 const KINDS = ["ship", "scout", "review", "architecture", "admin"] as const;
 const DIFFICULTIES = ["easy", "medium", "hard"] as const;
@@ -221,6 +222,7 @@ function policyShow(args: string[]): string {
       },
     },
     { lanes: laneRows },
+    ...(policy.seats ? [{ seats: seatSummary(policy) }] : []),
   ];
 
   if (full) {
@@ -264,6 +266,7 @@ function policyValidate(args: string[]): string {
         version: read.policy.version,
         lanes: laneCount(),
         candidateGroups: Object.keys(read.policy.candidateGroups),
+        ...(read.policy.seats ? { seats: Object.keys(read.policy.seats) } : {}),
       },
       null,
       2,
@@ -279,6 +282,7 @@ function policyValidate(args: string[]): string {
         version: read.policy.version,
         lanes: laneCount(),
         candidateGroups: Object.keys(read.policy.candidateGroups).join(", "),
+        ...(read.policy.seats ? { seats: Object.keys(read.policy.seats).join(", ") } : {}),
       },
     },
     helpBlock([
@@ -319,6 +323,31 @@ function laneSummary(policy: Policy): Array<Record<string, unknown>> {
         kind,
         difficulty,
         effort: lane.effort,
+        candidates: candidates.length,
+        first: first ? (first.model ?? first.harness) : "none",
+      });
+    }
+  }
+  return rows;
+}
+
+/** One row per seat and declared tier; `base` is the seat with no tier applied. */
+function seatSummary(policy: Policy): Array<Record<string, unknown>> {
+  const rows: Array<Record<string, unknown>> = [];
+  for (const seat of SEAT_VALUES) {
+    const routing = policy.seats?.[seat];
+    if (!routing) continue;
+    const tiers = DIFFICULTIES.filter((difficulty) => routing.tiers?.[difficulty]);
+    for (const tier of [undefined, ...tiers]) {
+      const lane = resolveSeatLane(policy, seat, tier);
+      if (!lane) continue;
+      const candidates = resolveLaneCandidates(policy, lane);
+      const first = candidates[0];
+      rows.push({
+        seat,
+        tier: tier ?? "base",
+        effort: lane.effort,
+        effortCap: lane.effortCap ?? "none",
         candidates: candidates.length,
         first: first ? (first.model ?? first.harness) : "none",
       });

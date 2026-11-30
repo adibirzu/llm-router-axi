@@ -1,18 +1,20 @@
 import { AxiError } from "axi-sdk-js";
 
-import { parseArgs, requireEnum, requireInteger, type FlagSpec } from "../args.js";
+import { parseArgs, requireEnum, type FlagSpec } from "../args.js";
 import {
   DECISION_FIELDS,
   DESCRIPTOR_FLAGS,
-  DIFFICULTY_VALUES,
   FM_SPAWN_FLAGS,
-  KIND_VALUES,
-  SURFACE_VALUES,
+  parseDescriptor,
+  SEAT_VALUES,
+  targetFlags,
 } from "./descriptor.js";
 import { chainCommand } from "./chain.js";
 import { evaluateDescriptor } from "./evaluate.js";
+import { FAMILY_VALUES } from "../families.js";
 import { JEV_FREEZE, runRouteShadow, type ShadowDecision } from "../jev/shadow.js";
 import type { FetchImpl } from "../jev/client.js";
+import { MCP_MODE_VALUES, mcpPlan, parseMcpServers, type McpPlan } from "../mcp.js";
 import { helpBlock, toon } from "../render.js";
 import type { RouterResult } from "../router.js";
 
@@ -20,10 +22,22 @@ const ROUTE_FLAGS: FlagSpec[] = [
   ...DESCRIPTOR_FLAGS,
   { name: "--task", value: "text|file|-", description: "Task text for the Jev shadow hook only; never affects the routing decision" },
   { name: "--flags", description: `Print ${FM_SPAWN_FLAGS} for fm-spawn` },
+  {
+    name: "--mcp-mode",
+    value: MCP_MODE_VALUES.join("|"),
+    description: "MCP servers the launch should start; defaults to none on a --seat route",
+  },
+  {
+    name: "--mcp-servers",
+    value: "name[,name]",
+    description: "Configured MCP servers to switch off by name in --mcp-mode none",
+  },
 ];
 
 export const ROUTE_HELP = `usage: llm-router-axi route --kind <kind> --difficulty <level> [--surface <surface>] [flags]
+       llm-router-axi route --seat <seat> [--difficulty <level>] [--exclude-family <vendor>] [flags]
 description: Choose one harness/model/effort from the policy lanes plus live usage.
+  --seat routes a seat lane from the policy \`seats\` block instead of a kind lane.
   Spawn admission never refuses because a test suite is running; gate a suite
   start with \`llm-router-axi capacity --for suite\`.
   ${JEV_FREEZE}
@@ -34,19 +48,33 @@ inputs:
   --size <changed-lines>       optional size hint
   --needs <a,b,c>              optional capability needs (vision, long-context, tools)
   --project <name>             optional project policy slug
+  --seat <${SEAT_VALUES.join("|")}>
+                               route a seat lane; --kind is not needed and --difficulty picks a tier
+  --exclude-family <vendor[,vendor]>
+                               skip candidates in these vendor families (${FAMILY_VALUES.join("|")});
+                               required for critic and grader: pass the author's families
+  --allow-xhigh                lift the xhigh loop guard (lead, worker, critic otherwise step xhigh
+                               down to high and refuse an xhigh model)
+  --mcp-mode <${MCP_MODE_VALUES.join("|")}>    MCP servers the launch starts; defaults to none on a --seat route
+  --mcp-servers <name[,name]>  configured MCP servers to switch off by name in --mcp-mode none
   --task <text|file|->         task text for the Jev shadow hook only (never affects routing; recorded only when jev.shadow is enabled)
   --usage-json <path>          usage telemetry fixture instead of usage-axi
   --now <epoch>                fix the current epoch second (test seam)
   --json                       emit the same decision as JSON
-  --flags                      print exactly ${FM_SPAWN_FLAGS}
+  --flags                      print exactly ${FM_SPAWN_FLAGS}; in --mcp-mode none the
+                               harness's zero-MCP launch flags follow on the same line
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
+    a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
+    an active --mcp-mode adds mcp{mode,harnessFlags,note}
 flags[${ROUTE_FLAGS.length + 1}]:
 ${ROUTE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
 examples:
   llm-router-axi route --kind ship --difficulty medium --surface backend
   llm-router-axi route --kind review --difficulty hard --surface docs --json
   llm-router-axi route --kind scout --difficulty easy --surface mixed --flags
+  llm-router-axi route --seat lead --difficulty hard --json
+  llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
 export interface RouteDeps {
@@ -63,60 +91,55 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   if (args.includes("--help") || args.includes("-h")) {
     return ROUTE_HELP;
   }
-  const { values, booleans } = parseArgs("route", args, ROUTE_FLAGS);
+  const parsed = parseArgs("route", args, ROUTE_FLAGS);
+  const { values, booleans } = parsed;
 
-  const kind = requireEnum(values.get("--kind"), "--kind", KIND_VALUES);
-  const difficulty = requireEnum(
-    values.get("--difficulty"),
-    "--difficulty",
-    DIFFICULTY_VALUES,
-  );
-  const surface = requireEnum(values.get("--surface"), "--surface", SURFACE_VALUES);
-  const now = requireInteger(values.get("--now"), "--now");
-
-  const missing = [
-    kind === undefined ? "--kind" : undefined,
-    difficulty === undefined ? "--difficulty" : undefined,
-  ].filter((value): value is string => value !== undefined);
-  if (missing.length > 0) {
-    throw new AxiError(
-      `route is missing required flag${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}`,
-      "VALIDATION_ERROR",
-      ["Usage: llm-router-axi route --kind <kind> --difficulty <level>"],
-    );
+  const descriptor = parseDescriptor("route", parsed);
+  const { target, surface, usageJson } = descriptor;
+  // A seat launch starts with zero MCP servers unless told otherwise; a kind
+  // route says nothing about MCP unless asked, so its output is unchanged.
+  const mcpMode =
+    requireEnum(values.get("--mcp-mode"), "--mcp-mode", MCP_MODE_VALUES) ??
+    (target.seat !== undefined ? "none" : undefined);
+  const mcpServers = parseMcpServers(values.get("--mcp-servers"));
+  if (mcpServers.length > 0 && mcpMode !== "none") {
+    throw new AxiError("--mcp-servers applies only in --mcp-mode none", "VALIDATION_ERROR", [
+      "Add --mcp-mode none, or route a --seat (which defaults to it)",
+    ]);
   }
-
-  const project = values.get("--project");
-  const usageJson = values.get("--usage-json");
   const evaluation = evaluateDescriptor({
-    kind: kind as (typeof KIND_VALUES)[number],
-    difficulty: difficulty as (typeof DIFFICULTY_VALUES)[number],
-    ...(project !== undefined ? { project } : {}),
+    ...target,
+    excludeFamilies: descriptor.excludeFamilies,
+    allowXhigh: descriptor.allowXhigh,
+    ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
     ...(usageJson ? { usageJson } : {}),
-    ...(now !== undefined ? { now } : {}),
+    ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
   });
   const { result } = evaluation;
 
   // Slice 3 shadow hook: bounded, silent, and read-only. It records the
   // Jev-derived descriptor next to the supplied one and never changes the
-  // decision, the output, or the exit code computed below.
+  // decision, the output, or the exit code computed below. Jev classifies a
+  // kind and difficulty, so a seat route has nothing to compare and skips it.
   const taskRaw = values.get("--task");
-  await runRouteShadow(
-    {
-      policy: evaluation.policy,
-      kind: kind as string,
-      difficulty: difficulty as string,
-      ...(surface ? { surface: surface as string } : {}),
-      ...(taskRaw !== undefined ? { taskRaw } : {}),
-      ...(usageJson ? { usageJson } : {}),
-      now: evaluation.now,
-      decision: toShadowDecision(result.decision),
-    },
-    {
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-      ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
-    },
-  );
+  if (target.seat === undefined) {
+    await runRouteShadow(
+      {
+        policy: evaluation.policy,
+        kind: target.kind,
+        difficulty: target.difficulty,
+        ...(surface ? { surface } : {}),
+        ...(taskRaw !== undefined ? { taskRaw } : {}),
+        ...(usageJson ? { usageJson } : {}),
+        now: evaluation.now,
+        decision: toShadowDecision(result.decision),
+      },
+      {
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
+      },
+    );
+  }
 
   if (!result.report.ok || !result.decision) {
     return renderRefusal(result);
@@ -126,26 +149,29 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     return renderCapacityRefusal(result);
   }
 
+  const mcp = mcpMode ? mcpPlan(result.decision.harness, mcpMode, mcpServers) : undefined;
   if (booleans.has("--flags")) {
-    return spawnFlags(result);
+    return spawnFlags(result, mcp);
   }
+  const decision = mcp ? { ...result.decision, mcp } : result.decision;
   if (booleans.has("--json")) {
-    return JSON.stringify(result.decision, null, 2);
+    return JSON.stringify(decision, null, 2);
   }
   return toon(
-    { decision: result.decision },
+    { decision },
     helpBlock([
-      `Run \`llm-router-axi route --kind ${kind} --difficulty ${difficulty} --flags\` for fm-spawn flags`,
+      `Run \`llm-router-axi route ${targetFlags(target)} --flags\` for fm-spawn flags`,
       "Run `llm-router-axi explain ...` to see why each candidate was accepted or dropped",
     ]),
   );
 }
 
 /**
- * `--flags` prints exactly the fm-spawn flags, omitting an unset axis and
- * nothing else.
+ * `--flags` prints exactly the fm-spawn flags, omitting an unset axis. With
+ * an MCP plan it appends that plan's harness-native launch flags and nothing
+ * else.
  */
-function spawnFlags(result: RouterResult): string {
+function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   const decision = result.decision;
   if (!decision) {
     return "";
@@ -153,7 +179,7 @@ function spawnFlags(result: RouterResult): string {
   const parts = [`--harness ${decision.harness}`];
   if (decision.model) parts.push(`--model ${decision.model}`);
   if (decision.effort) parts.push(`--effort ${decision.effort}`);
-  return parts.join(" ");
+  return [...parts, ...(mcp?.harnessFlags ?? [])].join(" ");
 }
 
 function renderRefusal(result: RouterResult): string {
@@ -164,7 +190,7 @@ function renderRefusal(result: RouterResult): string {
       code: "NO_ELIGIBLE_CANDIDATE",
       reason: result.report.reason ?? "no eligible candidate",
     },
-    { candidates: candidateRows(result) },
+    { candidates: tabular(candidateRows(result)) },
     { capacity: result.capacity },
     helpBlock([
       "Run `llm-router-axi explain ...` for the per-candidate reasons",
@@ -207,6 +233,9 @@ function toShadowDecision(
 /** Shared candidate table for `explain` and route refusals. */
 export function candidateRows(result: RouterResult): Array<Record<string, unknown>> {
   const byProfile = new Map(result.evaluations.map((evaluation) => [evaluation.profile, evaluation]));
+  // A seat or filtered route also shows what the new gates judged; a plain
+  // kind route keeps its original columns.
+  const extended = result.seat !== undefined || result.excludedFamilies.length > 0;
   return result.routes.map((route, index) => {
     const evaluation = byProfile.get(route.profile);
     const pool = route.candidate.pool ?? route.profile.poolLabel ?? null;
@@ -216,9 +245,22 @@ export function candidateRows(result: RouterResult): Array<Record<string, unknow
       provider: route.profile.provider,
       pool: pool ?? "provider-wide",
       model: route.profile.model ?? "harness-default",
+      ...(extended
+        ? { effort: route.profile.effort ?? "harness-default", families: route.families }
+        : {}),
       decision: evaluation?.eligible ? "eligible" : "refused",
       reason: evaluation?.reason ?? "not evaluated",
       ...(evaluation?.cooldown ? { cooldown: evaluation.cooldown } : {}),
     };
   });
+}
+
+/**
+ * Candidate rows for TOON: an array cell would break the table into one
+ * block per row, so the families are joined into a single cell.
+ */
+export function tabular(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return rows.map((row) =>
+    Array.isArray(row["families"]) ? { ...row, families: row["families"].join("+") } : row,
+  );
 }

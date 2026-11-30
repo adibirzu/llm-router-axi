@@ -1,18 +1,19 @@
 import { AxiError } from "axi-sdk-js";
 
 import { loadEffectivePolicy } from "../policy/index.js";
-import type { Difficulty, Kind, Policy } from "../policy/types.js";
-import { routeLane, type RouterResult } from "../router.js";
+import type { Family } from "../families.js";
+import type { Policy } from "../policy/types.js";
+import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { loadUsage } from "../usage.js";
 
-export interface DescriptorRequest {
-  kind: Kind;
-  difficulty: Difficulty;
+export type DescriptorRequest = LaneTarget & {
   project?: string;
+  excludeFamilies?: Family[];
+  allowXhigh?: boolean;
   usageJson?: string;
   now?: number;
-}
+};
 
 export interface DescriptorEvaluation {
   policy: Policy;
@@ -45,9 +46,10 @@ export function evaluateDescriptor(request: DescriptorRequest): DescriptorEvalua
     const state = loadState();
     const evaluation = routeLane({
       policy: read.policy,
-      kind: request.kind,
-      difficulty: request.difficulty,
+      ...laneTarget(request),
       ...(request.project !== undefined ? { project: request.project } : {}),
+      ...(request.excludeFamilies ? { excludeFamilies: request.excludeFamilies } : {}),
+      ...(request.allowXhigh ? { allowXhigh: true } : {}),
       quota,
       state,
       now,
@@ -58,4 +60,14 @@ export function evaluateDescriptor(request: DescriptorRequest): DescriptorEvalua
   });
 
   return { policy: read.policy, result, now };
+}
+
+function laneTarget(request: LaneTarget): LaneTarget {
+  if (request.seat === undefined) {
+    return { kind: request.kind, difficulty: request.difficulty };
+  }
+  return {
+    seat: request.seat,
+    ...(request.difficulty ? { difficulty: request.difficulty } : {}),
+  };
 }

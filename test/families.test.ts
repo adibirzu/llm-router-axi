@@ -1,0 +1,233 @@
+import { describe, expect, it } from "vitest";
+
+import { candidateFamilies, normalizeFamily } from "../src/families.js";
+import { cloneDefault, fresh, freshAgy, NOW, run, usage, useSandbox } from "./helpers.js";
+
+const sandbox = useSandbox("families");
+
+type Json = Record<string, unknown>;
+
+describe("normalizeFamily", () => {
+  it.each([
+    ["claude", "claude"],
+    ["anthropic", "claude"],
+    ["Anthropic", "claude"],
+    ["codex", "codex"],
+    ["openai", "codex"],
+    ["gemini", "gemini"],
+    ["agy", "gemini"],
+    ["local", "local"],
+    ["litellm", "local"],
+    ["opencode", "opencode"],
+    ["grok", "grok"],
+    ["cursor", "cursor"],
+  ])("maps %s to %s", (name, family) => {
+    expect(normalizeFamily(name)).toBe(family);
+  });
+
+  it("returns undefined for a name outside every family", () => {
+    expect(normalizeFamily("qwen")).toBeUndefined();
+    expect(normalizeFamily("")).toBeUndefined();
+  });
+});
+
+describe("candidateFamilies", () => {
+  it.each([
+    [{ harness: "claude", provider: "claude" }, ["claude"]],
+    [{ harness: "claude", provider: "claude", model: "claude-fable-5-2" }, ["claude"]],
+    [{ harness: "codex", provider: "codex", model: "gpt-6.2-sol" }, ["codex"]],
+    [{ harness: "agy", provider: "agy", model: "gemini-4-neon-high" }, ["gemini"]],
+    [{ harness: "agy", provider: "agy", model: "claude-opus-5-5-high" }, ["gemini", "claude"]],
+    [{ harness: "agy", provider: "agy", model: "gpt-6.1-terra" }, ["gemini", "codex"]],
+    [{ harness: "opencode", provider: "opencode-go", model: "opencode-go/qwen3.8-flash" }, ["opencode"]],
+    [{ harness: "opencode", provider: "opencode", model: "opencode/claude-haiku-free" }, ["opencode", "claude"]],
+    [{ harness: "opencode", provider: "local", model: "adi-qwen3.8-flash-next" }, ["opencode", "local"]],
+    [{ harness: "local", provider: "local", model: "gemma4" }, ["local"]],
+    [{ harness: "cursor", provider: "cursor", model: "cursor-grok-4.6-high" }, ["cursor", "grok"]],
+    [{ harness: "grok", provider: "grok" }, ["grok"]],
+  ])("reads %j as %j", (identity, families) => {
+    expect(candidateFamilies(identity)).toEqual(families);
+  });
+
+  it("falls back to the pool windows when the model names no vendor", () => {
+    expect(
+      candidateFamilies({
+        harness: "agy",
+        provider: "agy",
+        poolWindows: ["claude_gpt_5h", "claude_gpt_weekly"],
+      }),
+    ).toEqual(["gemini", "claude", "codex"]);
+  });
+
+  it("trusts a recognised model over the shared pool windows", () => {
+    expect(
+      candidateFamilies({
+        harness: "agy",
+        provider: "agy",
+        model: "claude-opus-5-5-high",
+        poolWindows: ["claude_gpt_5h", "claude_gpt_weekly"],
+      }),
+    ).toEqual(["gemini", "claude"]);
+  });
+});
+
+function reviewPolicy(): Json {
+  const policy = cloneDefault() as unknown as Json;
+  const chain = [
+    { harness: "claude", provider: "claude" },
+    { harness: "agy", provider: "agy", pool: "nonGemini", model: "claude-opus-5-5-high" },
+    { harness: "codex", provider: "codex", model: "gpt-6.2-sol" },
+    { harness: "agy", provider: "agy", pool: "gemini", model: "gemini-4-neon-high" },
+  ];
+  policy.seats = {
+    lead: { effort: "high", candidates: chain },
+    critic: { effort: "high", candidates: chain },
+    grader: { effort: "medium", candidates: chain },
+  };
+  ((policy.kinds as Json).review as Json).hard = { effort: "high", candidates: chain };
+  return policy;
+}
+
+function allFresh(): string {
+  return sandbox.writeJson(
+    "usage.json",
+    usage([fresh("claude", 80), fresh("codex", 80), freshAgy()]),
+  );
+}
+
+async function cli(command: string, args: string[]): Promise<{ exitCode: number; output: string; json: Json }> {
+  const result = await run([command, ...args, "--usage-json", allFresh(), "--now", NOW, "--json"]);
+  let json: Json = {};
+  try {
+    json = JSON.parse(result.output) as Json;
+  } catch {
+    // a TOON error body is asserted through `output`
+  }
+  return { ...result, json };
+}
+
+describe("route --exclude-family", () => {
+  it("skips native claude and agy/claude-* when Claude authored the work", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", ["--seat", "critic", "--exclude-family", "claude"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({
+      seat: "critic",
+      harness: "codex",
+      families: ["codex"],
+      excludedFamilies: ["claude"],
+      fallbacks: [{ harness: "agy", model: "gemini-4-neon-high", families: ["gemini"] }],
+    });
+  });
+
+  it("normalises a vendor alias to the same exclusion", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", ["--seat", "grader", "--exclude-family", "anthropic"]);
+    expect(result.json).toMatchObject({ harness: "codex", excludedFamilies: ["claude"] });
+  });
+
+  it("excludes every agy candidate, whatever model it runs, when Gemini authored", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", ["--seat", "critic", "--exclude-family", "agy"]);
+    expect(result.json).toMatchObject({
+      harness: "claude",
+      excludedFamilies: ["gemini"],
+      fallbacks: [{ harness: "codex" }],
+    });
+  });
+
+  it("accepts several families and fails closed when none remains", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await run([
+      "route", "--seat", "critic", "--exclude-family", "claude,openai,gemini",
+      "--usage-json", allFresh(), "--now", NOW,
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("code: NO_ELIGIBLE_CANDIDATE");
+    expect(result.output).toContain("every candidate is in an excluded vendor family");
+    expect(result.output).toContain("vendor family claude is excluded");
+  });
+
+  it("filters a kind route too, leaving the seat field out", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", [
+      "--kind", "review", "--difficulty", "hard", "--exclude-family", "claude",
+    ]);
+    expect(result.json).toMatchObject({ harness: "codex", excludedFamilies: ["claude"] });
+    expect(result.json.seat).toBeUndefined();
+  });
+
+  it("refuses a critic or grader route that names no author family", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    for (const seat of ["critic", "grader"]) {
+      const result = await cli("route", ["--seat", seat]);
+      expect(result.exitCode).toBe(2);
+      expect(result.output).toContain(`seat ${seat} requires --exclude-family`);
+    }
+  });
+
+  it("lets an authoring seat route with no exclusion", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", ["--seat", "lead"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({ harness: "claude", families: ["claude"] });
+    expect(result.json.excludedFamilies).toBeUndefined();
+  });
+
+  it("fails closed on a candidate whose vendor family cannot be read", async () => {
+    const policy = reviewPolicy();
+    ((policy.seats as Json).critic as Json).candidates = [
+      { harness: "cline", provider: "cline" },
+      { harness: "codex", provider: "codex" },
+    ];
+    sandbox.writePolicy(policy);
+    const result = await cli("explain", ["--seat", "critic", "--exclude-family", "claude"]);
+    expect(result.json).toMatchObject({
+      selected: { harness: "codex" },
+      candidates: [
+        { harness: "cline", decision: "refused", families: [],
+          reason: "candidate provider=cline unavailable: unknown vendor family cannot be shown to differ from claude" },
+        { harness: "codex", decision: "eligible" },
+      ],
+    });
+  });
+
+  it("refuses an unknown vendor family as a usage error", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("route", ["--seat", "critic", "--exclude-family", "claude,qwen"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("invalid value for --exclude-family: qwen");
+  });
+});
+
+describe("explain --exclude-family", () => {
+  it("shows each excluded candidate at its chain rank with the family reason", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await cli("explain", ["--seat", "critic", "--exclude-family", "claude"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({
+      descriptor: { seat: "critic", excludedFamilies: ["claude"] },
+      selected: { harness: "codex" },
+      candidates: [
+        { rank: 1, harness: "claude", decision: "refused", families: ["claude"],
+          reason: "candidate provider=claude unavailable: vendor family claude is excluded" },
+        { rank: 2, harness: "agy", decision: "refused", families: ["gemini", "claude"],
+          reason: "candidate provider=agy unavailable: vendor family claude is excluded" },
+        { rank: 3, harness: "codex", decision: "eligible", families: ["codex"] },
+        { rank: 4, harness: "agy", decision: "eligible", families: ["gemini"] },
+      ],
+    });
+  });
+
+  it("keeps the TOON candidate table tabular by joining families", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await run([
+      "explain", "--seat", "critic", "--exclude-family", "claude",
+      "--usage-json", allFresh(), "--now", NOW,
+    ]);
+    expect(result.output).toContain(
+      "candidates[4]{rank,harness,provider,pool,model,effort,families,decision,reason}:",
+    );
+    expect(result.output).toContain("gemini+claude");
+  });
+});
