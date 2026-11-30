@@ -28,11 +28,31 @@ export const FAMILY_ALIASES: Readonly<Record<Family, readonly string[]>> = {
   local: ["local", "litellm"],
 };
 
-const FAMILY_BY_ALIAS: ReadonlyMap<string, Family> = new Map(
-  FAMILY_VALUES.flatMap((family) =>
-    FAMILY_ALIASES[family].map((alias) => [alias, family] as const),
-  ),
-);
+const FAMILY_BY_ALIAS = byName(FAMILY_ALIASES);
+
+/**
+ * The names a model id or a pool uses for the vendor whose model runs. This
+ * is narrower than the alias table on purpose: `agy`, `opencode`, and
+ * `cursor` name a harness, and a harness prefix inside a model id
+ * (`agy/opus-5-5-high`) says nothing about whose model it is.
+ */
+const MODEL_VENDOR_BY_NAME = byName({
+  claude: ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"],
+  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4"],
+  gemini: ["gemini", "google"],
+  grok: ["grok", "xai"],
+  local: ["local", "litellm"],
+});
+
+function byName(
+  table: Readonly<Partial<Record<Family, readonly string[]>>>,
+): ReadonlyMap<string, Family> {
+  return new Map(
+    Object.entries(table).flatMap(([family, names]) =>
+      names.map((name) => [name, family as Family] as const),
+    ),
+  );
+}
 
 /** The family a vendor name or alias belongs to, if any. */
 export function normalizeFamily(name: string): Family | undefined {
@@ -41,14 +61,17 @@ export function normalizeFamily(name: string): Family | undefined {
 
 /**
  * Families named inside identity strings such as `opencode-go/qwen3.8-flash`
- * or `claude_gpt_5h`, in first-seen order. Each string splits on punctuation
- * and a token is matched on its leading letters, so `gpt5` reads as `gpt`.
+ * or `claude_gpt_5h`, in first-seen order. Each string splits on punctuation;
+ * a token matches whole (`o3`) or on its leading letters (`gpt5` as `gpt`).
  */
-function familiesIn(texts: Array<string | undefined>): Family[] {
+function familiesIn(
+  texts: Array<string | undefined>,
+  names: ReadonlyMap<string, Family>,
+): Family[] {
   const found: Family[] = [];
   for (const text of texts) {
     for (const token of (text ?? "").toLowerCase().split(/[^a-z0-9]+/)) {
-      const family = FAMILY_BY_ALIAS.get(/^[a-z]+/.exec(token)?.[0] ?? "");
+      const family = names.get(token) ?? names.get(/^[a-z]+/.exec(token)?.[0] ?? "");
       if (family && !found.includes(family)) found.push(family);
     }
   }
@@ -59,27 +82,28 @@ export interface CandidateIdentity {
   harness: string;
   provider: string;
   model?: string;
-  pool?: string;
-  poolWindows?: string[];
+  /**
+   * Every pool name and window id the candidate may draw on: its declared
+   * pool, or, when it declares none, all of its provider's pools.
+   */
+  pools?: string[];
 }
 
 /**
  * Every vendor family a candidate belongs to. The harness and provider always
- * count. The model adds the vendor it names; when it names none, the pool the
- * candidate draws on stands in, so an `agy` candidate on the shared
- * Claude/GPT pool with no recognisable model counts as both rather than as
- * neither.
+ * count. The model adds the vendor it names. When the model names none (it
+ * is omitted, unrecognised, or only repeats a harness prefix), the candidate
+ * counts as every vendor its pools can serve: an `agy` candidate on the
+ * shared Claude/GPT pool, or one with no model and no pool at all, could be
+ * running any of them, so it is treated as all of them.
  */
 export function candidateFamilies(identity: CandidateIdentity): Family[] {
-  const fromModel = familiesIn([identity.model]);
-  const fromPool = fromModel.length > 0
-    ? []
-    : familiesIn([identity.pool, ...(identity.poolWindows ?? [])]);
+  const named = familiesIn([identity.model], MODEL_VENDOR_BY_NAME);
+  const served = named.length > 0 ? named : familiesIn(identity.pools ?? [], MODEL_VENDOR_BY_NAME);
   return [
     ...new Set([
-      ...familiesIn([identity.harness, identity.provider]),
-      ...fromModel,
-      ...fromPool,
+      ...familiesIn([identity.harness, identity.provider], FAMILY_BY_ALIAS),
+      ...served,
     ]),
   ];
 }

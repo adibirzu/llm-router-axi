@@ -56,7 +56,8 @@ inputs:
   --allow-xhigh                lift the xhigh loop guard (lead, worker, critic otherwise step xhigh
                                down to high and refuse an xhigh model)
   --mcp-mode <${MCP_MODE_VALUES.join("|")}>    MCP servers the launch starts; defaults to none on a --seat route
-  --mcp-servers <name[,name]>  configured MCP servers to switch off by name in --mcp-mode none
+  --mcp-servers <name[,name]>  configured MCP servers to switch off by name in --mcp-mode none;
+                               exits 2 when the picked harness cannot honour the names
   --task <text|file|->         task text for the Jev shadow hook only (never affects routing; recorded only when jev.shadow is enabled)
   --usage-json <path>          usage telemetry fixture instead of usage-axi
   --now <epoch>                fix the current epoch second (test seam)
@@ -66,7 +67,7 @@ inputs:
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
     a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
-    an active --mcp-mode adds mcp{mode,harnessFlags,note}
+    an active --mcp-mode adds mcp{mode,enforced,harnessFlags,note}
 flags[${ROUTE_FLAGS.length + 1}]:
 ${ROUTE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
 examples:
@@ -107,14 +108,24 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       "Add --mcp-mode none, or route a --seat (which defaults to it)",
     ]);
   }
-  const evaluation = evaluateDescriptor({
-    ...target,
-    excludeFamilies: descriptor.excludeFamilies,
-    allowXhigh: descriptor.allowXhigh,
-    ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
-    ...(usageJson ? { usageJson } : {}),
-    ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
-  });
+  // The MCP plan is part of the launch identity: it is settled, and may
+  // refuse, before the route counts as made.
+  let mcp: McpPlan | undefined;
+  const evaluation = evaluateDescriptor(
+    {
+      ...target,
+      excludeFamilies: descriptor.excludeFamilies,
+      allowXhigh: descriptor.allowXhigh,
+      ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
+      ...(usageJson ? { usageJson } : {}),
+      ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
+    },
+    (routed) => {
+      if (mcpMode && routed.decision) {
+        mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
+      }
+    },
+  );
   const { result } = evaluation;
 
   // Slice 3 shadow hook: bounded, silent, and read-only. It records the
@@ -149,7 +160,6 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     return renderCapacityRefusal(result);
   }
 
-  const mcp = mcpMode ? mcpPlan(result.decision.harness, mcpMode, mcpServers) : undefined;
   if (booleans.has("--flags")) {
     return spawnFlags(result, mcp);
   }
@@ -160,7 +170,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   return toon(
     { decision },
     helpBlock([
-      `Run \`llm-router-axi route ${targetFlags(target)} --flags\` for fm-spawn flags`,
+      `Run \`llm-router-axi route ${targetFlags(target, descriptor.excludeFamilies)} --flags\` for fm-spawn flags`,
       "Run `llm-router-axi explain ...` to see why each candidate was accepted or dropped",
     ]),
   );

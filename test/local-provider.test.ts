@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { validatePolicy } from "../src/policy/index.js";
+import type { Policy } from "../src/policy/types.js";
+import { candidateToProfile } from "../src/usage.js";
 import { cloneDefault, fresh, GENERATED_AT, NOW, run, usage, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("local");
@@ -234,5 +236,81 @@ describe("select with a local profile", () => {
     ]);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.output)).toEqual({ harness: "claude", provider: "claude" });
+  });
+});
+
+const METERED_PREFIXES = [
+  "opencode-go/", "opencode/", "anthropic/", "openai/", "google/", "xai/",
+  "cursor/", "claude/", "codex/", "agy/",
+];
+
+describe("a metered model on the local provider", () => {
+  it.each(METERED_PREFIXES)("is refused by policy validate for the %s prefix", (prefix) => {
+    const result = validatePolicy(
+      localPolicy([{ harness: "opencode", provider: "local", model: `${prefix}some-model` }]),
+    );
+    expect(result.ok).toBe(false);
+    const text = JSON.stringify(result);
+    expect(text).toContain("/kinds/ship/medium/candidates/0");
+    expect(text).toContain(`provider local cannot run a metered model (${prefix} prefix)`);
+  });
+
+  it("is refused inside a candidate group, a seat tier, and a project chain", () => {
+    const bad = { harness: "local", provider: "local", model: "opencode-go/qwen3.8-flash" };
+    const policy = localPolicy(["workers"]);
+    (policy.candidateGroups as Json).workers = [bad];
+    policy.seats = {
+      lead: { effort: "high", candidates: ["architects"], tiers: { hard: { candidates: [bad] } } },
+    };
+    policy.projects = { fenced: { candidates: [bad] } };
+    const text = JSON.stringify(validatePolicy(policy));
+    expect(text).toContain("/candidateGroups/workers/0");
+    expect(text).toContain("/seats/lead/tiers/hard/candidates/0");
+    expect(text).toContain("/projects/fenced/candidates/0");
+  });
+
+  it("leaves a plain or vendor-neutral local model id valid", () => {
+    expect(validatePolicy(localPolicy([
+      LOCAL,
+      { harness: "opencode", provider: "local", model: "qwen/qwen3.8-flash" },
+      { harness: "local", provider: "local" },
+    ]))).toMatchObject({ ok: true });
+  });
+
+  it("cannot route as unmetered even with the Go quota at zero", async () => {
+    sandbox.writePolicy(localPolicy([
+      { harness: "opencode", provider: "local", model: "opencode-go/qwen3.8-flash" },
+    ]));
+    const spent = sandbox.writeJson("spent.json", usage([{
+      provider: "opencode-go",
+      state: { status: "fresh", stale: false },
+      windows: [{ id: "rolling", percentRemaining: 0 }, { id: "weekly", percentRemaining: 0 }],
+    }]));
+    const result = await run(["route", ...SHIP, "--usage-json", spent, "--json"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("provider local cannot run a metered model (opencode-go/ prefix)");
+    expect(result.output).not.toContain("unmetered local provider");
+  });
+
+  it("is refused when a profile is built from an unvalidated candidate", () => {
+    const policy = cloneDefault() as unknown as Policy;
+    const resolved = candidateToProfile(
+      policy,
+      { harness: "opencode", provider: "local", model: "opencode/big-pickle" },
+      "medium",
+      { available: false, reason: "none" },
+    );
+    expect(resolved).toEqual({
+      error: "provider local cannot run a metered model (opencode/ prefix)",
+    });
+  });
+
+  it.each([
+    '[{"harness":"opencode","provider":"local","model":"opencode-go/qwen3.8-flash"}]',
+    '[{"harness":"local","model":"anthropic/claude-opus-5-5"}]',
+  ])("is refused by select for %s", async (input) => {
+    const result = await run(["select", input, "--now", NOW]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("provider local cannot run a metered model");
   });
 });

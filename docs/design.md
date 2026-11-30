@@ -80,7 +80,9 @@ overrides the routing reserve for the selected project.
 harness names from the candidate enum, without repeats. On a route for that
 project, a candidate on a fenced harness is refused before pricing with
 `harness <h> is excluded for project <p>` and keeps its chain rank in
-`explain`. The fence applies to whichever chain the route uses: a kind lane,
+`explain`. The fence is the first gate: a fenced candidate never has its
+profile resolved, so one that would fail to resolve cannot abort the route
+ahead of an eligible candidate. The fence applies to whichever chain the route uses: a kind lane,
 a seat lane, or the project's own `candidateGroup` / `candidates`. The chain
 keeps its order and loses only the fenced entries, so each seat keeps its own
 doctrine. It composes with `--exclude-family`, and a chain left with no
@@ -226,6 +228,13 @@ harness is `opencode` (opencode as the client) or `local`. Any other native
 harness paired with it is refused as before with
 `native harness <h> requires provider <p>`.
 
+Because the provider is never priced, its model id may not name a metered
+route. A model that starts with `opencode-go/`, `opencode/`, `anthropic/`,
+`openai/`, `google/`, `xai/`, `cursor/`, `claude/`, `codex/`, or `agy/` is
+refused with `provider local cannot run a metered model (<prefix> prefix)`.
+Otherwise a Go model declared as local would route as free with the Go quota
+at zero. `policy validate`, `route`, and `select` share the check.
+
 - It has no telemetry row and no pool. The router never prices it, so missing,
   stale, or undated usage telemetry does not hold it back, and it has no quota
   window to expire. Its reason reads `unmetered local provider`.
@@ -260,14 +269,32 @@ the names each answers to are:
 | `opencode` | |
 | `local` | `litellm` |
 
-A candidate belongs to every family named by its harness, its telemetry
-provider, and its model id. Each string is split on punctuation and a token is
-matched on its leading letters. So `agy` running `gemini-4-neon-high` is
-`gemini`; `agy` running `claude-opus-5-5-high` is `gemini` and `claude`;
-`opencode` on the local provider is `opencode` and `local`. When the model
-names no vendor, the candidate's pool and its window ids stand in, so an `agy`
-candidate on the `claude_gpt_*` pool with no recognisable model counts as
-`gemini`, `claude`, and `codex` rather than as `gemini` alone.
+A candidate's families come from two kinds of evidence, read separately.
+
+1. **Who runs it.** The harness and the telemetry provider are matched against
+   the table above. `agy` is always `gemini`; `opencode` on the local provider
+   is `opencode` and `local`.
+2. **Whose model it is.** The model id is matched against model-vendor names
+   only: `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `fable` for
+   `claude`; `codex`, `openai`, `gpt`, `chatgpt`, `o1`, `o3`, `o4` for
+   `codex`; `gemini`, `google` for `gemini`; `grok`, `xai` for `grok`;
+   `local`, `litellm` for `local`. Harness names are not in this list, so a
+   harness prefix in a model id (`agy/opus-5-5-high`, `opencode/big-pickle`)
+   says nothing about the vendor.
+
+Each string is split on punctuation, and a token matches whole (`o3`) or on
+its leading letters (`gpt5` as `gpt`). So `agy` running `gemini-4-neon-high`
+is `gemini`, and `agy` running `claude-opus-5-5-high` or `agy/opus-5-5-high`
+is `gemini` and `claude`.
+
+When the model id names no vendor (it is omitted, unrecognised, or only a
+harness prefix), the candidate counts as every vendor its pools can serve.
+The pools are the one it resolved to, read from the pool name and its window
+ids, or, for a candidate with no pool that is priced provider-wide, every
+pool the policy declares for its provider. So an `agy` candidate on the
+`claude_gpt_*` pool with no recognisable model is `gemini`, `claude`, and
+`codex`, and so is an `agy` candidate that declares neither model nor pool. A
+recognised model vendor is the only thing that narrows this.
 
 `--exclude-family <vendor[,vendor]>` on `route` and `explain` takes family
 names or aliases, and an unknown name is a usage error. A candidate in any
@@ -342,7 +369,7 @@ flags inlined, never ignored.
 |---|---|
 | `policy init [--force] [--json]` | Write the bundled default to the config path. Idempotent: byte-identical file is a no-op; a differing file is left alone unless `--force`. |
 | `policy show [--full] [--json]` | Print the effective policy: routing constants, capacity, pools, lane summary (`kind,difficulty,effort,candidates,first`). `--full` expands every candidate chain; `--json` returns the raw policy. |
-| `policy validate [--file <path>] [--json]` | Validate the file (or the active policy) against `policy.schema.json` plus group references. Malformed input exits `2`. |
+| `policy validate [--file <path>] [--json]` | Validate the file (or the active policy) against `policy.schema.json`, then check group references and candidate identities: a native harness on another harness's provider, or a metered model on the local provider (§2.6), is refused with the same words `route` uses. Project slugs `__proto__`, `constructor`, and `prototype` are refused. Malformed input exits `2`. |
 
 ### 3.2 `route`
 
@@ -400,18 +427,39 @@ CLI's zero-MCP launch flags:
 | `opencode` | none | opencode has no MCP launch flag; it starts no MCP server unless its config declares one under `mcp` |
 | any other | none | no flag is verified, and the plan says so |
 
-With `--flags` the harness flags follow the fm-spawn flags on the same line.
-With `--json` or TOON the decision carries `mcp{mode, harnessFlags[], note?}`,
-which keeps the two sets apart. The harness flags are not fm-spawn flags:
-`fm-spawn` reads an unknown flag as a positional argument, so a caller feeding
-it uses `--mcp-mode project` or passes `mcp.harnessFlags` to the harness
-itself. `--mcp-servers` takes plain identifiers only, is refused outside
-`none` mode, and never echoes a refused value. `explain` emits no launch flags
-and does not accept either flag.
+With `--flags` the harness flags follow the fm-spawn flags on the same line,
+and nothing else is printed. With `--json` or TOON the decision carries
+`mcp{mode, enforced, harnessFlags[], note?}`, which keeps the two sets apart.
+The harness flags are not fm-spawn flags: `fm-spawn` reads an unknown flag as
+a positional argument, so a caller feeding it uses `--mcp-mode project` or
+passes `mcp.harnessFlags` to the harness itself. `explain` emits no launch
+flags and does not accept either flag.
+
+`enforced` says whether the emitted flags account for every MCP server the
+caller knows of. A caller that needs zero MCP reads it from `--json`; the
+`--flags` line cannot carry it.
+
+| Harness | `enforced` in `none` |
+|---|---|
+| `claude` | `true`: the strict flag shuts out every server |
+| `codex` | `true` once `--mcp-servers` names servers, `false` with none named |
+| `opencode` | `false`: zero MCP rests on its own config |
+| any other | `false`: no flag is verified |
+| any, in `project` mode | `false`: zero MCP was not asked for |
 
 For codex, `--disable plugins` covers plugin-provided servers. A server under
 `mcp_servers` in the Codex config still loads unless it is named in
-`--mcp-servers`; the router cannot read that config, and the `note` says so.
+`--mcp-servers`. The router cannot read that config, so `enforced: true`
+covers the named servers only, and the `note` says so.
+
+`--mcp-servers` takes plain identifiers only, is refused outside `none` mode,
+and never echoes a refused value. It is honoured or refused, never dropped:
+codex gets a per-server override, claude needs none because its flag already
+covers every server, and any other harness (`opencode`, `agy`, `cursor`,
+`grok`, ...) exits `2` with
+`harness <h> cannot switch off named MCP servers (--mcp-servers)`. That check
+needs the picked harness, so it runs after selection and before the route
+counts: a refused route saves no state.
 
 **Chain rank** is the order of the expanded candidate chain after applying
 project rules and any reset preference (1-based). The lowest-ranked *eligible* candidate wins, so

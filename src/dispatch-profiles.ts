@@ -69,6 +69,45 @@ export function nativeCompatible(harness: string, provider: string): boolean {
   );
 }
 
+/**
+ * Model-id prefixes that name a metered or cloud route. The local provider is
+ * never priced, so a model under one of these would spend a subscription
+ * while the router called it free.
+ */
+const METERED_MODEL_PREFIXES = [
+  "opencode-go/",
+  "opencode/",
+  "anthropic/",
+  "openai/",
+  "google/",
+  "xai/",
+  "cursor/",
+  "claude/",
+  "codex/",
+  "agy/",
+] as const;
+
+/**
+ * Why a harness/provider/model identity can never launch, or null when it
+ * can. It needs no telemetry, so `policy validate`, `route`, and `select`
+ * all refuse the same identities with the same words.
+ */
+export function identityRefusal(
+  harness: string,
+  provider: string,
+  model: string | undefined,
+): string | null {
+  if (!nativeCompatible(harness, provider)) {
+    return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
+  }
+  if (provider === LOCAL_PROVIDER) {
+    const id = (model ?? "").toLowerCase();
+    const prefix = METERED_MODEL_PREFIXES.find((item) => id.startsWith(item));
+    if (prefix) return `provider local cannot run a metered model (${prefix} prefix)`;
+  }
+  return null;
+}
+
 export interface DispatchProfile {
   /** The launch/pricing profile handed to the selection engine. */
   profile: EngineProfile;
@@ -160,6 +199,8 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
     if (!provider || !DISPATCH_PROVIDERS.has(provider)) {
       die(`provider identity is unresolved or unsupported for harness ${harness}`);
     }
+    const refusal = identityRefusal(harness, provider, model);
+    if (refusal) die(refusal);
     const effort =
       typeof candidate["effort"] === "string" ? (candidate["effort"] as string) : undefined;
 

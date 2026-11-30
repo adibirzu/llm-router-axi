@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { validatePolicy } from "../src/policy/index.js";
+import type { Policy } from "../src/policy/types.js";
+import { routeLane } from "../src/router.js";
+import { emptyState } from "../src/selector.js";
 import { cloneDefault, fresh, freshAgy, NOW, run, usage, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("fence");
@@ -170,5 +173,109 @@ describe("route with a project harness fence", () => {
     sandbox.writePolicy(fencePolicy({ excludeHarnesses: ["agy"], candidates: CHAIN }));
     const result = await cli("route", ["--seat", "lead", "--project", "fenced"]);
     expect(result.json).toMatchObject({ harness: "cursor" });
+  });
+});
+
+describe("a fenced candidate with a broken identity", () => {
+  it("is refused by the fence before its profile is resolved", () => {
+    const policy = fencePolicy({ excludeHarnesses: ["agy"] });
+    ((policy.kinds as Json).ship as Json).medium = {
+      effort: "medium",
+      candidates: [
+        { harness: "agy", provider: "claude" },
+        { harness: "codex", provider: "codex" },
+      ],
+    };
+    const result = routeLane({
+      policy: policy as unknown as Policy,
+      kind: "ship",
+      difficulty: "medium",
+      project: "pentforge.app",
+      quota: {
+        available: true,
+        data: usage([fresh("codex", 80)]) as { providers: never[] },
+      },
+      state: emptyState(),
+      now: Number(NOW),
+      home: sandbox.dir(),
+    });
+    expect(result.decision).toMatchObject({ harness: "codex", fallbacks: [] });
+    expect(result.evaluations[0]).toMatchObject({
+      eligible: false,
+      detail: "harness agy is excluded for project pentforge.app",
+    });
+  });
+
+  it("routes past a fenced candidate whose profile cannot resolve on this telemetry", async () => {
+    const policy = fencePolicy({ excludeHarnesses: ["opencode"] });
+    ((policy.kinds as Json).ship as Json).medium = {
+      effort: "medium",
+      candidates: [
+        { harness: "opencode", provider: "opencode", pool: "opencode-go" },
+        { harness: "codex", provider: "codex" },
+      ],
+    };
+    sandbox.writePolicy(policy);
+    const telemetry = sandbox.writeJson("go.json", usage([
+      fresh("opencode-go", 80, "rolling"),
+      fresh("codex", 80),
+    ]));
+    const args = ["--kind", "ship", "--difficulty", "medium", "--usage-json", telemetry, "--now", NOW];
+
+    const unfenced = await run(["route", ...args]);
+    expect(unfenced.exitCode).toBe(2);
+    expect(unfenced.output).toContain("provider opencode-go requires OpenCode Go pool");
+
+    const fenced = await run(["route", ...args, "--project", "fenced", "--json"]);
+    expect(fenced.exitCode).toBe(0);
+    expect(JSON.parse(fenced.output)).toMatchObject({ harness: "codex" });
+  });
+});
+
+describe("policy validate on harness and provider identity", () => {
+  const MISMATCH = { harness: "agy", provider: "claude" };
+
+  it("refuses an incompatible harness/provider pair wherever it is declared", () => {
+    const policy = fencePolicy();
+    (policy.candidateGroups as Json).architects = [MISMATCH, { harness: "codex", provider: "codex" }];
+    ((policy.kinds as Json).ship as Json).medium = { effort: "medium", candidates: [MISMATCH] };
+    policy.seats = { lead: { effort: "high", candidates: [MISMATCH] } };
+    policy.projects = { fenced: { candidates: [MISMATCH] } };
+    const result = validatePolicy(policy);
+    expect(result.ok).toBe(false);
+    const text = JSON.stringify(result);
+    for (const path of [
+      "/candidateGroups/architects/0",
+      "/kinds/ship/medium/candidates/0",
+      "/seats/lead/candidates/0",
+      "/projects/fenced/candidates/0",
+    ]) {
+      expect(text).toContain(path);
+    }
+    expect(text).toContain("native harness agy requires provider agy");
+  });
+
+  it("keeps the opencode harness valid on its Go, Zen, and local providers", () => {
+    const policy = fencePolicy();
+    ((policy.kinds as Json).ship as Json).medium = {
+      effort: "medium",
+      candidates: [
+        { harness: "opencode", provider: "opencode-go", pool: "opencode-go", model: "opencode-go/qwen3.8-flash" },
+        { harness: "opencode", provider: "opencode", pool: "opencode", model: "opencode/big-pickle" },
+        { harness: "opencode", provider: "local", model: "gemma4" },
+      ],
+    };
+    expect(validatePolicy(policy)).toMatchObject({ ok: true });
+  });
+});
+
+describe("reserved project slugs", () => {
+  it.each(["__proto__", "constructor", "prototype"])("refuses a project named %s", (slug) => {
+    const policy = JSON.parse(JSON.stringify(fencePolicy())) as Json;
+    policy.projects = JSON.parse(`{"${slug}": {"preferExpiring": false}}`) as Json;
+    expect(Object.hasOwn(policy.projects as object, slug)).toBe(true);
+    const result = validatePolicy(policy);
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).toContain("/projects");
   });
 });

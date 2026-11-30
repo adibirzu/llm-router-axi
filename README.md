@@ -89,7 +89,8 @@ llm-router-axi explain --seat critic --exclude-family claude
   `NO_ELIGIBLE_CANDIDATE`.
 - **Unmetered local.** A candidate with `provider: "local"` (harness
   `opencode` or `local`) needs no quota telemetry and has no quota window to
-  expire. It is skipped only by a cooldown or a full llama.cpp slot pool.
+  expire. It is skipped only by a cooldown or a full llama.cpp slot pool. Its
+  model id may not carry a metered prefix such as `opencode-go/`.
 - **xhigh loop guard.** `lead`, `worker`, and `critic` step an `xhigh` effort
   down to `high` and refuse an xhigh model. `--allow-xhigh` or policy
   `routing.allowXhighInLoops: true` lifts the guard for a benchmark run.
@@ -112,6 +113,7 @@ to §2.8 own the semantics.
 | `--mcp-mode none`, harness `codex` | the above, then `--disable plugins`, then `-c mcp_servers.<name>.enabled=false` for each `--mcp-servers` name |
 | `--mcp-mode none`, harness `opencode` | the above only; opencode has no MCP launch flag |
 | `--mcp-mode none`, any other harness | the above only; `--json` carries a note that no flag is verified |
+| `--mcp-mode none --mcp-servers <names>`, harness other than `codex` or `claude` | nothing: exit `2`, because the names cannot be honoured |
 
 The appended flags are the harness CLI's own, not fm-spawn's. `fm-spawn` reads
 an unknown flag as a positional argument, so feed it `--mcp-mode project`
@@ -119,6 +121,11 @@ output, or take `mcp.harnessFlags` from `--json` and pass those to the harness
 yourself. Codex plugins are disabled by `--disable plugins`; a server listed
 under `mcp_servers` in the Codex config still loads unless you name it in
 `--mcp-servers`.
+
+The `--flags` line cannot say whether zero MCP is guaranteed. `--json` can:
+`mcp.enforced` is `true` for claude, `true` for codex once servers are named,
+and `false` for opencode and every other harness, where zero MCP rests on the
+harness's own configuration.
 
 ## Commands
 

@@ -26,7 +26,14 @@ export interface DescriptorEvaluation {
  * locked state, and the lane evaluation. State is persisted even when the
  * evaluation refuses, so telemetry-derived cooldowns survive.
  */
-export function evaluateDescriptor(request: DescriptorRequest): DescriptorEvaluation {
+export function evaluateDescriptor(
+  request: DescriptorRequest,
+  /**
+   * Checks the caller must pass on the routed result before it counts. It
+   * runs before the state is saved, so a throw leaves rotation untouched.
+   */
+  accept?: (result: RouterResult) => void,
+): DescriptorEvaluation {
   const read = loadEffectivePolicy();
   if (!read.ok) {
     throw new AxiError(read.message, "VALIDATION_ERROR", [
@@ -55,6 +62,7 @@ export function evaluateDescriptor(request: DescriptorRequest): DescriptorEvalua
       now,
       home: homeDir(),
     });
+    accept?.(evaluation);
     saveState(evaluation.report.state);
     return evaluation;
   });

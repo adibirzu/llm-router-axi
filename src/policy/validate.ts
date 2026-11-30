@@ -1,8 +1,9 @@
 import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
+import { identityRefusal } from "../dispatch-profiles.js";
 import { resolveLaneCandidates } from "./resolve.js";
-import type { Policy } from "./types.js";
+import type { Candidate, Policy } from "./types.js";
 
 export interface PolicyIssue {
   /** JSON pointer to the offending value, or `(root)`. */
@@ -22,9 +23,10 @@ const validateShape = ajv.compile(POLICY_SCHEMA);
  *
  * 1. JSON Schema shape (`policy.schema.json`) — types, ranges, enums, and
  *    `additionalProperties: false` so a typo is refused rather than ignored.
- * 2. Referential integrity the schema cannot express — every candidate group
- *    name a lane, seat, or project references must be declared under
- *    `candidateGroups`.
+ * 2. Integrity the schema cannot express — every candidate group name a
+ *    lane, seat, or project references must be declared under
+ *    `candidateGroups`, and every candidate's harness, provider, and model
+ *    must form an identity that can launch.
  */
 export function validatePolicy(value: unknown): PolicyValidation {
   const issues: PolicyIssue[] = [];
@@ -37,6 +39,7 @@ export function validatePolicy(value: unknown): PolicyValidation {
 
   if (issues.length === 0) {
     issues.push(...checkGroupReferences(value as Policy));
+    issues.push(...checkCandidateIdentities(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
   }
 
@@ -73,6 +76,9 @@ function toIssue(error: ErrorObject): PolicyIssue {
       break;
     case "maximum":
       detail = ` (must be <= ${String(params.limit)})`;
+      break;
+    case "propertyNames":
+      detail = ` (invalid property name "${String(params.propertyName)}")`;
       break;
     case "minLength":
     case "minItems":
@@ -116,48 +122,71 @@ function checkFallbacks(
   return issues;
 }
 
+type ChainEntry = string | Candidate;
+
+/**
+ * Visit every entry of every candidate chain in the policy (kind lanes, seats
+ * and their tiers, project rules) with its JSON pointer. A string entry is a
+ * group reference; an object entry is an inline candidate.
+ */
+function forEachChainEntry(
+  policy: Policy,
+  visit: (entry: ChainEntry, path: string) => void,
+): void {
+  const walk = (chain: ChainEntry[] | undefined, base: string): void => {
+    chain?.forEach((entry, index) => visit(entry, `${base}/${index}`));
+  };
+  for (const [kind, lanes] of Object.entries(policy.kinds)) {
+    for (const difficulty of ["easy", "medium", "hard"] as const) {
+      walk(lanes[difficulty].candidates, `/kinds/${kind}/${difficulty}/candidates`);
+    }
+  }
+  for (const [seat, routing] of Object.entries(policy.seats ?? {})) {
+    walk(routing.candidates, `/seats/${seat}/candidates`);
+    for (const [difficulty, tier] of Object.entries(routing.tiers ?? {})) {
+      walk(tier.candidates, `/seats/${seat}/tiers/${difficulty}/candidates`);
+    }
+  }
+  for (const [slug, project] of Object.entries(policy.projects ?? {})) {
+    if (project.candidateGroup !== undefined) {
+      visit(project.candidateGroup, `/projects/${slug}/candidateGroup`);
+    }
+    walk(project.candidates, `/projects/${slug}/candidates`);
+  }
+}
+
 function checkGroupReferences(policy: Policy): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
   const groups = new Set(Object.keys(policy.candidateGroups));
-
-  function checkReference(entry: unknown, path: string): void {
+  forEachChainEntry(policy, (entry, path) => {
     if (typeof entry === "string" && !groups.has(entry)) {
       issues.push({
         path,
         message: `references unknown candidate group "${entry}" (declare it under candidateGroups)`,
       });
     }
-  }
-
-  for (const [kind, lanes] of Object.entries(policy.kinds)) {
-    for (const difficulty of ["easy", "medium", "hard"] as const) {
-      const lane = lanes[difficulty];
-      lane.candidates.forEach((entry, index) => {
-        checkReference(entry, `/kinds/${kind}/${difficulty}/candidates/${index}`);
-      });
-    }
-  }
-
-  for (const [seat, routing] of Object.entries(policy.seats ?? {})) {
-    routing.candidates.forEach((entry, index) => {
-      checkReference(entry, `/seats/${seat}/candidates/${index}`);
-    });
-    for (const [difficulty, tier] of Object.entries(routing.tiers ?? {})) {
-      tier.candidates?.forEach((entry, index) => {
-        checkReference(entry, `/seats/${seat}/tiers/${difficulty}/candidates/${index}`);
-      });
-    }
-  }
-
-  for (const [slug, project] of Object.entries(policy.projects ?? {})) {
-    checkReference(project.candidateGroup, `/projects/${slug}/candidateGroup`);
-    project.candidates?.forEach((entry, index) => {
-      checkReference(entry, `/projects/${slug}/candidates/${index}`);
-    });
-  }
-
+  });
   if (issues.length === 0) issues.push(...checkProjectFences(policy));
+  return issues;
+}
 
+/**
+ * Identities that could never launch: a native harness on another harness's
+ * provider, or a metered model on the unmetered local provider. `route` would
+ * refuse the same candidate, but only when a lane reached it.
+ */
+function checkCandidateIdentities(policy: Policy): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  const check = (candidate: Candidate, path: string): void => {
+    const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
+    if (refusal) issues.push({ path, message: refusal });
+  };
+  for (const [name, group] of Object.entries(policy.candidateGroups)) {
+    group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));
+  }
+  forEachChainEntry(policy, (entry, path) => {
+    if (typeof entry !== "string") check(entry, path);
+  });
   return issues;
 }
 

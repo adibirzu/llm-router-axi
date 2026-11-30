@@ -274,7 +274,14 @@
     "projects": {
       "type": "object",
       "propertyNames": {
-        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$"
+        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+        "not": {
+          "enum": [
+            "__proto__",
+            "constructor",
+            "prototype"
+          ]
+        }
       },
       "additionalProperties": {
         "$ref": "#/definitions/projectRouting"

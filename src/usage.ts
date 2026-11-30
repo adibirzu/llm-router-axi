@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 import { stateDir } from "./policy/index.js";
 import type { Candidate, Policy } from "./policy/types.js";
-import { NATIVE_PROVIDER, nativeCompatible } from "./dispatch-profiles.js";
+import { identityRefusal } from "./dispatch-profiles.js";
 import {
   LOCAL_PROVIDER,
   type EngineProfile,
@@ -113,19 +113,6 @@ export function loadUsage(
   const parsed = parseDocument(result.stdout);
   if (parsed.available) writeCache(cachePath, parsed.data);
   return parsed;
-}
-
-type ProviderResolution = { provider: string } | { error: string };
-
-/** Provider identity is the router's job: native harnesses resolve by name. */
-function resolveProvider(harness: string, provider: string): ProviderResolution {
-  if (!nativeCompatible(harness, provider)) {
-    return { error: `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}` };
-  }
-  if (!provider) {
-    return { error: `provider identity is unresolved or unsupported for harness ${harness}` };
-  }
-  return { provider };
 }
 
 interface PoolDeclaration {
@@ -291,12 +278,18 @@ export function candidateToProfile(
   laneEffort: string,
   quota: QuotaRead,
 ): { profile: EngineProfile } | { error: string } {
-  const resolved = resolveProvider(candidate.harness, candidate.provider);
-  if ("error" in resolved) return resolved;
+  // Provider identity is the router's job: native harnesses resolve by name.
+  const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
+  if (refusal) return { error: refusal };
+  if (!candidate.provider) {
+    return {
+      error: `provider identity is unresolved or unsupported for harness ${candidate.harness}`,
+    };
+  }
   const provider =
-    candidate.harness === "opencode" && resolved.provider === "opencode"
+    candidate.harness === "opencode" && candidate.provider === "opencode"
       ? opencodeTelemetryProvider(policy, candidate, quota)
-      : resolved.provider;
+      : candidate.provider;
   if (
     candidate.harness === "opencode" &&
     provider === OPENCODE_GO_TELEMETRY &&
@@ -323,6 +316,17 @@ function isOpencodeGoCandidate(policy: Policy, candidate: Candidate): boolean {
     (pool === policy.pools.opencode.go || pool === "go") &&
     candidate.model?.startsWith("opencode-go/") === true
   );
+}
+
+/**
+ * Every pool name and window id the policy declares for a provider. A
+ * candidate that declares no pool may draw on any of them.
+ */
+export function providerPoolNames(policy: Policy, provider: string): string[] {
+  const declared = Object.entries(policy.pools).find(([name]) => name === provider)?.[1];
+  return Object.values(declared ?? {})
+    .flat()
+    .filter((item): item is string => typeof item === "string");
 }
 
 /** The human pool name a candidate draws on, for the decision's `pool` field. */

@@ -25,7 +25,12 @@ import {
   type QuotaRead,
   type SelectionReport,
 } from "./selector.js";
-import { candidatePoolName, candidateToProfile, nextQuotaReset } from "./usage.js";
+import {
+  candidatePoolName,
+  candidateToProfile,
+  nextQuotaReset,
+  providerPoolNames,
+} from "./usage.js";
 
 interface DecisionCandidate {
   harness: string;
@@ -65,6 +70,8 @@ interface RoutedCandidate {
   families: Family[];
   /** The effort the policy declared, before any seat cap lowered it. */
   declaredEffort?: string;
+  /** Why the project's harness fence drops this candidate, when it does. */
+  fenced?: string;
 }
 
 export interface RouterResult {
@@ -145,8 +152,31 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       : projectRule?.candidates ?? lane.candidates,
   });
 
+  const fence = projectRule?.excludeHarnesses ?? [];
   const routed: RoutedCandidate[] = [];
   for (const candidate of candidates) {
+    // The fence comes first: a candidate the project never routes to is
+    // refused as such, whatever else is wrong with it, and never has its
+    // profile resolved.
+    if (fence.includes(candidate.harness)) {
+      routed.push({
+        candidate,
+        profile: {
+          harness: candidate.harness,
+          provider: candidate.provider,
+          ...(candidate.model ? { model: candidate.model } : {}),
+          effort: capEffort(candidate.effort ?? effort, effortCap),
+        },
+        families: candidateFamilies({
+          harness: candidate.harness,
+          provider: candidate.provider,
+          ...(candidate.model ? { model: candidate.model } : {}),
+          pools: candidate.pool ? [candidate.pool] : providerPoolNames(policy, candidate.provider),
+        }),
+        fenced: `harness ${candidate.harness} is excluded for project ${project}`,
+      });
+      continue;
+    }
     const resolved = candidateToProfile(policy, candidate, effort, quota);
     if ("error" in resolved) {
       throw new AxiError(resolved.error, "VALIDATION_ERROR", [
@@ -165,8 +195,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         harness: profile.harness,
         provider: profile.provider,
         ...(profile.model ? { model: profile.model } : {}),
-        ...(candidate.pool ? { pool: candidate.pool } : {}),
-        poolWindows: profile.poolWindows ?? (profile.quotaWindow ? [profile.quotaWindow] : []),
+        pools: drawnPools(policy, candidate, profile),
       }),
     });
   }
@@ -180,16 +209,12 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
-  const fenced = projectRule?.excludeHarnesses ?? [];
   const refused: CandidateEvaluation[] = [];
   const open: RoutedCandidate[] = [];
   for (const route of routed) {
     const family = route.families.find((item) => excluded.includes(item));
-    if (fenced.includes(route.candidate.harness)) {
-      refused.push(refusal(
-        route.profile,
-        `harness ${route.candidate.harness} is excluded for project ${project}`,
-      ));
+    if (route.fenced !== undefined) {
+      refused.push(refusal(route.profile, route.fenced));
     } else if (family !== undefined) {
       refused.push(refusal(route.profile, `vendor family ${family} is excluded`));
     } else if (excluded.length > 0 && route.families.length === 0) {
@@ -323,4 +348,19 @@ function refusal(profile: EngineProfile, detail: string): CandidateEvaluation {
     detail,
     spendPriority: null,
   };
+}
+
+/**
+ * The pools a routed candidate may draw on, as evidence of whose model it
+ * runs: the pool it resolved to, or, when it resolved to none and is priced
+ * provider-wide, every pool the policy declares for its provider.
+ */
+function drawnPools(policy: Policy, candidate: Candidate, profile: EngineProfile): string[] {
+  const drawn = [
+    candidate.pool,
+    profile.poolLabel,
+    profile.quotaWindow,
+    ...(profile.poolWindows ?? []),
+  ].filter((item): item is string => typeof item === "string");
+  return drawn.length > 0 ? drawn : providerPoolNames(policy, profile.provider);
 }

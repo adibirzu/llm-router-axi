@@ -49,25 +49,68 @@ describe("candidateFamilies", () => {
     expect(candidateFamilies(identity)).toEqual(families);
   });
 
-  it("falls back to the pool windows when the model names no vendor", () => {
+  const SHARED_POOL = ["nonGemini", "claude_gpt_5h", "claude_gpt_weekly"];
+
+  it("falls back to the pools when the model names no vendor", () => {
     expect(
-      candidateFamilies({
-        harness: "agy",
-        provider: "agy",
-        poolWindows: ["claude_gpt_5h", "claude_gpt_weekly"],
-      }),
+      candidateFamilies({ harness: "agy", provider: "agy", pools: SHARED_POOL }),
+    ).toEqual(["gemini", "claude", "codex"]);
+    expect(
+      candidateFamilies({ harness: "agy", provider: "agy", model: "mystery-9", pools: SHARED_POOL }),
     ).toEqual(["gemini", "claude", "codex"]);
   });
 
-  it("trusts a recognised model over the shared pool windows", () => {
+  it("trusts a recognised model over the shared pool", () => {
     expect(
       candidateFamilies({
         harness: "agy",
         provider: "agy",
         model: "claude-opus-5-5-high",
-        poolWindows: ["claude_gpt_5h", "claude_gpt_weekly"],
+        pools: SHARED_POOL,
       }),
     ).toEqual(["gemini", "claude"]);
+  });
+
+  it.each([
+    ["opus-5-5-high", ["gemini", "claude"]],
+    ["sonnet-5", ["gemini", "claude"]],
+    ["haiku-5-5", ["gemini", "claude"]],
+    ["fable-5-2", ["gemini", "claude"]],
+    ["o3", ["gemini", "codex"]],
+    ["o4-mini", ["gemini", "codex"]],
+    ["gpt5-codex", ["gemini", "codex"]],
+  ])("reads the vendor from the model name %s", (model, families) => {
+    expect(candidateFamilies({ harness: "agy", provider: "agy", model })).toEqual(families);
+  });
+
+  it("does not let a harness prefix in the model id hide the pool's vendors", () => {
+    expect(
+      candidateFamilies({
+        harness: "agy",
+        provider: "agy",
+        model: "agy/mystery-9",
+        pools: SHARED_POOL,
+      }),
+    ).toEqual(["gemini", "claude", "codex"]);
+    expect(
+      candidateFamilies({
+        harness: "agy",
+        provider: "agy",
+        model: "agy/opus-5-5-high",
+        pools: SHARED_POOL,
+      }),
+    ).toEqual(["gemini", "claude"]);
+  });
+
+  it("keeps a harness-only identity when neither model nor pool names a vendor", () => {
+    expect(
+      candidateFamilies({
+        harness: "opencode",
+        provider: "opencode",
+        model: "opencode/big-pickle",
+        pools: ["opencode", "session"],
+      }),
+    ).toEqual(["opencode"]);
   });
 });
 
@@ -190,6 +233,57 @@ describe("route --exclude-family", () => {
         { harness: "codex", decision: "eligible" },
       ],
     });
+  });
+
+  it("excludes agy running a Claude model named behind a harness prefix", async () => {
+    const policy = reviewPolicy();
+    ((policy.seats as Json).critic as Json).candidates = [
+      { harness: "agy", provider: "agy", pool: "nonGemini", model: "agy/opus-5-5-high" },
+      { harness: "codex", provider: "codex" },
+    ];
+    sandbox.writePolicy(policy);
+    const result = await cli("explain", ["--seat", "critic", "--exclude-family", "claude"]);
+    expect(result.json).toMatchObject({
+      selected: { harness: "codex" },
+      candidates: [
+        { harness: "agy", decision: "refused", families: ["gemini", "claude"],
+          reason: "candidate provider=agy unavailable: vendor family claude is excluded" },
+        { harness: "codex", decision: "eligible" },
+      ],
+    });
+  });
+
+  it("counts a bare agy candidate as every vendor its pools can serve", async () => {
+    const policy = reviewPolicy();
+    const chain = [{ harness: "agy", provider: "agy" }, { harness: "codex", provider: "codex" }];
+    ((policy.seats as Json).critic as Json).candidates = chain;
+    ((policy.seats as Json).lead as Json).candidates = chain;
+    sandbox.writePolicy(policy);
+
+    const critic = await cli("explain", ["--seat", "critic", "--exclude-family", "claude"]);
+    expect(critic.json).toMatchObject({
+      selected: { harness: "codex" },
+      candidates: [
+        { harness: "agy", decision: "refused", families: ["gemini", "claude", "codex"],
+          reason: "candidate provider=agy unavailable: vendor family claude is excluded" },
+        { harness: "codex", decision: "eligible" },
+      ],
+    });
+
+    const lead = await cli("route", ["--seat", "lead"]);
+    expect(lead.json).toMatchObject({ harness: "agy", families: ["gemini", "claude", "codex"] });
+  });
+
+  it("puts --exclude-family in the suggested command for a critic", async () => {
+    sandbox.writePolicy(reviewPolicy());
+    const result = await run([
+      "route", "--seat", "critic", "--exclude-family", "anthropic,gemini",
+      "--usage-json", allFresh(), "--now", NOW,
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain(
+      "llm-router-axi route --seat critic --exclude-family claude,gemini --flags",
+    );
   });
 
   it("refuses an unknown vendor family as a usage error", async () => {

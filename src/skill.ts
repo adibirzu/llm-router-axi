@@ -122,7 +122,9 @@ step an \`xhigh\` effort down to \`high\` and refuse an xhigh model unless
 flags: \`--strict-mcp-config\` for claude, \`--disable plugins\` for codex plus
 \`-c mcp_servers.<name>.enabled=false\` for each \`--mcp-servers\` name, and
 nothing for opencode, which has no such flag. \`--json\` carries the same under
-\`mcp{mode,harnessFlags,note}\`. fm-spawn does not take harness-native flags,
+\`mcp{mode,enforced,harnessFlags,note}\`; \`enforced\` is true for claude, true for
+codex once servers are named, and false elsewhere. Naming \`--mcp-servers\` for
+a harness that cannot switch them off exits 2. fm-spawn does not take harness-native flags,
 so pass \`--mcp-mode project\` or read \`mcp.harnessFlags\` when feeding it.
 
 \`select\` accepts firstmate's rule/profile-array input shape

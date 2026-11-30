@@ -223,7 +223,10 @@ export const POLICY_SCHEMA = {
     },
     projects: {
       type: "object",
-      propertyNames: { pattern: "^[a-z0-9]+(?:[.-][a-z0-9]+)*$" },
+      propertyNames: {
+        pattern: "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
       additionalProperties: { $ref: "#/definitions/projectRouting" },
       description: "Optional routing preferences keyed by exact project slug.",
     },

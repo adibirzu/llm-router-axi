@@ -156,12 +156,18 @@ export function parseDescriptor(
   };
 }
 
-/** The descriptor flags that reproduce a target, for a help hint. */
-export function targetFlags(target: LaneTarget): string {
-  if (target.seat !== undefined) {
-    return `--seat ${target.seat}${target.difficulty ? ` --difficulty ${target.difficulty}` : ""}`;
-  }
-  return `--kind ${target.kind} --difficulty ${target.difficulty}`;
+/**
+ * The descriptor flags that reproduce a route, for a help hint. The
+ * exclusions are part of it: a critic or grader hint without them would
+ * suggest a command that is refused.
+ */
+export function targetFlags(target: LaneTarget, excludeFamilies: Family[] = []): string {
+  const lane = target.seat !== undefined
+    ? `--seat ${target.seat}${target.difficulty ? ` --difficulty ${target.difficulty}` : ""}`
+    : `--kind ${target.kind} --difficulty ${target.difficulty}`;
+  return excludeFamilies.length > 0
+    ? `${lane} --exclude-family ${excludeFamilies.join(",")}`
+    : lane;
 }
 
 function parseFamilies(value: string | undefined): Family[] {

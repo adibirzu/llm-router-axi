@@ -1,6 +1,9 @@
+import { existsSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { mcpPlan } from "../src/mcp.js";
+import { dispatchStatePath } from "../src/state.js";
 import { cloneDefault, fresh, freshAgy, NOW, run, usage, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("mcp");
@@ -37,12 +40,17 @@ async function route(harness: string, args: string[]): Promise<{ exitCode: numbe
 
 describe("mcpPlan", () => {
   it("emits nothing in project mode", () => {
-    expect(mcpPlan("claude", "project", [])).toEqual({ mode: "project", harnessFlags: [] });
+    expect(mcpPlan("claude", "project", [])).toEqual({
+      mode: "project",
+      enforced: false,
+      harnessFlags: [],
+    });
   });
 
   it("names the harnesses it has no verified flag for", () => {
     expect(mcpPlan("agy", "none", [])).toEqual({
       mode: "none",
+      enforced: false,
       harnessFlags: [],
       note: "no verified zero-MCP launch flag for harness agy",
     });
@@ -121,6 +129,72 @@ describe("route --json mcp block", () => {
   it("omits the mcp block on a kind route with no --mcp-mode", async () => {
     const result = await route("claude", ["--kind", "ship", "--difficulty", "medium", "--json"]);
     expect((JSON.parse(result.output) as Json).mcp).toBeUndefined();
+  });
+});
+
+describe("zero-MCP enforcement signal", () => {
+  it.each([
+    ["claude", [], true],
+    ["claude", ["demo"], true],
+    ["codex", [], false],
+    ["codex", ["demo"], true],
+    ["opencode", [], false],
+    ["agy", [], false],
+  ] as const)("reports %s with servers %j as enforced=%s", (harness, servers, enforced) => {
+    expect(mcpPlan(harness, "none", [...servers]).enforced).toBe(enforced);
+  });
+
+  it("carries enforced in the JSON decision", async () => {
+    const claude = await route("claude", ["--seat", "lead", "--json"]);
+    expect(JSON.parse(claude.output)).toMatchObject({ mcp: { mode: "none", enforced: true } });
+    const codex = await route("codex", ["--seat", "lead", "--json"]);
+    expect(JSON.parse(codex.output)).toMatchObject({ mcp: { enforced: false } });
+    const named = await route("codex", ["--seat", "lead", "--mcp-servers", "demo", "--json"]);
+    const plan = (JSON.parse(named.output) as { mcp: { enforced: boolean; note: string } }).mcp;
+    expect(plan.enforced).toBe(true);
+    expect(plan.note).toContain("not named");
+    const opencode = await route("opencode", ["--seat", "lead", "--json"]);
+    expect(JSON.parse(opencode.output)).toMatchObject({ mcp: { enforced: false } });
+  });
+});
+
+describe("named MCP servers a harness cannot switch off", () => {
+  it.each(["opencode", "agy"])("fails closed on %s instead of dropping the names", async (harness) => {
+    const result = await route(harness, [
+      "--seat", "lead", "--mcp-mode", "none", "--mcp-servers", "demo", "--flags",
+    ]);
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain("code: VALIDATION_ERROR");
+    expect(result.output).toContain(
+      `harness ${harness} cannot switch off named MCP servers (--mcp-servers)`,
+    );
+    expect(result.output).not.toContain("--harness");
+  });
+
+  it("leaves the selection state untouched when it fails closed", async () => {
+    await route("opencode", ["--seat", "lead", "--mcp-servers", "demo", "--flags"]);
+    expect(existsSync(dispatchStatePath())).toBe(false);
+    await route("opencode", ["--seat", "lead", "--flags"]);
+    expect(existsSync(dispatchStatePath())).toBe(true);
+  });
+
+  it("still emits the per-server override on codex", async () => {
+    const result = await route("codex", [
+      "--seat", "lead", "--mcp-mode", "none", "--mcp-servers", "demo", "--flags",
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe(
+      "--harness codex --model gpt-6.2-sol --effort medium --disable plugins " +
+        "-c mcp_servers.demo.enabled=false",
+    );
+  });
+
+  it("accepts the names on claude, whose strict flag already covers them", async () => {
+    const result = await route("claude", ["--seat", "lead", "--mcp-servers", "demo", "--flags"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe(
+      "--harness claude --model claude-opus-5-5 --effort high --strict-mcp-config",
+    );
   });
 });
 
