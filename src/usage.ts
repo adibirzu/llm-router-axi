@@ -4,17 +4,14 @@ import { dirname, join } from "node:path";
 
 import { stateDir } from "./policy/index.js";
 import type { Candidate, Policy } from "./policy/types.js";
-import type { EngineProfile, QuotaProvider, QuotaRead, QuotaTelemetry } from "./selector.js";
-
-/** Provider identity is the router's job: native harnesses resolve by name. */
-const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
-  ["claude", "claude"],
-  ["codex", "codex"],
-  ["grok", "grok"],
-  ["cursor", "cursor"],
-  ["agy", "agy"],
-  ["opencode", "opencode"],
-]);
+import { identityRefusal } from "./dispatch-profiles.js";
+import {
+  LOCAL_PROVIDER,
+  type EngineProfile,
+  type QuotaProvider,
+  type QuotaRead,
+  type QuotaTelemetry,
+} from "./selector.js";
 
 /**
  * Telemetry identity of the paid OpenCode subscription. quota-axi publishes
@@ -118,23 +115,6 @@ export function loadUsage(
   return parsed;
 }
 
-type ProviderResolution = { provider: string } | { error: string };
-
-function resolveProvider(harness: string, provider: string): ProviderResolution {
-  const native = NATIVE_PROVIDER.get(harness);
-  const nativeCompatible =
-    !native ||
-    provider === native ||
-    (harness === "opencode" && provider === OPENCODE_GO_TELEMETRY);
-  if (!nativeCompatible) {
-    return { error: `native harness ${harness} requires provider ${native}` };
-  }
-  if (!provider) {
-    return { error: `provider identity is unresolved or unsupported for harness ${harness}` };
-  }
-  return { provider };
-}
-
 interface PoolDeclaration {
   quotaWindow?: string;
   poolWindows?: string[];
@@ -153,7 +133,9 @@ function usageProvider(
  * Price a candidate on its own pool when it declares one; otherwise the
  * conservative provider-wide minimum. Policy `pools` and usage-axi `pools[]`
  * both feed the mapping, so a policy pool name and a raw window id are both
- * expressible.
+ * expressible. The declared pool is resolved to one identity (see `agyPool`
+ * for agy), and that identity both prices the candidate here and names its
+ * vendors in `poolEvidence`.
  */
 function resolvePool(
   policy: Policy,
@@ -161,6 +143,8 @@ function resolvePool(
   providerName: string,
   quota: QuotaRead,
 ): PoolDeclaration {
+  // The local provider is unmetered: there is no pool to price it on.
+  if (providerName === LOCAL_PROVIDER) return {};
   const provider = usageProvider(quota, providerName);
   const declared = candidate.pool ?? opencodeDefaultPool(policy, candidate, provider);
 
@@ -168,22 +152,32 @@ function resolvePool(
     return {};
   }
 
-  const livePool = provider?.pools?.find(
-    (item) => item.id === declared || item.windowIds.includes(declared),
-  );
-  if (livePool && livePool.windowIds.length > 0) {
-    return poolFromWindows(livePool.windowIds, livePool.id);
-  }
+  // A pool is found by its exact id across every telemetry pool before any
+  // pool is matched for merely listing the name as a window: a window that
+  // shares a pool's name must not stand in for that pool.
+  const livePools = (provider?.pools ?? []).filter((item) => item.windowIds.length > 0);
+  const liveById = (id: string): string[] | undefined =>
+    livePools.find((item) => item.id === id)?.windowIds;
 
   if (providerName === "agy") {
-    const agy = policy.pools.agy;
-    if (declared === "gemini" || agy.gemini.includes(declared)) {
-      return poolFromWindows(agy.gemini, "gemini");
-    }
-    if (declared === "nonGemini" || declared === "claude_gpt" || agy.nonGemini.includes(declared)) {
-      return poolFromWindows(agy.nonGemini, "nonGemini");
+    // The same placement that attributes the candidate's vendors prices it,
+    // so it is admitted on the quota of the pool it is counted in: that
+    // pool's live windows when telemetry reports it under its canonical id or
+    // its legacy alias, else the policy's. The declared name is not looked up
+    // again: once placed, a raw window id cannot re-home the candidate onto a
+    // telemetry pool that happens to share its name.
+    const pool = agyPool(policy, declared);
+    if (pool) {
+      const live = liveById(pool) ?? (pool === "nonGemini" ? liveById("claude_gpt") : undefined);
+      return poolFromWindows(live ?? policy.pools.agy[pool], pool);
     }
   }
+
+  const livePool =
+    livePools.find((item) => item.id === declared) ??
+    livePools.find((item) => item.windowIds.includes(declared));
+  if (livePool) return poolFromWindows(livePool.windowIds, livePool.id);
+
   if (providerName === "cursor") {
     const cursor = policy.pools.cursor;
     if (declared === cursor.auto || declared === "auto") {
@@ -296,12 +290,18 @@ export function candidateToProfile(
   laneEffort: string,
   quota: QuotaRead,
 ): { profile: EngineProfile } | { error: string } {
-  const resolved = resolveProvider(candidate.harness, candidate.provider);
-  if ("error" in resolved) return resolved;
+  // Provider identity is the router's job: native harnesses resolve by name.
+  const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
+  if (refusal) return { error: refusal };
+  if (!candidate.provider) {
+    return {
+      error: `provider identity is unresolved or unsupported for harness ${candidate.harness}`,
+    };
+  }
   const provider =
-    candidate.harness === "opencode" && resolved.provider === "opencode"
+    candidate.harness === "opencode" && candidate.provider === "opencode"
       ? opencodeTelemetryProvider(policy, candidate, quota)
-      : resolved.provider;
+      : candidate.provider;
   if (
     candidate.harness === "opencode" &&
     provider === OPENCODE_GO_TELEMETRY &&
@@ -330,13 +330,71 @@ function isOpencodeGoCandidate(policy: Policy, candidate: Candidate): boolean {
   );
 }
 
+/**
+ * Whose models each agy pool serves. The two pool keys are fixed by the
+ * policy schema, but the window ids under them are whatever telemetry calls
+ * them, so the vendors hang on the key and never on how a window is spelled.
+ */
+const AGY_POOL_VENDORS = {
+  gemini: ["gemini"],
+  nonGemini: ["claude", "codex"],
+} as const;
+
+type AgyPool = keyof typeof AGY_POOL_VENDORS;
+
+/**
+ * The agy pool a declared pool belongs to. The two canonical keys win over
+ * everything, so a window that happens to be named like a key cannot move a
+ * candidate out of the pool it declared. Otherwise the legacy alias and
+ * window membership place it, and a name both pools claim goes to
+ * `nonGemini`: when the evidence conflicts, the candidate is the multi-vendor
+ * one.
+ */
+function agyPool(policy: Policy, declared: string): AgyPool | undefined {
+  if (declared === "gemini" || declared === "nonGemini") return declared;
+  const agy = policy.pools.agy;
+  if (declared === "claude_gpt" || agy.nonGemini.includes(declared)) return "nonGemini";
+  return agy.gemini.includes(declared) ? "gemini" : undefined;
+}
+
+/**
+ * The names that say whose model a candidate may run, as evidence for vendor
+ * families when its model id names no vendor. An agy candidate gives the
+ * vendors of its pool; one with no pool, or a pool that cannot be placed, is
+ * priced provider-wide and gives every vendor agy serves. Any other provider
+ * gives the pool and window names it draws on, or, with none, every name the
+ * policy declares for it.
+ */
+export function poolEvidence(
+  policy: Policy,
+  candidate: Candidate,
+  profile?: EngineProfile,
+): string[] {
+  const provider = profile?.provider ?? candidate.provider;
+  if (provider === "agy") {
+    const pool = candidate.pool ? agyPool(policy, candidate.pool) : undefined;
+    return pool ? [...AGY_POOL_VENDORS[pool]] : Object.values(AGY_POOL_VENDORS).flat();
+  }
+  const drawn = [
+    candidate.pool,
+    profile?.poolLabel,
+    profile?.quotaWindow,
+    ...(profile?.poolWindows ?? []),
+  ].filter((item): item is string => typeof item === "string");
+  if (drawn.length > 0) return drawn;
+  const declared = Object.entries(policy.pools).find(([name]) => name === provider)?.[1];
+  return Object.values(declared ?? {})
+    .flat()
+    .filter((item): item is string => typeof item === "string");
+}
+
 /** The human pool name a candidate draws on, for the decision's `pool` field. */
 export function candidatePoolName(
   policy: Policy,
   candidate: Candidate,
 ): string | undefined {
   if (candidate.pool) return candidate.pool;
-  if (candidate.harness !== "opencode") return undefined;
+  if (candidate.harness !== "opencode" || candidate.provider === LOCAL_PROVIDER) return undefined;
   const model = candidate.model ?? "";
   if (model.startsWith("opencode-go/")) return policy.pools.opencode.go;
   if (model.startsWith("opencode/")) return policy.pools.opencode.free;

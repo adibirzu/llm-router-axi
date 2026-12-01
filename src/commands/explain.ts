@@ -1,17 +1,11 @@
-import { AxiError } from "axi-sdk-js";
-
-import { parseArgs, requireEnum, requireInteger } from "../args.js";
-import {
-  DESCRIPTOR_FLAGS,
-  DIFFICULTY_VALUES,
-  KIND_VALUES,
-  SURFACE_VALUES,
-} from "./descriptor.js";
+import { parseArgs } from "../args.js";
+import { DESCRIPTOR_FLAGS, parseDescriptor, SEAT_VALUES } from "./descriptor.js";
 import { evaluateDescriptor } from "./evaluate.js";
-import { candidateRows } from "./route.js";
+import { candidateRows, tabular } from "./route.js";
 import { helpBlock, toon } from "../render.js";
 
 export const EXPLAIN_HELP = `usage: llm-router-axi explain --kind <kind> --difficulty <level> [--surface <surface>] [flags]
+       llm-router-axi explain --seat <seat> [--difficulty <level>] [--exclude-family <vendor>] [flags]
 description: Show why each policy candidate was accepted or rejected.
 inputs:
   --kind <ship|scout|review|architecture|admin>
@@ -20,12 +14,18 @@ inputs:
   --size <changed-lines>   optional size hint
   --needs <a,b,c>          optional capability needs
   --project <name>         optional project policy slug
+  --seat <${SEAT_VALUES.join("|")}>
+                           explain a seat lane; --kind is not needed and --difficulty picks a tier
+  --exclude-family <vendor[,vendor]>
+                           skip candidates in these vendor families; required for critic and grader
+  --allow-xhigh            lift the xhigh loop guard (lead, worker, critic)
   --usage-json <path>      usage telemetry fixture instead of usage-axi
   --now <epoch>            fix the current epoch second (test seam)
   --json                   emit the same table as JSON
 outputs:
   TOON candidates[]: rank (1-based chain position), harness, provider, pool, model, decision (eligible|refused), reason
     a lane skipped by a 429-derived cooldown also carries cooldown: "429 at <iso>"
+    a seat or --exclude-family explain adds effort and families to every row
   rejection reasons reuse the frozen selector strings, e.g.
     "provider telemetry not fresh", "quota headroom N% is at or below R% reserve",
     "declared quota window <id> is absent from provider telemetry"
@@ -34,40 +34,22 @@ ${DESCRIPTOR_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>
 examples:
   llm-router-axi explain --kind review --difficulty hard --surface docs
   llm-router-axi explain --kind ship --difficulty medium --surface backend --usage-json usage.json
+  llm-router-axi explain --seat critic --exclude-family claude
 `;
 
 export async function explainCommand(args: string[]): Promise<string> {
-  const { values, booleans } = parseArgs("explain", args, DESCRIPTOR_FLAGS);
+  const parsed = parseArgs("explain", args, DESCRIPTOR_FLAGS);
+  const { booleans } = parsed;
 
-  const kind = requireEnum(values.get("--kind"), "--kind", KIND_VALUES);
-  const difficulty = requireEnum(
-    values.get("--difficulty"),
-    "--difficulty",
-    DIFFICULTY_VALUES,
-  );
-  requireEnum(values.get("--surface"), "--surface", SURFACE_VALUES);
-  const now = requireInteger(values.get("--now"), "--now");
-
-  const missing = [
-    kind === undefined ? "--kind" : undefined,
-    difficulty === undefined ? "--difficulty" : undefined,
-  ].filter((value): value is string => value !== undefined);
-  if (missing.length > 0) {
-    throw new AxiError(
-      `explain is missing required flag${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}`,
-      "VALIDATION_ERROR",
-      ["Usage: llm-router-axi explain --kind <kind> --difficulty <level>"],
-    );
-  }
-
-  const project = values.get("--project");
-  const usageJson = values.get("--usage-json");
+  const descriptor = parseDescriptor("explain", parsed);
+  const { target, project, excludeFamilies } = descriptor;
   const evaluation = evaluateDescriptor({
-    kind: kind as (typeof KIND_VALUES)[number],
-    difficulty: difficulty as (typeof DIFFICULTY_VALUES)[number],
+    ...target,
+    excludeFamilies,
+    allowXhigh: descriptor.allowXhigh,
     ...(project !== undefined ? { project } : {}),
-    ...(usageJson ? { usageJson } : {}),
-    ...(now !== undefined ? { now } : {}),
+    ...(descriptor.usageJson ? { usageJson: descriptor.usageJson } : {}),
+    ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
   });
   const { result } = evaluation;
 
@@ -83,10 +65,12 @@ export async function explainCommand(args: string[]): Promise<string> {
 
   const payload = {
     descriptor: {
-      kind,
-      difficulty,
+      ...(target.seat !== undefined
+        ? { seat: target.seat, ...(target.difficulty ? { difficulty: target.difficulty } : {}) }
+        : { kind: target.kind, difficulty: target.difficulty }),
       now: evaluation.now,
       ...(project !== undefined ? { project } : {}),
+      ...(excludeFamilies.length > 0 ? { excludedFamilies: excludeFamilies } : {}),
     },
     selected,
     reason: result.decision?.reason ?? result.report.reason ?? null,
@@ -107,7 +91,7 @@ export async function explainCommand(args: string[]): Promise<string> {
       : {}),
     reason: payload.reason,
     capacity: payload.capacity,
-    candidates: payload.candidates,
+    candidates: tabular(payload.candidates),
   };
   return toon(toonPayload, helpBlock([
     "Run `llm-router-axi route ... --flags` to dispatch the chosen candidate",

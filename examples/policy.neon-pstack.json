@@ -1,0 +1,504 @@
+{
+  "$schema": "https://raw.githubusercontent.com/adibirzu/llm-router-axi/main/policy.schema.json",
+  "version": 1,
+  "routing": {
+    "reservePercent": 20,
+    "cooldownSeconds": 1800,
+    "telemetryMaxAgeSeconds": 300,
+    "maxFallbacks": 4,
+    "allowXhighInLoops": false
+  },
+  "capacity": {
+    "agentCeiling": 10,
+    "oneSuiteAtATime": true,
+    "maxConcurrentSuites": 1,
+    "memoryFreeReservePercent": 10,
+    "maxLoadPerCore": 2,
+    "memoryPressureMax": "warn",
+    "maxSwapUsedPercent": null,
+    "llamaParallel": 2
+  },
+  "pools": {
+    "cursor": {
+      "default": "auto_usage",
+      "auto": "auto_usage",
+      "api": "api_usage"
+    },
+    "agy": {
+      "default": "gemini",
+      "gemini": [
+        "gemini_5h",
+        "gemini_weekly"
+      ],
+      "nonGemini": [
+        "claude_gpt_5h",
+        "claude_gpt_weekly"
+      ]
+    },
+    "opencode": {
+      "default": "opencode-go",
+      "go": "opencode-go",
+      "free": "opencode",
+      "goWindows": [
+        "rolling",
+        "weekly"
+      ]
+    }
+  },
+  "spendPriority": {
+    "weight": 1,
+    "tieBreaker": "declared-order",
+    "preferKnown": true,
+    "preferExpiring": false
+  },
+  "projects": {
+    "cyb01": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "cyb02": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "cyb03": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "cyb04": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "cyb05": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "cyb06": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "pentforge.app": {
+      "excludeHarnesses": [
+        "agy",
+        "cursor"
+      ],
+      "preferExpiring": false
+    },
+    "aetherops": {
+      "preferExpiring": false
+    }
+  },
+  "candidateGroups": {
+    "claude-top": [
+      {
+        "harness": "claude",
+        "provider": "claude",
+        "model": "claude-opus-5-5"
+      },
+      {
+        "harness": "claude",
+        "provider": "claude",
+        "model": "claude-fable-5-2"
+      }
+    ],
+    "codex-top": [
+      {
+        "harness": "codex",
+        "provider": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "medium"
+      },
+      {
+        "harness": "codex",
+        "provider": "codex",
+        "model": "gpt-6.1-terra"
+      }
+    ],
+    "agy-gemini-lead": [
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "gemini",
+        "model": "gemini-4-neon-high"
+      },
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "gemini",
+        "model": "gemini-4-hydrogen-high"
+      },
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "gemini",
+        "model": "gemini-4-carbon-high"
+      }
+    ],
+    "agy-gemini-fast": [
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "gemini",
+        "model": "gemini-4-neon-low"
+      },
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "gemini",
+        "model": "gemini-4-hydrogen-low"
+      }
+    ],
+    "agy-claude": [
+      {
+        "harness": "agy",
+        "provider": "agy",
+        "pool": "nonGemini",
+        "model": "claude-opus-5-5-high"
+      }
+    ],
+    "local": [
+      {
+        "harness": "opencode",
+        "provider": "local",
+        "model": "adi-glm53-flash-exl3"
+      },
+      {
+        "harness": "opencode",
+        "provider": "local",
+        "model": "adi-qwen3.8-flash-next"
+      },
+      {
+        "harness": "opencode",
+        "provider": "local",
+        "model": "gemma4"
+      }
+    ],
+    "opencode-zen": [
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode",
+        "model": "opencode/big-pickle"
+      },
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode",
+        "model": "opencode/mimo-v2.5-free"
+      },
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode",
+        "model": "opencode/nemotron-3.5-lightning-free"
+      }
+    ],
+    "opencode-go": [
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode-go",
+        "model": "opencode-go/deepseek-v4.1-flash"
+      },
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode-go",
+        "model": "opencode-go/qwen3.8-flash"
+      },
+      {
+        "harness": "opencode",
+        "provider": "opencode",
+        "pool": "opencode-go",
+        "model": "opencode-go/kimi-k2.7-code"
+      }
+    ],
+    "side-cloud": [
+      {
+        "harness": "grok",
+        "provider": "grok"
+      },
+      {
+        "harness": "cursor",
+        "provider": "cursor",
+        "pool": "auto_usage"
+      }
+    ]
+  },
+  "seats": {
+    "router": {
+      "effort": "low",
+      "effortCap": "medium",
+      "candidates": [
+        "local",
+        "agy-gemini-fast",
+        "opencode-zen",
+        "opencode-go"
+      ]
+    },
+    "lead": {
+      "effort": "high",
+      "candidates": [
+        "claude-top",
+        "codex-top",
+        "agy-gemini-lead",
+        "agy-claude"
+      ],
+      "tiers": {
+        "easy": {
+          "effort": "medium"
+        },
+        "hard": {
+          "effort": "xhigh"
+        }
+      }
+    },
+    "worker": {
+      "effort": "medium",
+      "effortCap": "high",
+      "candidates": [
+        "local",
+        "opencode-zen",
+        "opencode-go",
+        "agy-gemini-fast"
+      ],
+      "tiers": {
+        "hard": {
+          "effort": "high",
+          "candidates": [
+            "codex-top",
+            "agy-gemini-lead",
+            "claude-top"
+          ]
+        }
+      }
+    },
+    "critic": {
+      "effort": "high",
+      "candidates": [
+        "codex-top",
+        "claude-top",
+        "agy-gemini-lead",
+        "agy-claude"
+      ]
+    },
+    "scribe": {
+      "effort": "low",
+      "effortCap": "medium",
+      "candidates": [
+        "local",
+        "opencode-zen",
+        "opencode-go",
+        "agy-gemini-fast"
+      ]
+    },
+    "grader": {
+      "effort": "medium",
+      "effortCap": "high",
+      "candidates": [
+        "codex-top",
+        "claude-top",
+        "agy-gemini-lead"
+      ]
+    }
+  },
+  "modelFallback": {
+    "claude": [
+      "claude-opus-5-5",
+      "claude-fable-5-2"
+    ],
+    "codex": [
+      "gpt-6.2-sol",
+      "gpt-6.1-terra"
+    ],
+    "agy": [
+      "gemini-4-neon-high",
+      "gemini-4-hydrogen-high",
+      "gemini-4-carbon-high",
+      "gemini-4-neon-low",
+      "gemini-4-hydrogen-low"
+    ],
+    "opencode": [
+      "adi-glm53-flash-exl3",
+      "adi-qwen3.8-flash-next",
+      "gemma4",
+      "opencode/big-pickle",
+      "opencode/mimo-v2.5-free",
+      "opencode/nemotron-3.5-lightning-free",
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/qwen3.8-flash",
+      "opencode-go/kimi-k2.7-code"
+    ]
+  },
+  "fallbackLanes": [
+    "opencode",
+    "agy",
+    "codex",
+    "claude"
+  ],
+  "modelFallbackCycles": [
+    "opencode",
+    "agy"
+  ],
+  "kinds": {
+    "architecture": {
+      "easy": {
+        "effort": "medium",
+        "candidates": [
+          "claude-top",
+          "codex-top",
+          "agy-gemini-lead"
+        ]
+      },
+      "medium": {
+        "effort": "high",
+        "candidates": [
+          "claude-top",
+          "codex-top",
+          "agy-gemini-lead"
+        ]
+      },
+      "hard": {
+        "effort": "high",
+        "candidates": [
+          "claude-top",
+          "codex-top",
+          "agy-gemini-lead"
+        ]
+      }
+    },
+    "admin": {
+      "easy": {
+        "effort": "low",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "codex-top"
+        ]
+      },
+      "medium": {
+        "effort": "medium",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "codex-top"
+        ]
+      },
+      "hard": {
+        "effort": "high",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "codex-top"
+        ]
+      }
+    },
+    "review": {
+      "easy": {
+        "effort": "low",
+        "candidates": [
+          "codex-top",
+          "claude-top",
+          "agy-gemini-lead"
+        ]
+      },
+      "medium": {
+        "effort": "medium",
+        "candidates": [
+          "codex-top",
+          "claude-top",
+          "agy-gemini-lead"
+        ]
+      },
+      "hard": {
+        "effort": "high",
+        "candidates": [
+          "codex-top",
+          "claude-top",
+          "agy-gemini-lead",
+          "agy-claude"
+        ]
+      }
+    },
+    "ship": {
+      "easy": {
+        "effort": "low",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "agy-gemini-fast"
+        ]
+      },
+      "medium": {
+        "effort": "medium",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "agy-gemini-fast"
+        ]
+      },
+      "hard": {
+        "effort": "high",
+        "candidates": [
+          "codex-top",
+          "claude-top",
+          "agy-gemini-lead"
+        ]
+      }
+    },
+    "scout": {
+      "easy": {
+        "effort": "low",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "agy-gemini-fast",
+          "side-cloud"
+        ]
+      },
+      "medium": {
+        "effort": "medium",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "agy-gemini-fast",
+          "side-cloud"
+        ]
+      },
+      "hard": {
+        "effort": "high",
+        "candidates": [
+          "local",
+          "opencode-zen",
+          "opencode-go",
+          "agy-gemini-fast",
+          "side-cloud"
+        ]
+      }
+    }
+  }
+}

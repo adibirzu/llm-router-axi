@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { AxiError } from "axi-sdk-js";
 
+import { localSlotRefusal } from "../capacity.js";
 import { cleanDispatchProfile, parseDispatchProfiles } from "../dispatch-profiles.js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import { loadUsage } from "../usage.js";
@@ -178,10 +179,13 @@ export async function selectCommand(args: string[]): Promise<string> {
     ...(parsed.quotaJson ? { usageJson: parsed.quotaJson } : {}),
   });
 
+  const profiles = candidates.map((candidate) => candidate.profile);
+  const localRefusal = localSlotRefusal(read.policy, quota, profiles);
   const report = withStateLock(() => {
     const state = loadState();
     const result = selectProfiles({
-      profiles: candidates.map((candidate) => candidate.profile),
+      profiles,
+      localRefusal,
       quota,
       settings,
       now,

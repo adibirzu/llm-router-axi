@@ -64,6 +64,11 @@ export const POLICY_SCHEMA = {
           maximum: 10,
           description: "How many alternative candidates to emit after the pick.",
         },
+        allowXhighInLoops: {
+          type: "boolean",
+          description:
+            "Whether a loop seat (lead, worker, critic) may launch at xhigh (default false). When false the router steps an xhigh effort down to high there and refuses an xhigh model, unless route --allow-xhigh is passed.",
+        },
       },
     },
     capacity: {
@@ -218,9 +223,26 @@ export const POLICY_SCHEMA = {
     },
     projects: {
       type: "object",
-      propertyNames: { pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+      propertyNames: {
+        pattern: "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
       additionalProperties: { $ref: "#/definitions/projectRouting" },
       description: "Optional routing preferences keyed by exact project slug.",
+    },
+    seats: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        router: { $ref: "#/definitions/seatRouting" },
+        lead: { $ref: "#/definitions/seatRouting" },
+        worker: { $ref: "#/definitions/seatRouting" },
+        critic: { $ref: "#/definitions/seatRouting" },
+        scribe: { $ref: "#/definitions/seatRouting" },
+        grader: { $ref: "#/definitions/seatRouting" },
+      },
+      description:
+        "Optional seat lanes for route --seat: who routes, leads, implements, criticises, writes up, and grades one task. Absent means the policy routes by kind only.",
     },
     jev: {
       type: "object",
@@ -286,7 +308,7 @@ export const POLICY_SCHEMA = {
     },
   },
   definitions: {
-    effort: { enum: ["low", "medium", "high"] },
+    effort: { enum: ["low", "medium", "high", "xhigh"] },
     harness: {
       enum: [
         "claude",
@@ -297,6 +319,7 @@ export const POLICY_SCHEMA = {
         "opencode",
         "copilot",
         "cline",
+        "local",
       ],
     },
     candidate: {
@@ -340,6 +363,14 @@ export const POLICY_SCHEMA = {
           type: "boolean",
           description: "Override spendPriority.preferExpiring for this project.",
         },
+        excludeHarnesses: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { $ref: "#/definitions/harness" },
+          description:
+            "Harnesses this project never routes to. Dropped from whichever chain the route uses (kind lane, seat, or the project's own), which otherwise keeps its order.",
+        },
       },
     },
     difficultyLane: {
@@ -349,6 +380,39 @@ export const POLICY_SCHEMA = {
       properties: {
         effort: { $ref: "#/definitions/effort" },
         candidates: { $ref: "#/definitions/candidateChain" },
+      },
+    },
+    seatTier: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        effort: { $ref: "#/definitions/effort" },
+        effortCap: { $ref: "#/definitions/effort" },
+        candidates: { $ref: "#/definitions/candidateChain" },
+      },
+      description:
+        "Per-difficulty override of a seat; an omitted field inherits the seat's.",
+    },
+    seatRouting: {
+      type: "object",
+      additionalProperties: false,
+      required: ["effort", "candidates"],
+      properties: {
+        effort: { $ref: "#/definitions/effort" },
+        effortCap: {
+          $ref: "#/definitions/effort",
+          description: "Highest effort any candidate in this seat may launch at.",
+        },
+        candidates: { $ref: "#/definitions/candidateChain" },
+        tiers: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            easy: { $ref: "#/definitions/seatTier" },
+            medium: { $ref: "#/definitions/seatTier" },
+            hard: { $ref: "#/definitions/seatTier" },
+          },
+        },
       },
     },
     kindLanes: {

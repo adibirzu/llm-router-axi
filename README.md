@@ -61,6 +61,78 @@ second-level reviewers; workers on OpenCode Go first, then free Zen ids, then th
 Grok/Cursor/Gemini subscriptions. Machine ceiling 10 agents, one test suite at a
 time, `memoryFreeReservePercent` **10** (the captain's Mac rests at 13–22% free).
 
+## Seats
+
+A policy may add a `seats` block, so one task can put different vendors in
+different chairs: `router`, `lead`, `worker`, `critic`, `scribe`, `grader`.
+A policy without it routes by kind exactly as before.
+
+```sh
+llm-router-axi route --seat lead --difficulty hard --json
+llm-router-axi route --seat worker --flags
+llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
+llm-router-axi explain --seat critic --exclude-family claude
+```
+
+- **Seat lanes.** `--seat` needs no `--kind`. A seat declares `effort`, an
+  optional `effortCap`, a candidate chain, and optional `tiers` that
+  `--difficulty` selects. A `--project` rule still overrides the chain.
+- **Project fences.** A project rule may set `excludeHarnesses`, for example
+  `["agy", "cursor"]`. Routes for that project drop those harnesses from
+  whichever kind or seat chain they use and keep the rest in order.
+- **Cross-family review.** `--exclude-family <vendor[,vendor]>` drops every
+  candidate in those vendor families. A candidate belongs to the families of
+  its harness, provider, and model, so `--exclude-family claude` drops native
+  `claude` and an `agy` candidate running `claude-opus-5-5-high` alike.
+  `critic` and `grader` refuse to route without it; pass the `families` from
+  the author's decision. With nothing left the route exits `1` with
+  `NO_ELIGIBLE_CANDIDATE`.
+- **Unmetered local.** A candidate with `provider: "local"` (harness
+  `opencode` or `local`) needs no quota telemetry and has no quota window to
+  expire. It is skipped only by a cooldown or a full llama.cpp slot pool. It
+  must name its model, with no prefix or a local-gateway one (`local/`,
+  `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), and the name may not read as
+  a cloud vendor's model (`o3`, `opus-5-5`, `gemini-4-neon-high`, ...).
+- **xhigh loop guard.** `lead`, `worker`, and `critic` step an `xhigh` effort
+  down to `high` and refuse an xhigh model. `--allow-xhigh` or policy
+  `routing.allowXhighInLoops: true` lifts the guard for a benchmark run.
+- **Zero MCP.** `--mcp-mode none|project` defaults to `none` on a seat route.
+  See the flag contract below.
+
+[examples/policy.neon-pstack.json](examples/policy.neon-pstack.json) is a
+complete seat policy. Check a copy with
+`llm-router-axi policy validate --file <path>` before installing it as
+`~/.config/llm-router-axi/policy.json`. [docs/design.md](docs/design.md) §2.5
+to §2.8 own the semantics.
+
+### `--flags` with an MCP mode
+
+| Call | `--flags` prints |
+|---|---|
+| kind route, no `--mcp-mode` | `--harness X --model Y --effort Z`, unchanged |
+| `--mcp-mode project` | `--harness X --model Y --effort Z` |
+| `--mcp-mode none`, harness `claude` | the above, then `--strict-mcp-config` |
+| `--mcp-mode none`, harness `codex` | the above, then `--disable plugins`, then `-c mcp_servers.<name>.enabled=false` for each `--mcp-servers` name |
+| `--mcp-mode none`, harness `opencode` | the above only; opencode has no MCP launch flag |
+| `--mcp-mode none`, any other harness | the above only; `--json` carries a note that no flag is verified |
+| `--mcp-mode none --mcp-servers <names>`, harness other than `codex` or `claude` | nothing: exit `2`, because the names cannot be honoured |
+
+The appended flags are the harness CLI's own, not fm-spawn's. `fm-spawn` reads
+an unknown flag as a positional argument, so feed it `--mcp-mode project`
+output, or take `mcp.harnessFlags` from `--json` and pass those to the harness
+yourself. Codex plugins are disabled by `--disable plugins`; a server listed
+under `mcp_servers` in the Codex config still loads unless you name it in
+`--mcp-servers`.
+
+The `--flags` line cannot say whether zero MCP is guaranteed. `--json` can.
+`mcp.enforced` is `true` only for claude, whose flag shuts out every server;
+naming servers never makes codex `enforced`. `mcp.coverage` says what the
+flags do cover: `complete` (claude), `named` (codex with `--mcp-servers`),
+`plugins-only` (codex without), or `none` (opencode, any other harness, and
+`project` mode). One caveat for claude: where an enterprise `managed-mcp.json`
+is present, Claude Code refuses to start with `--strict-mcp-config`, so the
+zero-MCP launch fails there instead of running.
+
 ## Commands
 
 ```sh

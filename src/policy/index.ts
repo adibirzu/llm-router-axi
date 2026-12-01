@@ -14,6 +14,9 @@ export type {
   Policy,
   PoolSettings,
   RoutingSettings,
+  Seat,
+  SeatRouting,
+  SeatTier,
   SpendPrioritySettings,
 } from "./types.js";
 export { defaultPolicyJson, readDefaultPolicy } from "./default.js";

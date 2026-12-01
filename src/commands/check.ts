@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { capacityVerdict } from "../capacity.js";
+import { capacityVerdict, localSlotRefusal } from "../capacity.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
 import type { Candidate, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
@@ -99,10 +99,12 @@ export async function checkCommand(args: string[]): Promise<string> {
     cooldownSeconds: read.policy.routing.cooldownSeconds,
   };
 
+  const localRefusal = localSlotRefusal(read.policy, quota, profiles);
   const evaluated = withStateLock(() => {
     const state = loadState();
     const requested = selectProfiles({
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
+      localRefusal,
     });
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
     // selector learned; do not rotate least-recent-use state merely by probing.
@@ -117,6 +119,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           state: gatedState,
           home: homeDir(),
           ranks: alternatives.map((_, index) => index),
+          localRefusal,
         })
       : undefined;
     saveState({ ...gatedState, cooldowns: next?.state.cooldowns ?? gatedState.cooldowns });

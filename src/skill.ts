@@ -57,8 +57,19 @@ reviewers are Grok/Gemini(agy)/Cursor.
 
 Pass \`--project <slug>\` to \`route\` or \`explain\` to apply the matching
 \`projects\` policy rule. A rule can override the candidate chain, lane effort,
-reserve, and reset preference. Unlisted projects use the kind and difficulty
-lane.
+reserve, and reset preference. A rule can also set \`excludeHarnesses\` to
+fence harnesses out of that project on every kind and seat route. Unlisted
+projects use the kind and difficulty lane.
+
+An optional \`seats\` block adds seat lanes (\`router\`, \`lead\`, \`worker\`,
+\`critic\`, \`scribe\`, \`grader\`) for \`route --seat\`. Each seat declares an
+effort, an optional \`effortCap\`, a candidate chain, and optional per-difficulty
+\`tiers\`. A policy without \`seats\` routes by kind only. A candidate with
+\`provider: "local"\` (harness \`opencode\` or \`local\`) is the unmetered local
+gateway: it needs no quota telemetry and is held back only by a cooldown or a
+full llama.cpp slot pool. It must name a model that is plainly local: no
+prefix or a local-gateway one, and not a cloud vendor's model name. \`examples/policy.neon-pstack.json\` is a complete
+seat policy to copy from.
 
 The same file carries the in-run step-down doctrine under \`modelFallback\`
 (harness to ordered model ids), \`fallbackLanes\` (lane order), and
@@ -76,6 +87,8 @@ npx -y ${BIN} select --quota-json usage.json '[{"harness":"claude"},{"harness":"
 npx -y ${BIN} check --harness opencode --model opencode-go/qwen3.8-flash
 npx -y ${BIN} route chain --harness opencode --model opencode-go/qwen3.8-flash
 npx -y ${BIN} explain --kind review --difficulty hard --surface docs
+npx -y ${BIN} route --seat lead --difficulty hard --json
+npx -y ${BIN} route --seat critic --exclude-family claude --mcp-mode none --flags
 npx -y ${BIN} capacity check
 npx -y ${BIN} capacity --for suite
 npx -y ${BIN} capacity --for local-llm
@@ -93,6 +106,28 @@ fallbacks[], capacity{ok,measured}\`. \`--json\` emits the same decision as JSON
 \`explain\` lists each candidate with its 1-based chain \`rank\`; a lane skipped
 by a 429-derived cooldown carries \`cooldown: "429 at <iso>"\` beside its
 cooldown reason.
+
+\`route --seat <seat>\` routes a seat lane and needs no \`--kind\`;
+\`--difficulty\` picks a tier. \`--exclude-family <vendor[,vendor]>\` drops every
+candidate in those vendor families (\`claude\`/\`anthropic\`, \`codex\`/\`openai\`,
+\`gemini\`/\`agy\`, \`local\`/\`litellm\`, \`opencode\`, \`grok\`, \`cursor\`). A
+candidate belongs to the families of its harness, its provider, and its model,
+so \`--exclude-family claude\` also drops an \`agy\` candidate running a Claude
+model. \`critic\` and \`grader\` refuse to route without it: pass the \`families\`
+of the lead or worker decision. When nothing remains the route fails closed
+with \`NO_ELIGIBLE_CANDIDATE\`. The loop seats (\`lead\`, \`worker\`, \`critic\`)
+step an \`xhigh\` effort down to \`high\` and refuse an xhigh model unless
+\`--allow-xhigh\` or policy \`routing.allowXhighInLoops\` lifts the guard.
+\`--mcp-mode none|project\` defaults to \`none\` on a seat route. In \`none\`,
+\`--flags\` appends the harness's zero-MCP launch flags after the fm-spawn
+flags: \`--strict-mcp-config\` for claude, \`--disable plugins\` for codex plus
+\`-c mcp_servers.<name>.enabled=false\` for each \`--mcp-servers\` name, and
+nothing for opencode, which has no such flag. \`--json\` carries the same under
+\`mcp{mode,enforced,coverage,harnessFlags,note}\`. \`enforced\` is true only for
+claude; \`coverage\` is \`complete\` (claude), \`named\` or \`plugins-only\`
+(codex with or without \`--mcp-servers\`), or \`none\`. Naming \`--mcp-servers\`
+for a harness that cannot switch them off exits 2. fm-spawn does not take harness-native flags,
+so pass \`--mcp-mode project\` or read \`mcp.harnessFlags\` when feeding it.
 
 \`select\` accepts firstmate's rule/profile-array input shape
 (\`harness/provider/model/effort/quotaWindow\`, a \`{use:[...]}\` rule, or an

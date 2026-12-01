@@ -1,0 +1,125 @@
+/**
+ * Vendor families: whose model does the work. Cross-family review needs the
+ * reviewer to come from a different vendor than the author, and a harness is
+ * not enough to tell: Antigravity (`agy`) can run a Claude or GPT model. A
+ * candidate therefore belongs to every family its harness, provider, and
+ * model name, and an exclusion drops it when any of them matches.
+ */
+export const FAMILY_VALUES = [
+  "claude",
+  "codex",
+  "gemini",
+  "grok",
+  "cursor",
+  "opencode",
+  "local",
+] as const;
+
+export type Family = (typeof FAMILY_VALUES)[number];
+
+/** Every name a family answers to; the first is the family itself. */
+export const FAMILY_ALIASES: Readonly<Record<Family, readonly string[]>> = {
+  claude: ["claude", "anthropic"],
+  codex: ["codex", "openai", "gpt", "chatgpt"],
+  gemini: ["gemini", "agy", "google", "antigravity"],
+  grok: ["grok", "xai"],
+  cursor: ["cursor"],
+  opencode: ["opencode"],
+  local: ["local", "litellm"],
+};
+
+const FAMILY_BY_ALIAS = byName(FAMILY_ALIASES);
+
+/**
+ * The names a model id or a pool uses for the vendor whose model runs. This
+ * is narrower than the alias table on purpose: `agy`, `opencode`, and
+ * `cursor` name a harness, and a harness prefix inside a model id
+ * (`agy/opus-5-5-high`) says nothing about whose model it is.
+ */
+const MODEL_VENDOR_BY_NAME = byName({
+  claude: ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"],
+  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4", "sol", "terra"],
+  gemini: ["gemini", "google"],
+  grok: ["grok", "xai"],
+  local: ["local", "litellm"],
+});
+
+function byName(
+  table: Readonly<Partial<Record<Family, readonly string[]>>>,
+): ReadonlyMap<string, Family> {
+  return new Map(
+    Object.entries(table).flatMap(([family, names]) =>
+      names.map((name) => [name, family as Family] as const),
+    ),
+  );
+}
+
+/** The family a vendor name or alias belongs to, if any. */
+export function normalizeFamily(name: string): Family | undefined {
+  return FAMILY_BY_ALIAS.get(name.trim().toLowerCase());
+}
+
+/**
+ * Families named inside identity strings such as `opencode-go/qwen3.8-flash`
+ * or `claude_gpt_5h`, in first-seen order. Each string splits on punctuation;
+ * a token matches whole (`o3`) or on its leading letters (`gpt5` as `gpt`).
+ */
+function familiesIn(
+  texts: Array<string | undefined>,
+  names: ReadonlyMap<string, Family>,
+): Family[] {
+  const found: Family[] = [];
+  for (const text of texts) {
+    for (const token of (text ?? "").toLowerCase().split(/[^a-z0-9]+/)) {
+      const family = names.get(token) ?? names.get(/^[a-z]+/.exec(token)?.[0] ?? "");
+      if (family && !found.includes(family)) found.push(family);
+    }
+  }
+  return found;
+}
+
+/**
+ * Every family a bare model name points at: the vendor it names, plus any
+ * harness or vendor alias in it. This is the widest reading, for a caller
+ * that must rule a metered route out rather than attribute one. It is the
+ * same table candidate families are read from, so a name cannot be one
+ * vendor's model when selecting and no vendor's when admitting.
+ */
+export function modelFamilies(model: string): Family[] {
+  return [
+    ...new Set([
+      ...familiesIn([model], MODEL_VENDOR_BY_NAME),
+      ...familiesIn([model], FAMILY_BY_ALIAS),
+    ]),
+  ];
+}
+
+export interface CandidateIdentity {
+  harness: string;
+  provider: string;
+  model?: string;
+  /**
+   * Every pool name and window id the candidate may draw on: its declared
+   * pool, or, when it declares none, all of its provider's pools.
+   */
+  pools?: string[];
+}
+
+/**
+ * Every vendor family a candidate belongs to. The harness and provider always
+ * count. The model adds the vendor it names. When the model names none (it
+ * is omitted, unrecognised, or only repeats a harness prefix), the candidate
+ * counts as every vendor its pools can serve: an `agy` candidate on the
+ * shared Claude/GPT pool, or one with no model and no pool at all, could be
+ * running any of them, so it is treated as all of them.
+ */
+export function candidateFamilies(identity: CandidateIdentity): Family[] {
+  const named = familiesIn([identity.model], MODEL_VENDOR_BY_NAME);
+  const served = named.length > 0 ? named : familiesIn(identity.pools ?? [], MODEL_VENDOR_BY_NAME);
+  return [
+    ...new Set([
+      ...familiesIn([identity.harness, identity.provider], FAMILY_BY_ALIAS),
+      ...served,
+    ]),
+  ];
+}

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 import { AxiError } from "axi-sdk-js";
 
-import type { EngineProfile } from "./selector.js";
+import { modelFamilies } from "./families.js";
+import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
  * A faithful port of `fm-dispatch-select.mjs`'s `parseProfiles`/`cleanProfile`
@@ -29,6 +30,7 @@ export const VERIFIED_HARNESSES: ReadonlySet<string> = new Set([
   "agy",
   "cline",
   "copilot",
+  LOCAL_PROVIDER,
 ]);
 
 /** Providers a candidate may be metered on (quota telemetry identities). */
@@ -40,6 +42,7 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  LOCAL_PROVIDER,
 ]);
 
 export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
@@ -49,7 +52,69 @@ export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
   ["cursor", "cursor"],
   ["agy", "agy"],
   ["opencode", "opencode"],
+  [LOCAL_PROVIDER, LOCAL_PROVIDER],
 ]);
+
+/**
+ * Whether a harness may be metered on a provider. A native harness takes only
+ * its own provider, except opencode: it is metered on whichever OpenCode row
+ * is live (the quota-axi `opencode-go` identity or the legacy `opencode`
+ * row), and it is also the client that fronts the unmetered local gateway.
+ */
+export function nativeCompatible(harness: string, provider: string): boolean {
+  const native = NATIVE_PROVIDER.get(harness);
+  return (
+    !native ||
+    provider === native ||
+    (harness === "opencode" && (provider === "opencode-go" || provider === LOCAL_PROVIDER))
+  );
+}
+
+/**
+ * The only prefixes a local model id may carry: each names a gateway or
+ * runtime that serves models from this fleet's own hardware.
+ */
+const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"];
+
+/**
+ * Why a model id is not a local model, or null when it is. The local
+ * provider is never priced, so this is a positive rule rather than a list of
+ * known cloud routes: a model must be named (an omitted one would leave the
+ * harness on whatever default it is configured with), it may sit behind one
+ * local-gateway prefix and no other, and its name may not point at any
+ * family but `local`. The name is read by the same recognizer that assigns
+ * vendor families, so `o3` or `opus-5-5` is as much a cloud model here as it
+ * is when a critic is chosen.
+ */
+function localModelRefusal(model: string | undefined): string | null {
+  const segments = (model ?? "").trim().toLowerCase().split("/");
+  const name = segments.pop() ?? "";
+  if (name === "") return "provider local requires a model id";
+  const foreign = segments.find(
+    (segment, index) => index > 0 || !LOCAL_GATEWAY_PREFIXES.includes(segment),
+  );
+  if (foreign !== undefined) {
+    return `provider local cannot run a metered model (${foreign}/ prefix)`;
+  }
+  const cloud = modelFamilies(name).find((family) => family !== "local");
+  return cloud ? `provider local cannot run a metered model (${cloud} family)` : null;
+}
+
+/**
+ * Why a harness/provider/model identity can never launch, or null when it
+ * can. It needs no telemetry, so `policy validate`, `route`, and `select`
+ * all refuse the same identities with the same words.
+ */
+export function identityRefusal(
+  harness: string,
+  provider: string,
+  model: string | undefined,
+): string | null {
+  if (!nativeCompatible(harness, provider)) {
+    return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
+  }
+  return provider === LOCAL_PROVIDER ? localModelRefusal(model) : null;
+}
 
 export interface DispatchProfile {
   /** The launch/pricing profile handed to the selection engine. */
@@ -128,14 +193,7 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       typeof candidate["provider"] === "string" && candidate["provider"]
         ? (candidate["provider"] as string)
         : undefined;
-    // The opencode harness is metered on whichever OpenCode row is live: the
-    // quota-axi `opencode-go` identity or the legacy `opencode` row, so both
-    // spellings are native-compatible for that harness alone.
-    const nativeOk =
-      !nativeProvider ||
-      !explicitProvider ||
-      explicitProvider === nativeProvider ||
-      (harness === "opencode" && explicitProvider === "opencode-go");
+    const nativeOk = !explicitProvider || nativeCompatible(harness, explicitProvider);
     if (!nativeOk) die(`native harness ${harness} requires provider ${nativeProvider}`);
     const model = typeof candidate["model"] === "string" ? (candidate["model"] as string) : undefined;
     if (
@@ -149,6 +207,8 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
     if (!provider || !DISPATCH_PROVIDERS.has(provider)) {
       die(`provider identity is unresolved or unsupported for harness ${harness}`);
     }
+    const refusal = identityRefusal(harness, provider, model);
+    if (refusal) die(refusal);
     const effort =
       typeof candidate["effort"] === "string" ? (candidate["effort"] as string) : undefined;
 

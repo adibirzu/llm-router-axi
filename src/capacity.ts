@@ -1,6 +1,11 @@
 import { measureMachine, type MachineGauges, type MemoryPressureLevel } from "./machine.js";
 import type { Policy } from "./policy/types.js";
-import type { MachineTelemetry, QuotaRead } from "./selector.js";
+import {
+  LOCAL_PROVIDER,
+  type EngineProfile,
+  type MachineTelemetry,
+  type QuotaRead,
+} from "./selector.js";
 
 export interface CapacityVerdict {
   ok: boolean;
@@ -94,6 +99,43 @@ export function runningSuites(gauges: MachineGauges): number | null {
   return implied === null ? counted : Math.max(counted, implied);
 }
 
+/**
+ * Why the local llama.cpp slot pool cannot take another agent, or null when
+ * it can. The pool is full when the gauge says so, or, with no free/busy
+ * flag, when the busy count has reached the pool size: the measured total,
+ * else the policy's `capacity.llamaParallel`, else the probe's own ceiling.
+ * Unreadable gauges never refuse, the same doctrine as every other gauge.
+ */
+export function llamaSlotRefusal(
+  settings: Policy["capacity"],
+  gauges: Pick<
+    MachineGauges,
+    "llamaParallel" | "llamaSlotsTotal" | "llamaSlotsBusy" | "llamaSlotFree"
+  >,
+): string | null {
+  const total = gauges.llamaSlotsTotal ?? settings.llamaParallel ?? gauges.llamaParallel ?? 2;
+  const busy = gauges.llamaSlotsBusy;
+  const full =
+    gauges.llamaSlotFree === false ||
+    (gauges.llamaSlotFree === null && typeof busy === "number" && busy >= total);
+  if (!full) return null;
+  return `local llama slots are full (${busy ?? total}/${total}); wait for a free slot before raising another local-qwen agent`;
+}
+
+/**
+ * The slot-pool refusal for a set of profiles: measured only when one of
+ * them is on the local provider, so a metered-only selection probes nothing.
+ * This holds back the local candidate alone; it is never a spawn refusal.
+ */
+export function localSlotRefusal(
+  policy: Policy,
+  quota: QuotaRead,
+  profiles: EngineProfile[],
+): string | null {
+  if (!profiles.some((profile) => profile.provider === LOCAL_PROVIDER)) return null;
+  return llamaSlotRefusal(policy.capacity, mergeGauges(quota));
+}
+
 /** Evaluate a fixed set of gauges against the policy; pure and testable. */
 export function evaluateGauges(
   policy: Policy,
@@ -152,14 +194,9 @@ export function evaluateGauges(
   if (purpose === "suite" && suiteMax !== null && suites !== null && suites >= suiteMax) {
     reasons.push(`the test-suite slots are full (${suites} running, limit ${suiteMax})`);
   }
-  // local-llm purpose: refuse when every llama.cpp parallel slot is busy.
-  // Unreadable probes never refuse (same doctrine as other gauges).
-  if (purpose === "local-llm" && llamaSlotFree === false) {
-    const total = llamaSlotsTotal ?? llamaParallel ?? settings.llamaParallel ?? 2;
-    const busy = llamaSlotsBusy ?? total;
-    reasons.push(
-      `local llama slots are full (${busy}/${total}); wait for a free slot before raising another local-qwen agent`,
-    );
+  if (purpose === "local-llm") {
+    const refusal = llamaSlotRefusal(settings, gauges);
+    if (refusal) reasons.push(refusal);
   }
 
   return {
