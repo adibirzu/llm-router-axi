@@ -210,6 +210,99 @@ export interface JevSettings {
   shadow?: JevShadowSettings;
 }
 
+/**
+ * One manual admission hold. A hold refuses every candidate whose identity
+ * matches every field set on `target` until it is explicitly deactivated or
+ * removed; `noAutoExpiry` must be true, so a hold never lapses on a calendar
+ * rollover or on a `dailyQuotaCeiling.effectiveThrough` boundary.
+ */
+export interface AdmissionHold {
+  active: boolean;
+  target: {
+    harness?: Harness;
+    accountId?: string;
+    provider?: string;
+    pool?: string;
+  };
+  reason: string;
+  noAutoExpiry: true;
+}
+
+export interface AdmissionHoldsSettings {
+  holds: Record<string, AdmissionHold>;
+}
+
+/**
+ * Per-account settings for the daily quota ceiling. `provider` is the
+ * canonical telemetry identity; `aliases` name shadowed rows (for example a
+ * provider@hash row) that aggregate into the same canonical bucket.
+ */
+export interface DailyAccountSettings {
+  provider: string;
+  aliases?: string[];
+  pools?: string[];
+  maxDailyPercent?: number;
+  allowedProjects?: string[];
+  excludeProjects?: string[];
+  /**
+   * Explicit operator opt-in to be metered on rolling windows only. Absent or
+   * false fails closed: an account exposing no fixed-reset cycle window is
+   * refused rather than mis-accounted.
+   */
+  allowRollingOnly?: boolean;
+  /** Explicit opt-in to unlimited/metered-on-demand telemetry. */
+  allowUnbounded?: boolean;
+}
+
+export type DailyCeilingExpiry = "disable-cap" | "revert-policy";
+
+/**
+ * Policy overrides applied once the ceiling's `effectiveThrough` day has
+ * passed and `onExpiry` is `revert-policy`. Keys are partial policy sections.
+ */
+export interface AfterExpiryOverrides {
+  routing?: Partial<RoutingSettings>;
+  projects?: Record<string, ProjectRouting>;
+}
+
+export interface DailyQuotaCeilingSettings {
+  enabled: boolean;
+  /** IANA timezone the calendar day is computed in (default Europe/Bucharest). */
+  timezone: string;
+  /** Inclusive `YYYY-MM-DD` first enforced day. */
+  effectiveFrom?: string;
+  /** Inclusive `YYYY-MM-DD` last enforced day. */
+  effectiveThrough: string;
+  /** 15 means at most 15 percent of the subscription's cycle per Bucharest day. */
+  maxDailyPercent: number;
+  /**
+   * Conservative reservation percentage points held back per admission, keyed
+   * by difficulty plus the review and cross-check roles; `default` is required.
+   */
+  reservationDefaults: {
+    easy?: number;
+    medium?: number;
+    hard?: number;
+    review?: number;
+    crossCheck?: number;
+    default: number;
+  };
+  /** How long a reservation holds budget before it must be reconciled. */
+  reservationTtlSeconds: number;
+  /** What happens on the first day after `effectiveThrough`. */
+  onExpiry?: DailyCeilingExpiry;
+  /** Policy overrides applied when `onExpiry` is `revert-policy`. */
+  afterExpiry?: AfterExpiryOverrides;
+  /** Canonical subscription accounts the ceiling is enforced on. */
+  accounts: Record<string, DailyAccountSettings>;
+}
+
+export interface LocalGatewaySettings {
+  healthUrl?: string;
+  modelsUrl?: string;
+  timeoutMs?: number;
+}
+
 export interface Policy {
   $schema?: string;
   version: 1;
@@ -229,6 +322,21 @@ export interface Policy {
    * hook is disabled; older policy files without it keep validating.
    */
   jev?: JevSettings;
+  /**
+   * Optional manual non-expiring admission holds. Absent means nothing is
+   * held; older policy files without it keep validating.
+   */
+  admissionHolds?: AdmissionHoldsSettings;
+  /**
+   * Optional 15%-per-Bucharest-day subscription ceiling. Absent or disabled
+   * means admissions are not day-capped; older policy files keep validating.
+   */
+  dailyQuotaCeiling?: DailyQuotaCeilingSettings;
+  /**
+   * Optional local gateway health/model verification for `provider: "local"`
+   * candidates. Absent means local candidates are not verified.
+   */
+  localGateway?: LocalGatewaySettings;
   kinds: Record<Kind, KindLanes>;
   /**
    * The in-run step-down chains. Optional so an existing policy file written

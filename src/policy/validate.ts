@@ -41,6 +41,8 @@ export function validatePolicy(value: unknown): PolicyValidation {
     issues.push(...checkGroupReferences(value as Policy));
     issues.push(...checkCandidateIdentities(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
+    issues.push(...checkDailyCeiling(value as Policy));
+    issues.push(...checkAdmissionHolds(value as Policy));
   }
 
   if (issues.length > 0) {
@@ -220,6 +222,87 @@ function checkProjectFences(policy: Policy): PolicyIssue[] {
       issues.push({
         path: `/projects/${slug}/excludeHarnesses`,
         message: "excludes every candidate of the project's own chain",
+      });
+    }
+  }
+  return issues;
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A `YYYY-MM-DD` string that names a real calendar day, not just its shape. */
+function isRealDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return false;
+  return new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+function checkDailyCeiling(policy: Policy): PolicyIssue[] {
+  const ceiling = policy.dailyQuotaCeiling;
+  if (!ceiling) return [];
+  const issues: PolicyIssue[] = [];
+  try {
+    // RangeError on an unknown IANA timezone.
+    new Intl.DateTimeFormat("en-GB", { timeZone: ceiling.timezone });
+  } catch {
+    issues.push({
+      path: "/dailyQuotaCeiling/timezone",
+      message: `is not a valid IANA timezone: ${ceiling.timezone}`,
+    });
+  }
+  if (!isRealDate(ceiling.effectiveThrough)) {
+    issues.push({
+      path: "/dailyQuotaCeiling/effectiveThrough",
+      message: `is not a real calendar date (YYYY-MM-DD): ${ceiling.effectiveThrough}`,
+    });
+  }
+  if (ceiling.effectiveFrom !== undefined) {
+    if (!isRealDate(ceiling.effectiveFrom)) {
+      issues.push({
+        path: "/dailyQuotaCeiling/effectiveFrom",
+        message: `is not a real calendar date (YYYY-MM-DD): ${ceiling.effectiveFrom}`,
+      });
+    } else if (isRealDate(ceiling.effectiveThrough) && ceiling.effectiveFrom > ceiling.effectiveThrough) {
+      issues.push({
+        path: "/dailyQuotaCeiling/effectiveFrom",
+        message: "is after effectiveThrough; the ceiling would never be enforced",
+      });
+    }
+  }
+  if (ceiling.onExpiry === "revert-policy" && !ceiling.afterExpiry) {
+    issues.push({
+      path: "/dailyQuotaCeiling/onExpiry",
+      message: "revert-policy requires afterExpiry overrides to revert to",
+    });
+  }
+  const seenIdentities = new Map<string, string>();
+  for (const [id, account] of Object.entries(ceiling.accounts ?? {})) {
+    for (const name of [account.provider, ...(account.aliases ?? [])]) {
+      const existing = seenIdentities.get(name);
+      if (existing !== undefined) {
+        issues.push({
+          path: `/dailyQuotaCeiling/accounts/${id}`,
+          message: `telemetry identity "${name}" is already claimed by account ${existing}`,
+        });
+      } else {
+        seenIdentities.set(name, id);
+      }
+    }
+  }
+  return issues;
+}
+
+function checkAdmissionHolds(policy: Policy): PolicyIssue[] {
+  const holds = policy.admissionHolds?.holds;
+  if (!holds) return [];
+  const issues: PolicyIssue[] = [];
+  for (const [id, hold] of Object.entries(holds)) {
+    if (!hold || typeof hold !== "object") continue;
+    if (!hold.noAutoExpiry) {
+      issues.push({
+        path: `/admissionHolds/holds/${id}/noAutoExpiry`,
+        message: "must be true: manual holds never auto-expire",
       });
     }
   }

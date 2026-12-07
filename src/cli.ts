@@ -4,6 +4,14 @@ import { suiteLimit } from "./capacity.js";
 import { capacityCommand, CAPACITY_HELP } from "./commands/capacity.js";
 import { classifyCommand, CLASSIFY_HELP } from "./commands/classify.js";
 import { checkCommand, CHECK_HELP } from "./commands/check.js";
+import {
+  dailyStatusCommand,
+  DAILY_STATUS_HELP,
+  reconcileCommand,
+  RECONCILE_HELP,
+  reserveCommand,
+  RESERVE_HELP,
+} from "./commands/daily.js";
 import { doctorCommand, DOCTOR_HELP } from "./commands/doctor.js";
 import { explainCommand, EXPLAIN_HELP } from "./commands/explain.js";
 import { pickCommand, PICK_HELP } from "./commands/pick.js";
@@ -23,9 +31,9 @@ export { DESCRIPTION };
 
 const LANE_COUNT = 15;
 
-export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow> [flags]
-commands[12]:
-  policy=<init|show|validate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow
+export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|reserve|reconcile|daily-status> [flags]
+commands[15]:
+  policy=<init|show|validate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, reserve, reconcile, daily-status
   route chain=<harness step-down walk>
   shadow report=<read-only shadow ledger summary>
 flags[2]:
@@ -72,6 +80,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
       pick: (args) => pickCommand(args),
       doctor: (args) => doctorCommand(args),
       record: (args) => recordCommand(args),
+      reserve: (args) => reserveCommand(args),
+      reconcile: (args) => reconcileCommand(args),
+      "daily-status": (args) => dailyStatusCommand(args),
       policy: (args) => policyCommand(args),
       shadow: (args) => shadowCommand(args),
     },
@@ -102,6 +113,12 @@ export async function main(options: MainOptions = {}): Promise<void> {
           return DOCTOR_HELP;
         case "record":
           return RECORD_HELP;
+        case "reserve":
+          return RESERVE_HELP;
+        case "reconcile":
+          return RECONCILE_HELP;
+        case "daily-status":
+          return DAILY_STATUS_HELP;
         case "shadow":
           return SHADOW_HELP;
         default:

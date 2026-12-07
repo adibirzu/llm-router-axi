@@ -68,7 +68,9 @@ function basePolicy(candidates: unknown[] = [CLAUDE_CAND, LOCAL_CAND, AGY_CAND])
 }
 
 function withCeiling(policy: Json, ceiling: Json = CEILING): Json {
-  policy.dailyQuotaCeiling = ceiling;
+  // Deep-clone so a test that mutates its ceiling (e.g. the invalid-timezone
+  // case) never corrupts the shared CEILING constant for later tests.
+  policy.dailyQuotaCeiling = JSON.parse(JSON.stringify(ceiling)) as Json;
   return policy;
 }
 
@@ -246,7 +248,8 @@ describe("admissionHolds", () => {
     writePolicy(policy);
     const path = fixture([cappedRow(3)]);
     const result = await routeShip(path, ["--json"]);
-    expect(decisionOf(result.output).harness).toBe("opencode");
+    // claude at 3% fits under the cap and is picked; the hold only drops agy.
+    expect(decisionOf(result.output).harness).toBe("claude");
     const explain = await run([
       "explain", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW),
       "--usage-json", path, "--json",
@@ -346,7 +349,7 @@ describe("same-day daily window", () => {
 describe("mid-day first observation without a baseline", () => {
   it("fails closed with daily_baseline_unmeasured when usedPct exceeds the cap", async () => {
     writePolicy(withCeiling(basePolicy([CLAUDE_CAND, LOCAL_CAND])));
-    const result = await routeShip(fixture([cappedRow(16)]));
+    const result = await routeShip(fixture([cappedRow(16)]), ["--json"]);
     expect(result.output).toContain("daily_baseline_unmeasured");
     expect(routesLocal(result.output)).toBe(true);
   });
@@ -689,7 +692,17 @@ describe("reconciliation", () => {
 describe("cap rollover and daily-status", () => {
   it("enforces the cap at 23:59:59 EET and rolls over cleanly at 00:00:00 EET", async () => {
     writePolicy(withCeiling(basePolicy()));
-    const hot = fixture([cappedRow(90)]);
+    // A window that starts at the 2026-12-31 Bucharest midnight: the whole
+    // window is "today", so 50% used is exact and over the 15% cap. The
+    // fixture is stamped at the rollover second so the post-rollover read is
+    // fresh; the pre-rollover refusal comes from the ceiling gate, which
+    // runs before the selector's staleness check.
+    const hot = sandbox.writeJson("usage-hot.json", {
+      schemaVersion: 5,
+      generatedAt: new Date(CAP_ROLLED * 1000).toISOString(),
+      providers: [cappedRow(50, { id: "daily", windowSeconds: 86400, resetsAt: "2027-01-01T22:00:00Z" })],
+      machine: HEALTHY_MACHINE,
+    });
     const last = await run([
       "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_LAST), "--usage-json", hot, "--json",
     ]);
@@ -707,11 +720,18 @@ describe("cap rollover and daily-status", () => {
       onExpiry: "revert-policy",
       afterExpiry: { routing: { reservePercent: 20 } },
     };
-    const policy = basePolicy();
+    const policy = basePolicy([CLAUDE_CAND]);
     (policy.routing as Json).reservePercent = 99;
     withCeiling(policy, ceiling);
     writePolicy(policy);
-    const hot = fixture([cappedRow(3)]);
+    // Stamped at the rollover second so the post-expiry read is fresh; the
+    // pre-expiry refusal comes from the 99% reserve, not from staleness.
+    const hot = sandbox.writeJson("usage-after-expiry.json", {
+      schemaVersion: 5,
+      generatedAt: new Date(CAP_ROLLED * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
     // reservePercent 99 refuses the 97%-remaining window before expiry.
     const before = await run([
       "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_LAST), "--usage-json", hot, "--json",

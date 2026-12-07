@@ -20,7 +20,8 @@ import type { RouterResult } from "../router.js";
 
 const ROUTE_FLAGS: FlagSpec[] = [
   ...DESCRIPTOR_FLAGS,
-  { name: "--task", value: "text|file|-", description: "Task text for the Jev shadow hook only; never affects the routing decision" },
+  { name: "--task", value: "text|file|-", description: "Task text for the Jev shadow hook only; never affects the routing decision. With --reserve it is also recorded as the reservation's task id" },
+  { name: "--reserve", description: "Persist a daily-quota-ceiling reservation for the admitted candidate (needs an enabled ceiling and a managed account)" },
   { name: "--flags", description: `Print ${FM_SPAWN_FLAGS} for fm-spawn` },
   {
     name: "--mcp-mode",
@@ -83,6 +84,9 @@ examples:
   llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
+/** Refusal details emitted by the december gates (holds, gateway, ceiling). */
+const GATE_REFUSAL_RE = /^(daily_|telemetry_|quota_|rolling_|admission_hold|local_gateway|local_model)/;
+
 export interface RouteDeps {
   /** Injected Jev transport for the shadow hook (tests stub this; the CLI uses global fetch). */
   fetchImpl?: FetchImpl;
@@ -102,6 +106,8 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
 
   const descriptor = parseDescriptor("route", parsed);
   const { target, surface, usageJson } = descriptor;
+  const reserve = booleans.has("--reserve");
+  const taskRaw = values.get("--task");
   // A seat launch starts with zero MCP servers unless told otherwise; a kind
   // route says nothing about MCP unless asked, so its output is unchanged.
   const mcpMode =
@@ -116,7 +122,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   // The MCP plan is part of the launch identity: it is settled, and may
   // refuse, before the route counts as made.
   let mcp: McpPlan | undefined;
-  const evaluation = evaluateDescriptor(
+  const evaluation = await evaluateDescriptor(
     {
       ...target,
       excludeFamilies: descriptor.excludeFamilies,
@@ -124,6 +130,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
       ...(usageJson ? { usageJson } : {}),
       ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
+      ...(reserve ? { reserve: true, ...(taskRaw !== undefined ? { taskId: taskRaw } : {}) } : {}),
     },
     (routed) => {
       if (mcpMode && routed.decision) {
@@ -137,7 +144,6 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   // Jev-derived descriptor next to the supplied one and never changes the
   // decision, the output, or the exit code computed below. Jev classifies a
   // kind and difficulty, so a seat route has nothing to compare and skips it.
-  const taskRaw = values.get("--task");
   if (target.seat === undefined) {
     await runRouteShadow(
       {
@@ -168,7 +174,28 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   if (booleans.has("--flags")) {
     return spawnFlags(result, mcp);
   }
-  const decision = mcp ? { ...result.decision, mcp } : result.decision;
+  const withReservation = result.reservation
+    ? {
+        reservationId: result.reservation.reservationId,
+        reservedPercent: result.reservation.reservedPercent,
+        ...(result.dailyCeiling ? { dailyCeiling: result.dailyCeiling } : {}),
+      }
+    : {};
+  // December gates (holds, local gateway, daily ceiling) refuse candidates
+  // before pricing; surface those refusals on a successful decision so the
+  // caller sees why the picked lane was not the first candidate.
+  const gateRefusals = result.evaluations
+    .filter((evaluation) => !evaluation.eligible && GATE_REFUSAL_RE.test(evaluation.detail ?? ""))
+    .map((evaluation) => ({
+      harness: evaluation.profile.harness,
+      provider: evaluation.profile.provider,
+      ...(evaluation.profile.model ? { model: evaluation.profile.model } : {}),
+      reason: evaluation.reason,
+    }));
+  const withRefusals = gateRefusals.length > 0 ? { refused: gateRefusals } : {};
+  const decision = mcp
+    ? { ...result.decision, mcp, ...withRefusals, ...withReservation }
+    : { ...result.decision, ...withRefusals, ...withReservation };
   if (booleans.has("--json")) {
     return JSON.stringify(decision, null, 2);
   }
@@ -208,6 +235,7 @@ function renderRefusal(result: RouterResult): string {
       error: "no subscription candidate has current dispatch capacity evidence",
       code: "NO_ELIGIBLE_CANDIDATE",
       reason: result.report.reason ?? "no eligible candidate",
+      queueRequired: true,
     },
     { candidates: tabular(candidateRows(result)) },
     { capacity: result.capacity },

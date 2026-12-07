@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import { AxiError } from "axi-sdk-js";
 
 import { localSlotRefusal } from "../capacity.js";
+import {
+  admissionHoldRefusal,
+  canonicalAccount,
+  gateDailyAdmission,
+} from "../daily-ceiling.js";
 import { cleanDispatchProfile, parseDispatchProfiles } from "../dispatch-profiles.js";
+import { prepareLocalGateway, localGatewayRefusal } from "../local-gateway.js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import { loadUsage } from "../usage.js";
 import { selectProfiles } from "../selector.js";
@@ -22,6 +28,7 @@ import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 const KNOWN_FLAGS = new Map<string, "value" | "boolean">([
   ["--quota-json", "value"],
   ["--now", "value"],
+  ["--project", "value"],
   ["--reserve-percent", "value"],
   ["--telemetry-max-age-seconds", "value"],
   ["--cooldown-seconds", "value"],
@@ -37,6 +44,7 @@ description: Choose one concrete profile from the fork's rule/profile-array inpu
 inputs:
   <json>                       a profile, {use:[...]}, or a profile array (default stdin)
   --quota-json <file>          read quota telemetry from a fixture instead of usage-axi
+  --project <slug>             drop profiles fenced out of the project (excludeHarnesses)
   --now <epoch>                fix the current epoch second (test seam)
   --reserve-percent <n>        override the policy routing.reservePercent
   --telemetry-max-age-seconds <n>  override the policy telemetry max age
@@ -58,6 +66,7 @@ examples:
 interface SelectArgs {
   quotaJson?: string;
   now?: number;
+  project?: string;
   reservePercent?: number;
   telemetryMaxAgeSeconds?: number;
   cooldownSeconds?: number;
@@ -103,6 +112,9 @@ function parseSelectArgs(args: string[]): SelectArgs {
     switch (name) {
       case "--quota-json":
         parsed.quotaJson = value;
+        break;
+      case "--project":
+        parsed.project = value;
         break;
       case "--now":
         parsed.now = boundedInteger(value, name, 0, Number.MAX_SAFE_INTEGER, "--now", "a non-negative epoch second");
@@ -178,14 +190,60 @@ export async function selectCommand(args: string[]): Promise<string> {
   const quota = loadUsage({
     ...(parsed.quotaJson ? { usageJson: parsed.quotaJson } : {}),
   });
+  const localGateway = await prepareLocalGateway(read.policy);
 
-  const profiles = candidates.map((candidate) => candidate.profile);
+  // Project fences, manual admission holds, and the daily quota ceiling drop
+  // profiles before the selector prices them; the frozen diagnostics of the
+  // surviving profiles are unchanged.
+  const fence = parsed.project !== undefined
+    ? (Object.hasOwn(read.policy.projects ?? {}, parsed.project)
+        ? read.policy.projects?.[parsed.project]?.excludeHarnesses ?? []
+        : [])
+    : [];
+  const open: typeof candidates = [];
+  for (const candidate of candidates) {
+    const profile = candidate.profile;
+    if ((fence as string[]).includes(profile.harness)) {
+      process.stderr.write(
+        `llm-router-axi select: candidate harness=${profile.harness} unavailable: harness ${profile.harness} is excluded for project ${parsed.project}\n`,
+      );
+      continue;
+    }
+    const account = canonicalAccount(read.policy, profile.provider);
+    const hold = admissionHoldRefusal(
+      read.policy,
+      { harness: profile.harness, provider: profile.provider },
+      account ? account.id : null,
+    );
+    if (hold) {
+      process.stderr.write(`llm-router-axi select: candidate harness=${profile.harness} unavailable: ${hold}\n`);
+      continue;
+    }
+    const gate = gateDailyAdmission({
+      policy: read.policy,
+      quota,
+      profile,
+      now,
+      ...(parsed.project !== undefined ? { project: parsed.project } : {}),
+      reserve: false,
+    });
+    if (!gate.ok) {
+      process.stderr.write(
+        `llm-router-axi select: candidate provider=${profile.provider} unavailable: ${gate.code} (${gate.detail})\n`,
+      );
+      continue;
+    }
+    open.push(candidate);
+  }
+
+  const profiles = open.map((candidate) => candidate.profile);
   const localRefusal = localSlotRefusal(read.policy, quota, profiles);
   const report = withStateLock(() => {
     const state = loadState();
     const result = selectProfiles({
       profiles,
       localRefusal,
+      localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
       quota,
       settings,
       now,

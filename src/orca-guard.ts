@@ -1,0 +1,283 @@
+import { spawnSync } from "node:child_process";
+import { basename } from "node:path";
+
+import {
+  admissionHoldRefusal,
+  canonicalAccount,
+  gateDailyAdmission,
+  reconcileReservation,
+  type GateResult,
+} from "./daily-ceiling.js";
+import { loadEffectivePolicy } from "./policy/index.js";
+import { resolveLaneCandidates } from "./policy/resolve.js";
+import type { Candidate, Policy } from "./policy/types.js";
+import { toon } from "./render.js";
+import type { QuotaRead } from "./selector.js";
+import { candidateToProfile, loadUsage } from "./usage.js";
+
+/**
+ * The narrow managed-start guard in front of `orca orchestration
+ * worker-start`: a worker spawn is admitted only when the requested agent is
+ * not fenced out of the target project, not under a manual admission hold,
+ * and the worker lane's subscription account is inside the daily ceiling. A
+ * permitted start is reserved atomically, the real orca binary runs with the
+ * exact arguments, and a failed child rolls the reservation back. Every other
+ * orca invocation passes through untouched.
+ *
+ * Usage: orca-worker-guard [--json] [--now <epoch>] [--dry-run] -- <orca args...>
+ * The real binary is $ORCA_REAL_BIN (default `orca`).
+ */
+
+export interface GuardSpawn {
+  (bin: string, args: string[]): { status: number | null };
+}
+
+export interface GuardDeps {
+  spawn: GuardSpawn;
+}
+
+const defaultDeps: GuardDeps = {
+  spawn: (bin, args) => spawnSync(bin, args, { stdio: ["ignore", "inherit", "inherit"] }),
+};
+
+/** Agent names that alias to a different router harness. */
+const AGENT_HARNESS: Record<string, string> = {
+  antigravity: "agy",
+};
+
+const QUEUEABLE_CODES = new Set([
+  "daily_ceiling_exceeded",
+  "daily_baseline_unmeasured",
+  "telemetry_stale",
+  "telemetry_unavailable",
+  "rolling_window_unsupported",
+  "rolling_reserve_exhausted",
+  "quota_unbounded",
+  "account_project_excluded",
+  "account_project_not_allowed",
+]);
+
+function realBin(env: Record<string, string | undefined>): string {
+  const configured = env["ORCA_REAL_BIN"];
+  return configured && configured.length > 0 ? configured : "orca";
+}
+
+function flagValue(args: string[], name: string): string | undefined {
+  const index = args.indexOf(name);
+  if (index < 0) return undefined;
+  return args[index + 1];
+}
+
+interface ParsedGuardArgs {
+  json: boolean;
+  dryRun: boolean;
+  now?: number;
+  orcaArgs: string[];
+}
+
+function parseGuardArgs(args: string[]): ParsedGuardArgs {
+  const split = args.indexOf("--");
+  const head = split >= 0 ? args.slice(0, split) : args;
+  const orcaArgs = split >= 0 ? args.slice(split + 1) : [];
+  let now: number | undefined;
+  for (let index = 0; index < head.length; index++) {
+    const arg = head[index] ?? "";
+    if (arg === "--now") {
+      const raw = head[index + 1];
+      const parsed = raw === undefined ? NaN : Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error("--now requires a non-negative epoch second");
+      }
+      now = parsed;
+      index++;
+    } else if (arg !== "--json" && arg !== "--dry-run") {
+      throw new Error(`unknown guard flag ${arg}`);
+    }
+  }
+  return {
+    json: head.includes("--json"),
+    dryRun: head.includes("--dry-run"),
+    ...(now !== undefined ? { now } : {}),
+    orcaArgs,
+  };
+}
+
+function emit(json: boolean, payload: Record<string, unknown>): string {
+  return json ? JSON.stringify(payload, null, 2) : toon(payload);
+}
+
+interface LaneVerdict {
+  candidate: Candidate;
+  gate?: GateResult;
+  error?: string;
+}
+
+/**
+ * Gate one lane candidate. With `reserve` the reservation is persisted in the
+ * same critical section as the gate.
+ */
+function gateCandidate(
+  policy: Policy,
+  quota: QuotaRead,
+  candidate: Candidate,
+  now: number,
+  project: string | undefined,
+  reserve: boolean,
+): LaneVerdict {
+  const resolved = candidateToProfile(policy, candidate, "medium", quota);
+  if ("error" in resolved) return { candidate, error: resolved.error };
+  const gate = gateDailyAdmission({
+    policy,
+    quota,
+    profile: resolved.profile,
+    now,
+    difficulty: "medium",
+    kind: "ship",
+    ...(project !== undefined ? { project } : {}),
+    reserve,
+  });
+  return { candidate, gate };
+}
+
+/** The first worker-lane candidate that is admissible without reserving. */
+function nextLane(
+  policy: Policy,
+  quota: QuotaRead,
+  now: number,
+  project: string | undefined,
+  skip?: Candidate,
+): Record<string, unknown> | null {
+  for (const candidate of resolveLaneCandidates(policy, policy.kinds.ship.medium)) {
+    if (skip !== undefined && candidate === skip) continue;
+    const verdict = gateCandidate(policy, quota, candidate, now, project, false);
+    if (verdict.gate?.ok) {
+      return {
+        harness: candidate.harness,
+        ...(candidate.model ? { model: candidate.model } : {}),
+        provider: candidate.provider,
+      };
+    }
+  }
+  return null;
+}
+
+export async function guardMain(
+  args: string[],
+  deps: GuardDeps = defaultDeps,
+): Promise<string> {
+  const parsed = parseGuardArgs(args);
+  const orcaArgs = parsed.orcaArgs;
+  const isWorkerStart =
+    orcaArgs[0] === "orchestration" &&
+    orcaArgs[1] === "worker-start" &&
+    !orcaArgs.includes("--terminal");
+
+  // Every non-worker-start invocation (and --terminal reuse of open jobs)
+  // passes through to the real orca untouched.
+  if (!isWorkerStart) {
+    deps.spawn(realBin(process.env), orcaArgs);
+    return "";
+  }
+
+  const agent = flagValue(orcaArgs, "--agent") ?? "";
+  const harness = AGENT_HARNESS[agent] ?? agent;
+  const repo = flagValue(orcaArgs, "--repo");
+  const project = repo !== undefined ? basename(repo.replace(/\/+$/, "")) : undefined;
+  const now = parsed.now ?? Math.floor(Date.now() / 1000);
+
+  const read = loadEffectivePolicy();
+  if (!read.ok) {
+    return emit(parsed.json, {
+      allowed: false,
+      code: "VALIDATION_ERROR",
+      reason: read.message,
+      agent,
+      harness,
+    });
+  }
+  const policy = read.policy;
+  const quota = loadUsage({
+    maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+    now,
+  });
+
+  const refuse = (payload: Record<string, unknown>): string =>
+    emit(parsed.json, { allowed: false, agent, harness, ...payload });
+
+  // The project fence comes first: a fenced agent is refused as such.
+  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
+    const fence = policy.projects?.[project]?.excludeHarnesses ?? [];
+    if ((fence as string[]).includes(harness)) {
+      return refuse({ reason: `${harness} is excluded for project ${project}` });
+    }
+  }
+
+  // Manual admission holds are date-independent.
+  const account = canonicalAccount(policy, harness);
+  const hold = admissionHoldRefusal(
+    policy,
+    { harness, provider: harness },
+    account ? account.id : null,
+  );
+  if (hold) {
+    return refuse({
+      code: "admission_hold",
+      reason: hold,
+      next: nextLane(policy, quota, now, project),
+    });
+  }
+
+  // The worker lane is the ship/medium lane: its first (primary subscription)
+  // candidate's ceiling verdict gates the spawn; when it is refused, the next
+  // admissible lane is named as the alternative.
+  const lane = resolveLaneCandidates(policy, policy.kinds.ship.medium);
+  const primary = lane[0];
+  if (primary === undefined) {
+    return refuse({ reason: "the worker lane is empty" });
+  }
+  const verdict = gateCandidate(policy, quota, primary, now, project, false);
+  if (verdict.error !== undefined || verdict.gate === undefined || !verdict.gate.ok) {
+    return refuse({
+      ...(verdict.gate?.code ? { code: verdict.gate.code } : {}),
+      reason: verdict.gate?.detail ?? verdict.error ?? "primary worker lane refused",
+      ...(verdict.gate?.code !== undefined && QUEUEABLE_CODES.has(verdict.gate.code)
+        ? { queueRequired: true }
+        : {}),
+      next: nextLane(policy, quota, now, project, primary),
+    });
+  }
+  let admitted: LaneVerdict = verdict;
+  if (!parsed.dryRun) {
+    // Re-gate atomically with the reservation.
+    const reserved = gateCandidate(policy, quota, primary, now, project, true);
+    if (reserved.error !== undefined || reserved.gate === undefined || !reserved.gate.ok) {
+      return refuse({
+        ...(reserved.gate?.code ? { code: reserved.gate.code } : {}),
+        reason: reserved.gate?.detail ?? reserved.error ?? "primary worker lane refused",
+        ...(reserved.gate?.code !== undefined && QUEUEABLE_CODES.has(reserved.gate.code)
+          ? { queueRequired: true }
+          : {}),
+        next: nextLane(policy, quota, now, project, primary),
+      });
+    }
+    admitted = reserved;
+  }
+
+  const reservation = parsed.dryRun ? undefined : admitted.gate?.reservation;
+  if (!parsed.dryRun) {
+    const spawned = deps.spawn(realBin(process.env), orcaArgs);
+    if (spawned.status !== 0 && reservation) {
+      // The child failed: roll the reservation back so the budget is freed.
+      reconcileReservation({ reservationId: reservation.reservationId, outcome: "cancelled", now });
+    }
+  }
+  return emit(parsed.json, {
+    allowed: true,
+    agent,
+    harness,
+    ...(parsed.dryRun ? { dryRun: true } : {}),
+    ...(reservation
+      ? { reservationId: reservation.reservationId, reservedPercent: reservation.reservedPercent }
+      : {}),
+  });
+}

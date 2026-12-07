@@ -1,0 +1,274 @@
+import { AxiError } from "axi-sdk-js";
+
+import { capacityVerdict, localSlotRefusal, type CapacityVerdict } from "./capacity.js";
+import {
+  admissionHoldRefusal,
+  canonicalAccount,
+  gateDailyAdmission,
+  type GateResult,
+  type LedgerReservation,
+} from "./daily-ceiling.js";
+import { localGatewayRefusal, prepareLocalGateway } from "./local-gateway.js";
+import { loadEffectivePolicy } from "./policy/index.js";
+import type { Difficulty, Kind, Policy } from "./policy/types.js";
+import { selectProfiles, type EngineProfile, type QuotaRead } from "./selector.js";
+import { emptyState } from "./selector.js";
+import { candidatePoolName, candidateToProfile, loadUsage } from "./usage.js";
+import { overrideChain } from "./commands/check.js";
+
+/**
+ * The shared launch admission used by `reserve` and the Orca worker-start
+ * guard: resolve the override in the policy, price it on live telemetry, and
+ * gate it on machine capacity, the project's harness fences, manual admission
+ * holds, the local gateway, and the daily quota ceiling — creating the
+ * reservation atomically with the gate when `reserve` is set.
+ */
+
+export interface AdmitRequest {
+  harness: string;
+  model?: string;
+  difficulty?: Difficulty;
+  kind?: Kind;
+  /** Cross-check admission (critic/grader role): uses the crossCheck reserve. */
+  crossCheck?: boolean;
+  project?: string;
+  taskId?: string;
+  usageJson?: string;
+  now?: number;
+  /** Persist a reservation when admitted. */
+  reserve: boolean;
+  /** Pre-loaded policy (the guard and reserve commands load it themselves). */
+  policy?: Policy;
+}
+
+export interface AdmitCandidate {
+  harness: string;
+  model?: string;
+  effort?: string;
+  provider: string;
+  pool?: string;
+}
+
+export interface AdmitOutcome {
+  allowed: boolean;
+  /** Machine-readable refusal code, e.g. admission_hold or daily_ceiling_exceeded. */
+  code?: string;
+  reason: string;
+  requested: AdmitCandidate;
+  /** The next eligible lane of the override's candidate group, when refused. */
+  next: AdmitCandidate | null;
+  /** True when queueing is the remediation (ceiling/telemetry refusals). */
+  queueRequired: boolean;
+  reservation?: LedgerReservation;
+  capacity?: CapacityVerdict;
+  gate?: GateResult;
+}
+
+const QUEUEABLE_CODES = new Set([
+  "daily_ceiling_exceeded",
+  "daily_baseline_unmeasured",
+  "telemetry_stale",
+  "telemetry_unavailable",
+  "rolling_window_unsupported",
+  "rolling_reserve_exhausted",
+  "quota_unbounded",
+  "account_project_excluded",
+  "account_project_not_allowed",
+]);
+
+function notRepresented(harness: string, model: string | undefined): AdmitOutcome {
+  return {
+    allowed: false,
+    code: "not_in_policy",
+    reason: `override is not represented in policy: harness=${harness}${model ? ` model=${model}` : ""}`,
+    requested: { harness, ...(model ? { model } : {}), provider: harness },
+    next: null,
+    queueRequired: false,
+  };
+}
+
+export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> {
+  const policy = request.policy ?? (() => {
+    const read = loadEffectivePolicy();
+    if (!read.ok) {
+      throw new AxiError(read.message, "VALIDATION_ERROR", [
+        ...read.issues.map((issue) => `${issue.path}: ${issue.message}`),
+        "Run `llm-router-axi policy validate` for the full issue list",
+      ]);
+    }
+    return read.policy;
+  })();
+  const now = request.now ?? Math.floor(Date.now() / 1000);
+
+  let chain;
+  try {
+    chain = overrideChain(policy, request.harness, request.model ?? "");
+  } catch {
+    return notRepresented(request.harness, request.model);
+  }
+  const candidate = chain[0];
+  const alternatives = chain.slice(1);
+
+  const quota: QuotaRead = loadUsage({
+    ...(request.usageJson ? { usageJson: request.usageJson } : {}),
+    maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+    now,
+  });
+
+  const requested: AdmitCandidate = {
+    harness: candidate.harness,
+    ...(candidate.model ? { model: candidate.model } : {}),
+    ...(candidate.effort ? { effort: candidate.effort } : {}),
+    provider: candidate.provider,
+    ...(candidatePoolName(policy, candidate) ? { pool: candidatePoolName(policy, candidate) } : {}),
+  };
+
+  const refuse = (code: string | undefined, reason: string, queueRequired: boolean): AdmitOutcome => ({
+    allowed: false,
+    ...(code ? { code } : {}),
+    reason,
+    requested,
+    next: null,
+    queueRequired,
+  });
+
+  // The project fence comes first, then holds: both are telemetry-independent.
+  if (request.project !== undefined && Object.hasOwn(policy.projects ?? {}, request.project)) {
+    const fence = policy.projects?.[request.project]?.excludeHarnesses ?? [];
+    if (fence.includes(candidate.harness)) {
+      return refuse(
+        undefined,
+        `harness ${candidate.harness} is excluded for project ${request.project}`,
+        false,
+      );
+    }
+  }
+  const account = canonicalAccount(policy, candidate.provider);
+  const hold = admissionHoldRefusal(
+    policy,
+    {
+      harness: candidate.harness,
+      provider: candidate.provider,
+      ...(candidate.pool ? { pool: candidate.pool } : {}),
+    },
+    account ? account.id : null,
+  );
+  if (hold) {
+    // A hold names its own reason; the code is the reason's prefix.
+    return { ...refuse("admission_hold", hold, false), next: await nextLane(policy, alternatives, quota, now) };
+  }
+
+  const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
+  if ("error" in resolved) return refuse(undefined, resolved.error, false);
+  const profile: EngineProfile = resolved.profile;
+
+  // The daily ceiling gates before pricing: a stale or capped read must
+  // surface the ceiling's code, not the selector's telemetry refusal.
+  const gate = gateDailyAdmission({
+    policy,
+    quota,
+    profile,
+    now,
+    ...(request.difficulty !== undefined ? { difficulty: request.difficulty } : {}),
+    ...(request.kind !== undefined ? { kind: request.kind } : {}),
+    ...(request.crossCheck ? { crossCheck: true } : {}),
+    ...(request.project !== undefined ? { project: request.project } : {}),
+    reserve: request.reserve,
+    ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+  });
+  if (!gate.ok) {
+    return {
+      ...refuse(gate.code, `${gate.code} (${gate.detail})`, QUEUEABLE_CODES.has(gate.code ?? "")),
+      next: await nextLane(policy, alternatives, quota, now),
+      gate,
+    };
+  }
+
+  const localGateway = await prepareLocalGateway(policy);
+  const gateway = localGatewayRefusal(localGateway, profile);
+  if (gateway) return refuse(undefined, gateway, false);
+
+  const capacity = capacityVerdict(policy, quota);
+  if (!capacity.ok) {
+    return refuse(undefined, capacity.reasons[0] ?? "route refused by machine capacity", false);
+  }
+
+  const localRefusal = localSlotRefusal(policy, quota, [profile]);
+  const selection = selectProfiles({
+    profiles: [profile],
+    quota,
+    settings: {
+      reservePercent: policy.routing.reservePercent,
+      telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+      cooldownSeconds: policy.routing.cooldownSeconds,
+    },
+    now,
+    state: emptyState(),
+    home: "",
+    ranks: [0],
+    localRefusal,
+    localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
+  });
+  if (!selection.ok) {
+    const evaluation = selection.evaluations[0];
+    return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now) };
+  }
+
+  return {
+    allowed: true,
+    reason: selection.evaluations[0]?.detail ?? "eligible",
+    requested,
+    next: null,
+    queueRequired: false,
+    capacity,
+    ...(gate.reservation ? { reservation: gate.reservation } : {}),
+    gate,
+  };
+}
+
+/** Price the override group's remaining candidates and name the best lane. */
+async function nextLane(
+  policy: Policy,
+  alternatives: ReturnType<typeof overrideChain>,
+  quota: QuotaRead,
+  now: number,
+): Promise<AdmitCandidate | null> {
+  if (alternatives.length === 0) return null;
+  const localGateway = await prepareLocalGateway(policy);
+  const profiles: EngineProfile[] = [];
+  for (const candidate of alternatives) {
+    const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
+    if ("error" in resolved) continue;
+    profiles.push(resolved.profile);
+  }
+  if (profiles.length === 0) return null;
+  const selection = selectProfiles({
+    profiles,
+    quota,
+    settings: {
+      reservePercent: policy.routing.reservePercent,
+      telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+      cooldownSeconds: policy.routing.cooldownSeconds,
+    },
+    now,
+    state: emptyState(),
+    home: "",
+    ranks: profiles.map((_, index) => index),
+    localRefusal: localSlotRefusal(policy, quota, profiles),
+    localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
+  });
+  const selected = selection.selected;
+  if (!selection.ok || !selected) return null;
+  const match = alternatives.find((candidate) => {
+    const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
+    return !("error" in resolved) && resolved.profile === selected;
+  });
+  if (!match) return null;
+  return {
+    harness: selected.harness,
+    ...(selected.model ? { model: selected.model } : {}),
+    ...(selected.effort ? { effort: selected.effort } : {}),
+    provider: selected.provider,
+    ...(candidatePoolName(policy, match) ? { pool: candidatePoolName(policy, match) } : {}),
+  };
+}

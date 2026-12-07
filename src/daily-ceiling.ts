@@ -1,0 +1,1101 @@
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+
+import { loadEffectivePolicy, stateDir } from "./policy/index.js";
+import type {
+  AdmissionHold,
+  AfterExpiryOverrides,
+  DailyAccountSettings,
+  DailyQuotaCeilingSettings,
+  Difficulty,
+  Kind,
+  Policy,
+  ProjectRouting,
+  RoutingSettings,
+  Seat,
+} from "./policy/types.js";
+import type { QuotaRead, QuotaWindow } from "./selector.js";
+import { loadUsage } from "./usage.js";
+
+/**
+ * The December subscription daily quota ceiling: at most `maxDailyPercent`
+ * percent of a subscription's fixed-reset cycle may burn in one calendar day
+ * of the ceiling's IANA timezone (Europe/Bucharest), aggregated across every
+ * telemetry alias of a canonical account, serialized across processes by an
+ * exclusive lockfile ledger, and reconciled after the work finishes.
+ *
+ * Fail-closed doctrine throughout: rolling windows are never a daily
+ * denominator, unbounded telemetry is refused, missing day-start baselines
+ * refuse rather than assume zero, and stale telemetry refuses rather than
+ * guessing. Reservations and reconciled floors never silently expire:
+ * an unreconciled hold keeps costing budget until a fresh post-completion
+ * telemetry read resolves it.
+ */
+
+// ---------------------------------------------------------------------------
+// Ledger state
+// ---------------------------------------------------------------------------
+
+export interface LedgerSegment {
+  /** resetsAt (epoch seconds) of the cycle this segment observes. */
+  resetsAt: number;
+  /** The usedPct observed for this cycle when it was first seen today. */
+  baseline: number;
+  /** The highest usedPct observed for this cycle today. */
+  peak: number;
+}
+
+export interface LedgerWindowDay {
+  segments: LedgerSegment[];
+}
+
+export interface LedgerAccountDay {
+  /** Minimum proven daily usage from reconciliation; never decreased. */
+  floor: number;
+  windows: Record<string, LedgerWindowDay>;
+}
+
+export type ReservationStatus = "active" | "reconciled" | "cancelled" | "reconcile_pending";
+
+export interface LedgerReservation {
+  reservationId: string;
+  accountId: string;
+  dayKey: string;
+  /** resetsAt of the cycle the reservation was charged against. */
+  resetsAt?: number;
+  provider: string;
+  harness: string;
+  model?: string;
+  taskId?: string;
+  reservedPercent: number;
+  /** windowId -> usedPct observed when the reservation was created. */
+  windowSnapshotsAtStart: Record<string, number>;
+  createdAt: number;
+  finishedAt?: number;
+  expiresAt: number;
+  status: ReservationStatus;
+}
+
+export interface DailyLedger {
+  version: 1;
+  days: Record<string, Record<string, LedgerAccountDay>>;
+  reservations: Record<string, LedgerReservation>;
+}
+
+export function ledgerPath(): string {
+  return join(stateDir(), "daily-quota-ledger.json");
+}
+
+function lockPath(): string {
+  return join(stateDir(), "daily-quota.lock");
+}
+
+export function emptyLedger(): DailyLedger {
+  return { version: 1, days: {}, reservations: {} };
+}
+
+export function loadLedger(path: string = ledgerPath()): DailyLedger {
+  if (!existsSync(path)) return emptyLedger();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error(`daily quota ledger is unreadable or malformed: ${path}`);
+  }
+  const state = parsed as Partial<DailyLedger>;
+  if (!state || state.version !== 1 || !state.days || !state.reservations) {
+    throw new Error("daily quota ledger has an unsupported or malformed schema");
+  }
+  return state as DailyLedger;
+}
+
+/** Atomic temp-file + rename write, mode 0600. */
+export function saveLedger(ledger: DailyLedger, path: string = ledgerPath()): void {
+  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+  const temp = `${path}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(temp, `${JSON.stringify(ledger, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  renameSync(temp, path);
+}
+
+const LOCK_BUSY_MS = 5000;
+const LOCK_STALE_MS = 60_000;
+
+function sleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function lockOwnerAlive(path: string): boolean {
+  let owner: number;
+  try {
+    const raw = readFileSync(path, "utf8");
+    owner = Number(JSON.parse(raw)["pid"]);
+  } catch {
+    return true; // unreadable owner: never steal blindly, let the deadline fire
+  }
+  if (!Number.isInteger(owner) || (owner as number) <= 1) return true;
+  try {
+    process.kill(owner as number, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/**
+ * Drop a stale lockfile: a dead PID, or a live PID that has held the lock
+ * longer than LOCK_STALE_MS (a crashed critical section). Returns whether a
+ * stale lock was removed.
+ */
+function stealStaleLock(path: string): boolean {
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    return false;
+  }
+  if (Date.now() - mtimeMs > LOCK_STALE_MS) {
+    rmSync(path, { force: true });
+    return true;
+  }
+  if (!lockOwnerAlive(path)) {
+    rmSync(path, { force: true });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Serialize ledger mutations with an exclusive O_CREAT|O_EXCL lockfile at
+ * `${stateDir}/daily-quota.lock`, with retry/backoff and stale-lock recovery.
+ */
+export function withLedgerLock<T>(fn: () => T): T {
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  const path = lockPath();
+  const deadline = Date.now() + LOCK_BUSY_MS;
+  let fd: number;
+  for (;;) {
+    try {
+      fd = openSync(path, "wx");
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (stealStaleLock(path)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error("daily quota ledger lock remained busy for 5 seconds", { cause: error });
+      }
+      sleep(25);
+    }
+  }
+  try {
+    const owner = `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`;
+    writeSync(fd as number, owner);
+    return fn();
+  } finally {
+    closeSync(fd as number);
+    rmSync(path, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DST-safe calendar day
+// ---------------------------------------------------------------------------
+
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dayFormat(timezone: string): Intl.DateTimeFormat {
+  let format = dayFormats.get(timezone);
+  if (!format) {
+    // en-CA formats as YYYY-MM-DD.
+    format = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    dayFormats.set(timezone, format);
+  }
+  return format;
+}
+
+/** The `YYYY-MM-DD` calendar day of an epoch second in `timezone` (DST-safe). */
+export function dayKeyFor(epochSeconds: number, timezone: string): string {
+  return dayFormat(timezone).format(new Date(epochSeconds * 1000));
+}
+
+function offsetSeconds(epochMs: number, timezone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(epochMs));
+  const get = (type: string): number => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour") % 24,
+    get("minute"),
+    get("second"),
+  );
+  return Math.round((asUtc - epochMs) / 1000);
+}
+
+/** The exact UTC epoch second of local midnight for a dayKey in `timezone`. */
+export function dayStartUtc(dayKey: string, timezone: string): number {
+  const midnightUtc = Date.parse(`${dayKey}T00:00:00Z`) / 1000;
+  let epoch = midnightUtc;
+  for (let index = 0; index < 3; index++) {
+    epoch = midnightUtc - offsetSeconds(epoch * 1000, timezone);
+  }
+  return epoch;
+}
+
+// ---------------------------------------------------------------------------
+// Ceiling activation, expiry overrides
+// ---------------------------------------------------------------------------
+
+export function ceilingActive(ceiling: DailyQuotaCeilingSettings, dayKey: string): boolean {
+  if (ceiling.effectiveFrom !== undefined && dayKey < ceiling.effectiveFrom) return false;
+  return dayKey <= ceiling.effectiveThrough;
+}
+
+/**
+ * Apply `afterExpiry` overrides to a clone of the policy once
+ * `dayKey > effectiveThrough` under `revert-policy`; the policy is returned
+ * unchanged in every other case.
+ */
+export function applyAfterExpiry(policy: Policy, now: number): Policy {
+  const ceiling = policy.dailyQuotaCeiling;
+  if (!ceiling || ceiling.onExpiry !== "revert-policy" || !ceiling.afterExpiry) return policy;
+  const dayKey = dayKeyFor(now, ceiling.timezone);
+  if (ceilingActive(ceiling, dayKey)) return policy;
+  return applyOverrides(policy, ceiling.afterExpiry);
+}
+
+function applyOverrides(policy: Policy, overrides: AfterExpiryOverrides): Policy {
+  const next: Policy = { ...policy };
+  if (overrides.routing) {
+    next.routing = { ...policy.routing, ...overrides.routing } as RoutingSettings;
+  }
+  if (overrides.projects) {
+    next.projects = { ...(policy.projects ?? {}), ...overrides.projects } as Record<string, ProjectRouting>;
+  }
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Canonical accounts and telemetry aggregation
+// ---------------------------------------------------------------------------
+
+export interface CanonicalAccount {
+  id: string;
+  settings: DailyAccountSettings;
+}
+
+export function canonicalAccount(policy: Policy, providerName: string): CanonicalAccount | null {
+  const ceiling = policy.dailyQuotaCeiling;
+  if (!ceiling?.enabled) return null;
+  for (const [id, settings] of Object.entries(ceiling.accounts)) {
+    if (providerName === settings.provider || (settings.aliases ?? []).includes(providerName)) {
+      return { id, settings };
+    }
+  }
+  return null;
+}
+
+const ROLLING_ID_RE = /(session|rolling|5h)/i;
+
+/** A rolling window (5h session, drifting reset) is never a daily denominator. */
+export function isRollingWindow(window: QuotaWindow): boolean {
+  if (typeof window.windowSeconds === "number") return window.windowSeconds <= 21_600;
+  return ROLLING_ID_RE.test(window.id ?? "");
+}
+
+function usedPercent(window: QuotaWindow): number | null {
+  if (typeof window.percentUsed === "number") return window.percentUsed;
+  if (typeof window.percentRemaining === "number") return 100 - window.percentRemaining;
+  return null;
+}
+
+export interface AccountTelemetry {
+  /** Fresh rows matching the account, in telemetry order. */
+  rows: Array<Record<string, unknown> & { provider: string; windows?: QuotaWindow[] }>;
+  refusal: { code: string; detail: string } | null;
+}
+
+/**
+ * Collect the fresh telemetry rows of one canonical account. Fresh
+ * (openusage or account-specific) rows are preferred; stale shadowed rows are
+ * ignored the moment a fresh row exists, and are never allowed to lower the
+ * strictest reading. If every row is stale, auth-required, or there are no
+ * rows at all, the refusal fails closed.
+ */
+export function collectAccountTelemetry(
+  account: CanonicalAccount,
+  quota: QuotaRead,
+): AccountTelemetry {
+  if (!quota.available) {
+    return { rows: [], refusal: { code: "telemetry_unavailable", detail: "quota telemetry unavailable" } };
+  }
+  const identities = [account.settings.provider, ...(account.settings.aliases ?? [])];
+  const rows = quota.data.providers.filter(
+    (row): row is Record<string, unknown> & { provider: string; windows?: QuotaWindow[] } =>
+      row !== null && typeof row === "object" && identities.includes((row as { provider?: string }).provider ?? ""),
+  );
+  if (rows.length === 0) {
+    return {
+      rows: [],
+      refusal: {
+        code: "telemetry_unavailable",
+        detail: `no telemetry row matches ${identities.join(" or ")}`,
+      },
+    };
+  }
+  const fresh = rows.filter(
+    (row) =>
+      (row["state"] as { status?: string; stale?: boolean } | undefined)?.status === "fresh" &&
+      (row["state"] as { stale?: boolean } | undefined)?.stale !== true,
+  );
+  if (fresh.length === 0) {
+    return {
+      rows: [],
+      refusal: {
+        code: "telemetry_stale",
+        detail: `every telemetry row for ${identities.join(" or ")} is stale or auth-required`,
+      },
+    };
+  }
+  return { rows: fresh, refusal: null };
+}
+
+// ---------------------------------------------------------------------------
+// Daily measurement
+// ---------------------------------------------------------------------------
+
+export interface Measurement {
+  /** The strictest measured daily used percent across fresh aliases. */
+  measured: number;
+  /** The window id the strictest reading came from, when there is one. */
+  denominator: string | null;
+  /** Strictest rolling-window remaining percent (secondary availability guard). */
+  rollingRemaining: number | null;
+  refusal: { code: string; detail: string } | null;
+  /** usedPct per window id observed this call (reservation snapshots). */
+  snapshots: Record<string, number>;
+}
+
+function ensureDay(ledger: DailyLedger, accountId: string, dayKey: string): LedgerAccountDay {
+  const days = (ledger.days[accountId] ??= {});
+  return (days[dayKey] ??= { floor: 0, windows: {} });
+}
+
+/**
+ * A cycle's proven daily burn: the observed delta over its first-seen
+ * baseline, never less than the baseline itself (the conservative upper
+ * bound — the level first seen today already counts as today's burn).
+ */
+function segmentBurn(segment: LedgerSegment): number {
+  return Math.max(segment.baseline, Math.max(0, segment.peak - segment.baseline));
+}
+
+function priorBurned(segments: LedgerSegment[], except?: LedgerSegment): number {
+  return segments.reduce(
+    (sum, segment) => (segment === except ? sum : sum + segmentBurn(segment)),
+    0,
+  );
+}
+
+function fixedWindows(rows: AccountTelemetry["rows"]): Array<{ window: QuotaWindow; row: string }> {
+  const found: Array<{ window: QuotaWindow; row: string }> = [];
+  for (const row of rows) {
+    for (const window of row.windows ?? []) {
+      if (!window || isRollingWindow(window)) continue;
+      if (typeof window.windowSeconds !== "number" || window.windowSeconds < 86_400) continue;
+      const resetsAt = Date.parse(window.resetsAt ?? "");
+      if (!Number.isFinite(resetsAt)) continue;
+      if (usedPercent(window) === null) continue;
+      found.push({ window, row: row.provider });
+    }
+  }
+  return found;
+}
+
+function rollingWindows(rows: AccountTelemetry["rows"]): QuotaWindow[] {
+  const found: QuotaWindow[] = [];
+  for (const row of rows) {
+    for (const window of row.windows ?? []) {
+      if (window && isRollingWindow(window) && typeof window.percentRemaining === "number") {
+        found.push(window);
+      }
+    }
+  }
+  return found;
+}
+
+function unboundedRefusal(rows: AccountTelemetry["rows"], account: CanonicalAccount): string | null {
+  if (account.settings.allowUnbounded) return null;
+  for (const row of rows) {
+    if ((row["credits"] as { unlimited?: boolean } | undefined)?.unlimited === true) return "credits.unlimited";
+    if ((row["extraUsage"] as { unlimited?: boolean } | undefined)?.unlimited === true) return "extraUsage.unlimited";
+    const onDemand = row["onDemand"] as { used?: number; unlimited?: boolean } | undefined;
+    if (onDemand?.unlimited === true) return "onDemand.unlimited";
+    if (typeof onDemand?.used === "number" && onDemand.used > 0) return "onDemand.used";
+  }
+  return null;
+}
+
+/**
+ * Measure one canonical account's daily usage against the ledger, recording
+ * the observed cycle segments so later reads in the same day measure deltas
+ * instead of totals. Case rules:
+ *
+ * 1. windowStart >= dayStart (whole window is today): usedPct is exact.
+ * 2. window starts before today with a verified baseline for this cycle:
+ *    prior segments + (usedPct - baseline).
+ * 3. a mid-day reset (resetsAt advanced): prior cycles' burn plus the new
+ *    cycle's usedPct, so a reset can never hide >cap in one day.
+ * 4. window starts before today with no baseline: usedPct is a conservative
+ *    upper bound when it is provably <= cap; otherwise refuse
+ *    `daily_baseline_unmeasured` (never assume pre-observation usage is zero).
+ */
+export function measureAccountDaily(params: {
+  account: CanonicalAccount;
+  telemetry: AccountTelemetry;
+  dayKey: string;
+  dayStart: number;
+  ledger: DailyLedger;
+  effectiveMax: number;
+}): Measurement {
+  const { account, telemetry, dayKey, dayStart, ledger, effectiveMax } = params;
+  if (telemetry.refusal) {
+    return { measured: 0, denominator: null, rollingRemaining: null, refusal: telemetry.refusal, snapshots: {} };
+  }
+  const unbounded = unboundedRefusal(telemetry.rows, account);
+  if (unbounded) {
+    return {
+      measured: 0,
+      denominator: null,
+      rollingRemaining: null,
+      refusal: { code: "quota_unbounded", detail: `${unbounded}: the account is not metered` },
+      snapshots: {},
+    };
+  }
+
+  const day = ensureDay(ledger, account.id, dayKey);
+  const fixed = fixedWindows(telemetry.rows);
+  const rolling = rollingWindows(telemetry.rows);
+  const rollingRemaining = rolling.length
+    ? Math.min(...rolling.map((window) => window.percentRemaining as number))
+    : null;
+
+  if (fixed.length === 0) {
+    if (account.settings.allowRollingOnly === true && rolling.length > 0) {
+      // Operator-accepted imprecision: the rolling percentage is a proxy bound.
+      let measured = 0;
+      const snapshots: Record<string, number> = {};
+      for (const window of rolling) {
+        const used = usedPercent(window) as number;
+        measured = Math.max(measured, used);
+        snapshots[window.id ?? "rolling"] = used;
+      }
+      return { measured, denominator: "rolling-proxy", rollingRemaining, refusal: null, snapshots };
+    }
+    return {
+      measured: 0,
+      denominator: null,
+      rollingRemaining,
+      refusal: {
+        code: "rolling_window_unsupported",
+        detail:
+          "the account exposes no fixed-reset cycle window (windowSeconds >= 86400) to measure a daily denominator from",
+      },
+      snapshots: {},
+    };
+  }
+
+  // Group by cycle (resetsAt): aliases of one account report the same cycle
+  // under one window id, and the strictest fresh reading across aliases wins.
+  const cycles = new Map<number, { window: QuotaWindow; usedPct: number }>();
+  for (const { window } of fixed) {
+    const resetsAt = Math.floor(Date.parse(window.resetsAt as string) / 1000);
+    const usedPct = usedPercent(window) as number;
+    const existing = cycles.get(resetsAt);
+    if (existing === undefined || usedPct > existing.usedPct) {
+      cycles.set(resetsAt, { window, usedPct });
+    }
+  }
+
+  let measured = 0;
+  let denominator: string | null = null;
+  const snapshots: Record<string, number> = {};
+  for (const { window, usedPct } of cycles.values()) {
+    const id = window.id ?? "window";
+    const resetsAt = Math.floor(Date.parse(window.resetsAt as string) / 1000);
+    const windowSeconds = window.windowSeconds as number;
+    snapshots[id] = Math.max(snapshots[id] ?? 0, usedPct);
+    const windowStart = resetsAt - windowSeconds;
+    const windowDay = (day.windows[id] ??= { segments: [] });
+    let candidate: number;
+    const segment = windowDay.segments.find((item) => item.resetsAt === resetsAt);
+    if (segment) {
+      // Case 2: verified baseline for this cycle today.
+      segment.peak = Math.max(segment.peak, usedPct);
+      candidate = priorBurned(windowDay.segments, segment) + segmentBurn(segment);
+    } else if (windowDay.segments.length > 0) {
+      // Case 3: mid-day reset; prior cycles' burn plus the new cycle in full.
+      candidate = priorBurned(windowDay.segments) + usedPct;
+      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct });
+    } else if (windowStart >= dayStart) {
+      // Case 1: the whole window is today.
+      candidate = usedPct;
+    } else if (usedPct <= effectiveMax) {
+      // Case 4: no baseline, but the reading provably fits under the cap.
+      candidate = usedPct;
+      windowDay.segments.push({ resetsAt, baseline: usedPct, peak: usedPct });
+    } else {
+      return {
+        measured: 0,
+        denominator: id,
+        rollingRemaining,
+        refusal: {
+          code: "daily_baseline_unmeasured",
+          detail: `${usedPct}% of window ${id} was burned before today's first observation and no day-start baseline exists`,
+        },
+        snapshots,
+      };
+    }
+    if (candidate > measured) {
+      measured = candidate;
+      denominator = id;
+    }
+  }
+  return { measured, denominator, rollingRemaining, refusal: null, snapshots };
+}
+
+// ---------------------------------------------------------------------------
+// The admission gate
+// ---------------------------------------------------------------------------
+
+export interface GateRequest {
+  policy: Policy;
+  quota: QuotaRead;
+  profile: { harness: string; provider: string; model?: string; pool?: string };
+  now: number;
+  difficulty?: Difficulty;
+  kind?: Kind;
+  seat?: Seat;
+  /** Cross-check admission (critic/grader seat or an exclude-family filter). */
+  crossCheck?: boolean;
+  project?: string;
+  /** Persist a reservation when admitted (atomic with the gate). */
+  reserve?: boolean;
+  taskId?: string;
+}
+
+export interface GateResult {
+  ok: boolean;
+  code?: string;
+  detail?: string;
+  accountId?: string;
+  dayKey?: string;
+  capActive?: boolean;
+  effectiveMax?: number;
+  measured?: number;
+  effectiveUsed?: number;
+  requestedReserve?: number;
+  reservation?: LedgerReservation;
+}
+
+export function reservationPercent(
+  ceiling: DailyQuotaCeilingSettings,
+  request: Pick<GateRequest, "difficulty" | "kind" | "seat" | "crossCheck">,
+): number {
+  const defaults = ceiling.reservationDefaults;
+  if (request.crossCheck && defaults.crossCheck !== undefined) return defaults.crossCheck;
+  if (request.kind === "review" && defaults.review !== undefined) return defaults.review;
+  if (request.difficulty === "easy" && defaults.easy !== undefined) return defaults.easy;
+  if (request.difficulty === "medium" && defaults.medium !== undefined) return defaults.medium;
+  if (request.difficulty === "hard" && defaults.hard !== undefined) return defaults.hard;
+  return defaults.default;
+}
+
+/** Reservations that still hold budget: active, pending, or unreconciled-expired. */
+export function holdsBudget(reservation: LedgerReservation): boolean {
+  return reservation.status === "active" || reservation.status === "reconcile_pending";
+}
+
+function activeReservationsFor(
+  ledger: DailyLedger,
+  accountId: string,
+  dayKey: string,
+  currentResetsAt?: number,
+): LedgerReservation[] {
+  return Object.values(ledger.reservations).filter((reservation) => {
+    if (
+      reservation.accountId !== accountId ||
+      reservation.dayKey !== dayKey ||
+      reservation.status === "cancelled" ||
+      reservation.status === "reconciled"
+    ) {
+      return false;
+    }
+    // A mid-day reset opens a new cycle: reservations charged to an older
+    // cycle no longer hold budget against the new cycle.
+    if (currentResetsAt !== undefined && reservation.resetsAt !== undefined && reservation.resetsAt !== currentResetsAt) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function pruneLedger(ledger: DailyLedger, now: number, timezone: string): void {
+  const dayCutoff = dayKeyFor(now - 8 * 86_400, timezone);
+  for (const [accountId, days] of Object.entries(ledger.days)) {
+    for (const dayKey of Object.keys(days)) {
+      if (dayKey < dayCutoff) delete days[dayKey];
+    }
+    if (Object.keys(days).length === 0) delete ledger.days[accountId];
+  }
+  const reservationCutoff = now - 30 * 86_400;
+  for (const [id, reservation] of Object.entries(ledger.reservations)) {
+    const terminalAt = reservation.finishedAt ?? reservation.createdAt;
+    if (
+      (reservation.status === "cancelled" || reservation.status === "reconciled") &&
+      terminalAt < reservationCutoff
+    ) {
+      delete ledger.reservations[id];
+    }
+  }
+}
+
+/**
+ * The atomic daily-ceiling admission gate. When the ceiling is enabled, the
+ * day is inside the effective window, and the candidate's provider maps to a
+ * managed account, admission requires
+ * `max(measured, reconciledFloor) + activeReservations + requestedReserve <=
+ * effectiveMax`, fresh fixed-window telemetry, no unbounded rows, and rolling
+ * headroom above the reserve. With `reserve` the reservation is persisted in
+ * the same critical section, so concurrent admissions can never oversubscribe
+ * the day.
+ */
+export function gateDailyAdmission(request: GateRequest): GateResult {
+  const ceiling = request.policy.dailyQuotaCeiling;
+  if (!ceiling?.enabled) return { ok: true };
+  const dayKey = dayKeyFor(request.now, ceiling.timezone);
+  const account = canonicalAccount(request.policy, request.profile.provider);
+  if (!account) return { ok: true, dayKey, capActive: false };
+  const active = ceilingActive(ceiling, dayKey);
+  if (!active) return { ok: true, dayKey, capActive: false, accountId: account.id };
+
+  const project = request.project;
+  if (project) {
+    if ((account.settings.excludeProjects ?? []).includes(project)) {
+      return {
+        ok: false,
+        code: "account_project_excluded",
+        detail: `account ${account.id} never serves project ${project}`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
+    }
+    const allowed = account.settings.allowedProjects;
+    if (allowed && allowed.length > 0 && !allowed.includes(project)) {
+      return {
+        ok: false,
+        code: "account_project_not_allowed",
+        detail: `account ${account.id} only serves ${allowed.join(", ")}`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
+    }
+  }
+
+  return withLedgerLock(() => {
+    const ledger = loadLedger();
+    pruneLedger(ledger, request.now, ceiling.timezone);
+    const dayStart = dayStartUtc(dayKey, ceiling.timezone);
+    const telemetry = collectAccountTelemetry(account, request.quota);
+    const effectiveMax = account.settings.maxDailyPercent ?? ceiling.maxDailyPercent;
+    // Measure on a working copy: a refused gate never persists the observed
+    // baselines, so a later, lower reading is measured fresh.
+    const work = structuredClone(ledger);
+    const measurement = measureAccountDaily({
+      account,
+      telemetry,
+      dayKey,
+      dayStart,
+      ledger: work,
+      effectiveMax,
+    });
+    if (measurement.refusal) {
+      saveLedger(ledger);
+      return {
+        ok: false,
+        code: measurement.refusal.code,
+        detail: measurement.refusal.detail,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
+    }
+    if (measurement.rollingRemaining !== null) {
+      const reservePercent = request.policy.routing.reservePercent;
+      if (measurement.rollingRemaining <= reservePercent) {
+        saveLedger(ledger);
+        return {
+          ok: false,
+          code: "rolling_reserve_exhausted",
+          detail: `rolling window headroom ${measurement.rollingRemaining}% is at or below ${reservePercent}% reserve`,
+          accountId: account.id,
+          dayKey,
+          capActive: true,
+        };
+      }
+    }
+
+    const requestedReserve = reservationPercent(ceiling, request);
+    const day = ensureDay(work, account.id, dayKey);
+    const currentResetsAt = Object.values(day.windows)
+      .flatMap((windowDay) => windowDay.segments)
+      .reduce((max, segment) => Math.max(max, segment.resetsAt), 0);
+    const reservedActive = activeReservationsFor(work, account.id, dayKey, currentResetsAt || undefined)
+      .reduce((sum, reservation) => sum + reservation.reservedPercent, 0);
+    const floor = day.floor ?? 0;
+    const effectiveUsed = Math.max(measurement.measured, floor) + reservedActive;
+    if (effectiveUsed + requestedReserve > effectiveMax) {
+      saveLedger(ledger);
+      return {
+        ok: false,
+        code: "daily_ceiling_exceeded",
+        detail: `daily ceiling ${effectiveMax}% would be exceeded (used ${effectiveUsed}% + reserve ${requestedReserve}%)`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+        effectiveMax,
+        measured: measurement.measured,
+        effectiveUsed,
+        requestedReserve,
+      };
+    }
+
+    let reservation: LedgerReservation | undefined;
+    if (request.reserve) {
+      reservation = {
+        reservationId: `res-${randomBytes(8).toString("hex")}`,
+        accountId: account.id,
+        dayKey,
+        ...(currentResetsAt > 0 ? { resetsAt: currentResetsAt } : {}),
+        provider: account.settings.provider,
+        harness: request.profile.harness,
+        ...(request.profile.model ? { model: request.profile.model } : {}),
+        ...(request.taskId ? { taskId: request.taskId } : {}),
+        reservedPercent: requestedReserve,
+        windowSnapshotsAtStart: measurement.snapshots,
+        createdAt: request.now,
+        expiresAt: request.now + ceiling.reservationTtlSeconds,
+        status: "active",
+      };
+      work.reservations[reservation.reservationId] = reservation;
+    }
+    saveLedger(work);
+    return {
+      ok: true,
+      accountId: account.id,
+      dayKey,
+      capActive: true,
+      effectiveMax,
+      measured: measurement.measured,
+      effectiveUsed,
+      requestedReserve,
+      ...(reservation ? { reservation } : {}),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation
+// ---------------------------------------------------------------------------
+
+export interface ReconcileRequest {
+  reservationId: string;
+  outcome: "ok" | "failed" | "cancelled";
+  usageJson?: string;
+  maxAgeSeconds?: number;
+  now: number;
+}
+
+export interface ReconcileResult {
+  ok: boolean;
+  reservationId: string;
+  status: ReservationStatus | "unknown";
+  detail?: string;
+  foldedFloor?: number;
+  deltaPercent?: number;
+}
+
+function telemetryTimestampMs(data: Record<string, unknown>): number | null {
+  for (const key of ["refreshedAt", "generatedAt"]) {
+    const value = data[key];
+    if (typeof value === "string") {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reconcile a reservation. `cancelled` releases the hold immediately. For
+ * ok/failed, a fresh post-completion telemetry read folds the actual window
+ * delta into the account-day floor and marks the reservation reconciled; a
+ * stale or missing read keeps a conservative `reconcile_pending` hold — an
+ * unreconciled hold is never zeroed without telemetry.
+ */
+export function reconcileReservation(request: ReconcileRequest): ReconcileResult {
+  return withLedgerLock(() => {
+    const ledger = loadLedger();
+    const reservation = ledger.reservations[request.reservationId];
+    if (!reservation) {
+      return { ok: false, reservationId: request.reservationId, status: "unknown", detail: "unknown reservation id" };
+    }
+    if (request.outcome === "cancelled") {
+      reservation.status = "cancelled";
+      reservation.finishedAt = request.now;
+      saveLedger(ledger);
+      return { ok: true, reservationId: reservation.reservationId, status: "cancelled" };
+    }
+
+    reservation.finishedAt = request.now;
+    const maxAge = request.maxAgeSeconds ?? 300;
+    const quota = loadUsage({
+      ...(request.usageJson ? { usageJson: request.usageJson } : {}),
+      ...(request.maxAgeSeconds !== undefined ? { maxAgeSeconds: request.maxAgeSeconds } : {}),
+      now: request.now,
+    });
+    const day = ledger.days[reservation.accountId]?.[reservation.dayKey];
+    const freshEnough =
+      quota.available &&
+      (() => {
+        const stamp = telemetryTimestampMs(quota.data as unknown as Record<string, unknown>);
+        if (stamp === null) return false;
+        const age = request.now - stamp / 1000;
+        return age >= -60 && age <= maxAge;
+      })();
+
+    if (!freshEnough || !day) {
+      // Conservative: the hold stays on the budget until a fresh read resolves it.
+      reservation.status = "reconcile_pending";
+      saveLedger(ledger);
+      return {
+        ok: true,
+        reservationId: reservation.reservationId,
+        status: "reconcile_pending",
+        detail: quota.available
+          ? "telemetry predates the reservation finish; hold kept until a fresh read resolves it"
+          : "telemetry unavailable; hold kept until a fresh read resolves it",
+      };
+    }
+
+    // The canonical account mapping is re-derived from the current policy so
+    // alias rows (e.g. provider@account) aggregate into the same bucket.
+    const policyRead = loadEffectivePolicy();
+    const policyAccount =
+      policyRead.ok ? canonicalAccount(policyRead.policy, reservation.provider) : null;
+    const canonical: CanonicalAccount = policyAccount ?? {
+      id: reservation.accountId,
+      settings: { provider: reservation.provider },
+    };
+    const telemetry = collectAccountTelemetry(canonical, quota);
+    let newFloor = 0;
+    if (!telemetry.refusal) {
+      for (const [windowId, snapshot] of Object.entries(reservation.windowSnapshotsAtStart)) {
+        let nowUsed = snapshot;
+        for (const row of telemetry.rows) {
+          for (const window of row.windows ?? []) {
+            if (window?.id !== windowId) continue;
+            const used = usedPercent(window);
+            if (used !== null) nowUsed = Math.max(nowUsed, used);
+          }
+        }
+        // The whole observed level counts conservatively as today's burn.
+        newFloor = Math.max(newFloor, nowUsed);
+      }
+    }
+    day.floor = Math.max(day.floor ?? 0, newFloor);
+    reservation.status = "reconciled";
+    saveLedger(ledger);
+    return {
+      ok: true,
+      reservationId: reservation.reservationId,
+      status: "reconciled",
+      foldedFloor: day.floor,
+      deltaPercent: Math.max(0, day.floor - (Object.values(reservation.windowSnapshotsAtStart)[0] ?? 0)),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+export interface DailyStatusAccount {
+  accountId: string;
+  provider: string;
+  effectiveMaxPercent: number;
+  measuredDailyUsed: number;
+  reconciledFloor: number;
+  activeReservations: number;
+  activeReservedPercent: number;
+  remainingDailyPercent: number;
+  denominatorWindowId: string | null;
+  limitations: string[];
+}
+
+export interface DailyStatusReport {
+  dayKey: string;
+  timezone: string;
+  effectiveThrough: string;
+  dailyCeilingActive: boolean;
+  admissionHolds: Array<{ id: string; reason: string; target: AdmissionHold["target"] }>;
+  accounts: DailyStatusAccount[];
+}
+
+/**
+ * Read-only ledger/telemetry status: the Bucharest day, whether the ceiling
+ * is active, the active manual holds, and per-account measured usage, holds,
+ * and remaining headroom. Never mutates the ledger.
+ */
+export function dailyStatus(params: {
+  policy: Policy;
+  quota: QuotaRead;
+  now: number;
+  usageJson?: string;
+  maxAgeSeconds?: number;
+}): DailyStatusReport {
+  const ceiling = params.policy.dailyQuotaCeiling;
+  if (!ceiling) {
+    return {
+      dayKey: dayKeyFor(params.now, "Europe/Bucharest"),
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "",
+      dailyCeilingActive: false,
+      admissionHolds: [],
+      accounts: [],
+    };
+  }
+  const dayKey = dayKeyFor(params.now, ceiling.timezone);
+  const admissionHolds = Object.entries(params.policy.admissionHolds?.holds ?? {})
+    .filter(([, hold]) => hold?.active)
+    .map(([id, hold]) => ({ id, reason: hold.reason, target: hold.target }));
+  const accounts: DailyStatusAccount[] = [];
+  for (const [id, settings] of Object.entries(ceiling.accounts)) {
+    const account: CanonicalAccount = { id, settings };
+    const telemetry = collectAccountTelemetry(account, params.quota);
+    const effectiveMax = settings.maxDailyPercent ?? ceiling.maxDailyPercent;
+    let measured = 0;
+    let denominator: string | null = null;
+    const limitations: string[] = [];
+    if (telemetry.refusal) {
+      limitations.push(`${telemetry.refusal.code}: ${telemetry.refusal.detail}`);
+    } else {
+      // Measure on a throwaway clone so status never records baselines.
+      const clone: DailyLedger = structuredClone(loadLedger());
+      const measurement = measureAccountDaily({
+        account,
+        telemetry,
+        dayKey,
+        dayStart: dayStartUtc(dayKey, ceiling.timezone),
+        ledger: clone,
+        effectiveMax,
+      });
+      if (measurement.refusal) limitations.push(`${measurement.refusal.code}: ${measurement.refusal.detail}`);
+      measured = measurement.measured;
+      denominator = measurement.denominator;
+      if (measurement.rollingRemaining !== null) {
+        limitations.push(`rolling headroom ${measurement.rollingRemaining}% (secondary guard)`);
+      }
+    }
+    const ledger = loadLedger();
+    const holds = activeReservationsFor(ledger, id, dayKey); // status counts every open hold
+    const activeReserved = holds.reduce((sum, reservation) => sum + reservation.reservedPercent, 0);
+    const floor = ledger.days[id]?.[dayKey]?.floor ?? 0;
+    const effectiveUsed = Math.max(measured, floor) + activeReserved;
+    accounts.push({
+      accountId: id,
+      provider: settings.provider,
+      effectiveMaxPercent: effectiveMax,
+      measuredDailyUsed: measured,
+      reconciledFloor: floor,
+      activeReservations: holds.length,
+      activeReservedPercent: activeReserved,
+      remainingDailyPercent: Math.max(0, Math.round((effectiveMax - effectiveUsed) * 100) / 100),
+      denominatorWindowId: denominator,
+      limitations,
+    });
+  }
+  return {
+    dayKey,
+    timezone: ceiling.timezone,
+    effectiveThrough: ceiling.effectiveThrough,
+    dailyCeilingActive: ceiling.enabled && ceilingActive(ceiling, dayKey),
+    admissionHolds,
+    accounts,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Manual admission holds
+// ---------------------------------------------------------------------------
+
+export interface HoldCandidate {
+  harness: string;
+  provider: string;
+  pool?: string;
+}
+
+/**
+ * Why a candidate is refused by an active manual hold (`admission_hold:
+ * <reason>`), or null. A hold matches when every field set on its target
+ * matches the candidate (the canonical account's provider/aliases stand in
+ * for the account dimension). Holds are date-independent: noAutoExpiry means
+ * they outlive cap rollovers.
+ */
+export function admissionHoldRefusal(
+  policy: Policy,
+  candidate: HoldCandidate,
+  accountId: string | null,
+): string | null {
+  const holds = policy.admissionHolds?.holds ?? {};
+  const account = canonicalAccount(policy, candidate.provider);
+  for (const [id, hold] of Object.entries(holds)) {
+    if (!hold?.active) continue;
+    const target = hold.target ?? {};
+    const checks: boolean[] = [];
+    if (target.harness !== undefined) checks.push(target.harness === candidate.harness);
+    if (target.provider !== undefined) {
+      const providerNames = [
+        candidate.provider,
+        account?.settings.provider,
+        ...(account?.settings.aliases ?? []),
+      ];
+      checks.push(providerNames.includes(target.provider));
+    }
+    if (target.pool !== undefined) checks.push(target.pool === candidate.pool);
+    if (target.accountId !== undefined) {
+      checks.push(accountId !== null && target.accountId === accountId);
+    }
+    if (checks.length > 0 && checks.every(Boolean)) {
+      void id;
+      return `admission_hold: ${hold.reason}`;
+    }
+  }
+  return null;
+}
