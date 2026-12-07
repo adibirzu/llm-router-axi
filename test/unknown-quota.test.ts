@@ -1,0 +1,287 @@
+import { describe, expect, it } from "vitest";
+
+import { readDefaultPolicy, validatePolicy } from "../src/policy/index.js";
+import { fresh, NOW, run, usage, useSandbox } from "./helpers.js";
+
+const sandbox = useSandbox("unknown-quota");
+
+type Json = Record<string, unknown>;
+
+const VIBE_CANDIDATE = {
+  harness: "mistral-vibe",
+  provider: "mistral",
+  model: "mistral-large-4-0",
+  worktreeOnly: true,
+  approvalPolicy: "auto-approve",
+};
+
+const VIBE_UNKNOWN_QUOTA = {
+  ...VIBE_CANDIDATE,
+  unknownQuota: { allow: true, maxConcurrent: 2 },
+};
+
+/** Fresh mistral telemetry with an empty quota window and unknown semantics. */
+const UNKNOWN_MISTRAL = {
+  provider: "mistral",
+  state: { status: "fresh", stale: false },
+  windows: [],
+  quotaSemantics: { status: "unknown", effectiveAvailability: [] },
+};
+
+function cloneDefaultPolicy(): Json {
+  return JSON.parse(JSON.stringify(readDefaultPolicy())) as Json;
+}
+
+function vibePolicy(candidate: Json = VIBE_UNKNOWN_QUOTA): Json {
+  const policy = cloneDefaultPolicy();
+  (policy.candidateGroups as Json).vibe = [candidate];
+  ((policy.kinds as Json).ship as Json).easy = { effort: "high", candidates: ["vibe"] };
+  return policy;
+}
+
+function vibeRoot(pid: number): Json {
+  return { pid, comm: "vibe", match: "vibe", via: "comm" };
+}
+
+/** Pin the machine fixture, including the auditable worker roots. */
+function useMachine(roots: Json[]): void {
+  process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
+    agents: roots.length,
+    loadPerCore: 0.1,
+    memoryFreePct: 60,
+    memoryPressure: "normal",
+    swapUsedPct: 5,
+    swapouts: 0,
+    suiteSlotFree: true,
+    suiteCount: 0,
+    llamaParallel: 2,
+    llamaSlotsTotal: 2,
+    llamaSlotsBusy: 0,
+    llamaSlotFree: true,
+    roots,
+  });
+}
+
+async function routeJson(usageJson: string, extra: string[] = []): Promise<{ output: string; exitCode: number; json: Json }> {
+  const result = await run([
+    "route", "--kind", "ship", "--difficulty", "easy",
+    "--usage-json", usageJson, "--now", NOW, "--json", ...extra,
+  ]);
+  let json: Json = {};
+  try {
+    json = JSON.parse(result.output) as Json;
+  } catch {
+    // refusal bodies are asserted through `output`
+  }
+  return { ...result, json };
+}
+
+describe("unknownQuota policy validation", () => {
+  it("accepts unknownQuota allow with worktreeOnly", () => {
+    const result = validatePolicy(vibePolicy());
+    expect(result, result.ok ? "" : JSON.stringify((result as { issues: unknown }).issues)).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it("rejects unknownQuota allow without worktreeOnly", () => {
+    const candidate = { ...VIBE_UNKNOWN_QUOTA } as Json;
+    delete candidate.worktreeOnly;
+    const result = validatePolicy(vibePolicy(candidate));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.some((issue) => issue.message.includes("unknownQuota"))).toBe(true);
+    }
+  });
+
+  it("rejects unknownQuota allow with worktreeOnly false", () => {
+    const result = validatePolicy(vibePolicy({ ...VIBE_UNKNOWN_QUOTA, worktreeOnly: false }));
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects unknown keys inside unknownQuota", () => {
+    const result = validatePolicy(
+      vibePolicy({ ...VIBE_UNKNOWN_QUOTA, unknownQuota: { allow: true, maxConcurrent: 2, bogus: 1 } }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.some((issue) => issue.message.includes('unexpected property "bogus"'))).toBe(true);
+    }
+  });
+
+  it("rejects a maxConcurrent below 1", () => {
+    const result = validatePolicy(
+      vibePolicy({ ...VIBE_UNKNOWN_QUOTA, unknownQuota: { allow: true, maxConcurrent: 0 } }),
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("keeps the default seed off (no candidate declares unknownQuota)", () => {
+    const policy = readDefaultPolicy();
+    const declares = (candidate: Json): boolean => candidate.unknownQuota !== undefined;
+    for (const group of Object.values(policy.candidateGroups)) {
+      for (const candidate of group) {
+        expect(declares(candidate as Json)).toBe(false);
+      }
+    }
+  });
+});
+
+describe("unknown-quota lane routing", () => {
+  it("admits the lane at cost 0 on fresh telemetry with an empty window and unknown semantics", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({
+      harness: "mistral-vibe",
+      provider: "mistral",
+      model: "mistral-large-4-0",
+    });
+    expect(result.json.unknownQuota).toEqual({ maxConcurrent: 2, runningWorkers: 0 });
+    expect(String(result.json.reason)).toContain("cost 0");
+  });
+
+  it("shows unknownQuota in --json and --flags for the admitted pick", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const usageFile = sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL]));
+    const flags = await run([
+      "route", "--kind", "ship", "--difficulty", "easy",
+      "--usage-json", usageFile, "--now", NOW, "--flags",
+    ]);
+    expect(flags.exitCode).toBe(0);
+    expect(flags.output.trim()).toBe(
+      "--harness mistral-vibe --model mistral-large-4-0 --effort high --worktree-only --approval-policy auto-approve --unknown-quota",
+    );
+  });
+
+  it("ranks the unknown-quota lane after every candidate with a real quota percentage", async () => {
+    const policy = vibePolicy();
+    (policy.candidateGroups as Json).vibe = [VIBE_UNKNOWN_QUOTA, { harness: "codex", provider: "codex" }];
+    sandbox.writePolicy(policy);
+    useMachine([]);
+    // preferExpiring is true in the seed; the unknown-quota lane must still lose.
+    const result = await routeJson(
+      sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL, fresh("codex", 80)])),
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({ harness: "codex", provider: "codex" });
+    expect("unknownQuota" in result.json).toBe(false);
+  });
+
+  it("never wins through preferExpiring in the default workers chain", async () => {
+    sandbox.writePolicy(cloneDefaultPolicy());
+    useMachine([]);
+    const usageFile = sandbox.writeJson("usage.json", usage([
+      {
+        provider: "opencode-go",
+        state: { status: "fresh", stale: false },
+        windows: [
+          { id: "rolling", percentRemaining: 80, resetsAt: "2026-01-08T00:00:00Z" },
+          { id: "weekly", percentRemaining: 80, resetsAt: "2026-01-08T00:00:00Z" },
+        ],
+      },
+      UNKNOWN_MISTRAL,
+    ]));
+    const result = await routeJson(usageFile);
+    expect(result.exitCode).toBe(0);
+    expect(result.json.harness).toBe("opencode");
+  });
+
+  it("refuses when more than maxConcurrent workers of the harness are already running", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([vibeRoot(11), vibeRoot(12), vibeRoot(13)]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("maxConcurrent");
+  });
+
+  it("admits at exactly maxConcurrent running workers (refusal is strictly above the cap)", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([vibeRoot(11), vibeRoot(12)]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+    expect(result.exitCode).toBe(0);
+    expect(result.json.unknownQuota).toEqual({ maxConcurrent: 2, runningWorkers: 2 });
+  });
+
+  it("refuses when the running worker count is unreadable", async () => {
+    sandbox.writePolicy(vibePolicy());
+    // Pinning the fleet agent count skips the ps probe, so no root list is
+    // measured and the per-harness worker count is unreadable: fail closed.
+    process.env.LLM_ROUTER_FLEET_AGENTS = "3";
+    try {
+      process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
+        agents: 3,
+        loadPerCore: 0.1,
+        memoryFreePct: 60,
+        memoryPressure: "normal",
+        swapUsedPct: 5,
+        swapouts: 0,
+        suiteSlotFree: true,
+        suiteCount: 0,
+        llamaParallel: 2,
+        llamaSlotsTotal: 2,
+        llamaSlotsBusy: 0,
+        llamaSlotFree: true,
+      });
+      const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("unreadable");
+    } finally {
+      delete process.env.LLM_ROUTER_FLEET_AGENTS;
+    }
+  });
+
+  it("refuses when provider telemetry is missing", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([fresh("claude", 80)])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("provider telemetry unavailable");
+  });
+
+  it("refuses when the telemetry document is stale", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const stale = { schemaVersion: 5, generatedAt: "2025-01-01T00:00:00Z", providers: [UNKNOWN_MISTRAL] };
+    const result = await routeJson(sandbox.writeJson("stale.json", stale));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("stale");
+  });
+
+  it("refuses when the session shows a paid cost greater than 0", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const paid = { ...UNKNOWN_MISTRAL, cost: 2.5 } as Json;
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([paid])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("paid cost");
+  });
+
+  it("stays fail-closed without the opt-in: empty windows still refuse a plain candidate", async () => {
+    sandbox.writePolicy(vibePolicy(VIBE_CANDIDATE as Json));
+    useMachine([]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("no usable live window percentage");
+  });
+
+  it("prices a real quota window normally even when unknownQuota is declared", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([fresh("mistral", 80)])));
+    expect(result.exitCode).toBe(0);
+    expect(String(result.json.reason)).toContain("headroom=80%");
+    // A real percentage takes the normal path, not the cost-0 admission.
+    expect(String(result.json.reason)).not.toContain("cost 0");
+  });
+
+  it("keeps the reserve refusal on a real but exhausted quota window", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([fresh("mistral", 20)])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reserve");
+  });
+});

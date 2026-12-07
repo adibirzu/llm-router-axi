@@ -104,10 +104,20 @@ npx -y ${BIN} shadow report
 fallbacks[], capacity{ok,measured}\`. A candidate declaring \`worktreeOnly\` or
 \`approvalPolicy\` adds those fields to the decision and to \`--json\`, so the
 launcher can enforce the worktree-only restriction and the approval mode.
+A worktree-only candidate may also opt into the unknown-quota lane with
+\`unknownQuota: { "allow": true, "maxConcurrent": 2 }\`: on fresh telemetry that
+reports an empty quota window or unknown quota semantics it is admitted at
+cost 0, always ranked after every candidate with a real quota percentage
+(never through \`preferExpiring\`), and refused when more than
+\`maxConcurrent\` workers of its harness are already running, when the
+telemetry is missing or stale, or when it exposes a paid cost above 0. The
+default is off. A pick admitted that way adds
+\`unknownQuota{maxConcurrent,runningWorkers}\` to the decision and \`--json\`.
 \`--json\` emits the same decision as JSON;
 \`--flags\` prints exactly \`--harness X --model Y --effort Z\` for fm-spawn; a pick
 declaring \`worktreeOnly\` or \`approvalPolicy\` appends \`--worktree-only\` and
-\`--approval-policy <mode>\` after them.
+\`--approval-policy <mode>\` after them, and an unknown-quota pick appends
+\`--unknown-quota\`.
 \`explain\` lists each candidate with its 1-based chain \`rank\`; a lane skipped
 by a 429-derived cooldown carries \`cooldown: "429 at <iso>"\` beside its
 cooldown reason.

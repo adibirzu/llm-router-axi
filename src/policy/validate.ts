@@ -187,6 +187,13 @@ function checkCandidateIdentities(policy: Policy): PolicyIssue[] {
           "approvalPolicy auto-approve requires worktreeOnly: true (auto-approve is admitted only inside isolated worktrees)",
       });
     }
+    if (candidate.unknownQuota?.allow === true && candidate.worktreeOnly !== true) {
+      issues.push({
+        path,
+        message:
+          "unknownQuota allow requires worktreeOnly: true (the unknown-quota lane is admitted only inside isolated worktrees)",
+      });
+    }
   };
   for (const [name, group] of Object.entries(policy.candidateGroups)) {
     group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));

@@ -327,6 +327,86 @@ function priceDeclaredPool(
   return { ...verdict, windowId: tightest.id ?? windowIds[0] ?? null };
 }
 
+/**
+ * True when the provider telemetry carries at least one real quota
+ * percentage: a usable window, or a known effective-availability figure.
+ * An empty window set with unknown semantics is the unknown-quota case.
+ */
+function providerHasRealQuota(provider: QuotaProvider): boolean {
+  for (const window of provider.windows ?? []) {
+    if (usablePercent(window?.percentRemaining)) return true;
+  }
+  for (const availability of provider.quotaSemantics?.effectiveAvailability ?? []) {
+    if (availability?.status === "known" && usablePercent(availability.effectivePercentRemaining)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The paid cost the telemetry exposes for the session, if it exposes one: a
+ * numeric `cost`/`sessionCost` on the provider row or on any of its windows
+ * (the largest wins). `null` when no cost is reported.
+ */
+function providerPaidCost(provider: QuotaProvider): number | null {
+  const read = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  let best = read((provider as { cost?: unknown }).cost) ?? read((provider as { sessionCost?: unknown }).sessionCost);
+  for (const window of provider.windows ?? []) {
+    const cost =
+      read((window as { cost?: unknown }).cost) ?? read((window as { sessionCost?: unknown }).sessionCost);
+    if (cost !== null && (best === null || cost > best)) best = cost;
+  }
+  return best;
+}
+
+/**
+ * The unknown-quota override: only when the normal pricing refused the
+ * candidate, the candidate opted in, and the provider has no real quota
+ * percentage to price. A real quota window keeps the normal verdict, and the
+ * admission itself is refused on a paid cost above 0, an unreadable worker
+ * count, or more than `maxConcurrent` workers of the harness already running.
+ */
+function applyUnknownQuota(
+  verdict: PoolPricing,
+  profile: EngineProfile,
+  provider: QuotaProvider,
+  admission: { maxConcurrent: number; runningWorkers: number | null } | undefined,
+): PoolPricing {
+  if (verdict.eligible || !admission || providerHasRealQuota(provider)) return verdict;
+  const cost = providerPaidCost(provider);
+  if (cost !== null && cost > 0) {
+    return {
+      eligible: false,
+      reason: `provider telemetry reports a paid cost of ${cost} (> 0)`,
+      windowId: verdict.windowId,
+    };
+  }
+  if (admission.runningWorkers === null) {
+    return {
+      eligible: false,
+      reason: `running ${profile.harness} worker count is unreadable`,
+      windowId: verdict.windowId,
+    };
+  }
+  if (admission.runningWorkers > admission.maxConcurrent) {
+    return {
+      eligible: false,
+      reason:
+        `${admission.runningWorkers} ${profile.harness} workers already running, above the maxConcurrent cap ${admission.maxConcurrent}`,
+      windowId: verdict.windowId,
+    };
+  }
+  return {
+    eligible: true,
+    reason:
+      `unknown quota admitted at cost 0 (fresh telemetry reports no usable quota; ` +
+      `${admission.runningWorkers}/${admission.maxConcurrent} ${profile.harness} workers running)`,
+    windowId: verdict.windowId,
+  };
+}
+
 function priceCandidate(
   provider: QuotaProvider,
   profile: EngineProfile,
@@ -474,6 +554,15 @@ export function selectProfiles(params: {
    * pool is full), or null/absent when it can or the pool is unreadable.
    */
   localRefusal?: string | null;
+  /**
+   * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
+   * fresh provider telemetry reports no usable quota percentage (an empty
+   * window or unknown semantics) is admitted at cost 0 instead of failing
+   * closed, unless telemetry exposes a paid cost above 0 or the machine count
+   * of already-running workers of its harness is above `maxConcurrent`.
+   * Absent means the fail-closed default for every profile.
+   */
+  unknownQuota?: Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>;
 }): SelectionReport {
   const { profiles, quota, settings, now, home } = params;
   const state = structuredCloneState(params.state);
@@ -570,7 +659,12 @@ export function selectProfiles(params: {
       if (!priced.has(poolKey)) {
         priced.set(poolKey, priceCandidate(readiness.provider, profile, settings, reserve));
       }
-      const verdict = priced.get(poolKey) as PoolPricing;
+      const verdict = applyUnknownQuota(
+        priced.get(poolKey) as PoolPricing,
+        profile,
+        readiness.provider,
+        params.unknownQuota?.get(profile),
+      );
       const label = describePool(provider, profile);
       evaluations.push({
         profile,

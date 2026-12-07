@@ -835,6 +835,22 @@ implement it; `src/usage.ts` owns provider identity and pool pricing, and
    `spendPriority` (higher scalar wins, scaled by `spendPriority.weight`) is the
    tie-breaker, then least-recent use. `select` (no chain) keeps the fork's
    spendPriority-first ranking.
+
+   **Unknown-quota lane (opt-in).** A `worktreeOnly` candidate may declare
+   `unknownQuota: { "allow": true, "maxConcurrent": 2 }`. Such a candidate is
+   always ranked last — after every candidate that has a real quota percentage —
+   and never re-sorted by `preferExpiring`. It is admitted **at cost 0** only
+   when the provider telemetry is fresh and reports an empty quota window or
+   unknown quota semantics (`quotaSemantics` without a known usable figure);
+   a real quota window prices it through the normal path. It is refused with a
+   clear reason when more than `maxConcurrent` workers of its harness are
+   already running (the machine invocation-root count for that harness),
+   when the telemetry is missing or stale, when the root count is unreadable,
+   or when the telemetry exposes a paid session cost above 0 (`cost` /
+   `sessionCost` on the provider row or a window). The default is off, and
+   every other candidate keeps the fail-closed behavior. `route --json` shows
+   the admission as `unknownQuota{maxConcurrent,runningWorkers}` and `--flags`
+   appends `--unknown-quota` for such a pick.
 5. **Fallbacks.** Emit the next `maxFallbacks` eligible candidates in lane
    order.
 6. **Capacity verdict.** Fold in `usage-axi machine{}`: refuse when the fleet is

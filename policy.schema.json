@@ -456,6 +456,26 @@
         "approvalPolicy": {
           "$ref": "#/definitions/approvalPolicy",
           "description": "Approval mode the launch may use. auto-approve is admitted only when worktreeOnly is true (enforced by validatePolicy)."
+        },
+        "unknownQuota": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allow",
+            "maxConcurrent"
+          ],
+          "properties": {
+            "allow": {
+              "type": "boolean",
+              "description": "Admit this candidate at cost 0 when fresh telemetry reports an empty quota window or unknown quota semantics. Off unless true."
+            },
+            "maxConcurrent": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Refuse the lane when more than this many workers of its harness are already running."
+            }
+          },
+          "description": "Opt-in unknown-quota admission: the candidate is always ranked after every candidate with a real quota percentage, is admitted at cost 0 only on fresh telemetry with no usable quota window, and never when telemetry exposes a paid cost above 0. Requires worktreeOnly: true (enforced by validatePolicy)."
         }
       }
     },
