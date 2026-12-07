@@ -40,6 +40,7 @@ export function validatePolicy(value: unknown): PolicyValidation {
   if (issues.length === 0) {
     issues.push(...checkGroupReferences(value as Policy));
     issues.push(...checkCandidateIdentities(value as Policy));
+    issues.push(...checkPrivateGateways(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
   }
 
@@ -180,6 +181,51 @@ function checkCandidateIdentities(policy: Policy): PolicyIssue[] {
   const check = (candidate: Candidate, path: string): void => {
     const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
     if (refusal) issues.push({ path, message: refusal });
+  };
+  for (const [name, group] of Object.entries(policy.candidateGroups)) {
+    group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));
+  }
+  forEachChainEntry(policy, (entry, path) => {
+    if (typeof entry !== "string") check(entry, path);
+  });
+  return issues;
+}
+
+/**
+ * A candidate whose `privateGateway` names a gateway that does not exist, or
+ * whose provider/harness/model could never ride one, can never launch. The
+ * schema only shapes the file; these checks name the mismatch in words.
+ */
+function checkPrivateGateways(policy: Policy): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  const check = (candidate: Candidate, path: string): void => {
+    const gatewayName = candidate.privateGateway;
+    if (gatewayName === undefined) return;
+    const gateway = policy.privateGateways?.[gatewayName];
+    if (gateway === undefined) {
+      issues.push({
+        path,
+        message: `references unknown private gateway "${gatewayName}" (declare it under privateGateways)`,
+      });
+    }
+    if (candidate.provider !== "local") {
+      issues.push({
+        path,
+        message: `private gateway candidate requires provider "local"`,
+      });
+    }
+    if (candidate.harness !== "opencode" && candidate.harness !== "local") {
+      issues.push({
+        path,
+        message: `private gateway candidate requires harness "opencode" or "local"`,
+      });
+    }
+    if (gateway !== undefined && candidate.model !== gateway.alias) {
+      issues.push({
+        path,
+        message: `private gateway candidate model must equal the gateway alias "${gateway.alias}"`,
+      });
+    }
   };
   for (const [name, group] of Object.entries(policy.candidateGroups)) {
     group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));

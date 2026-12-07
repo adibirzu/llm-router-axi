@@ -318,6 +318,7 @@ export function candidateToProfile(
     ...(pool.quotaWindow ? { quotaWindow: pool.quotaWindow } : {}),
     ...(pool.poolWindows ? { poolWindows: pool.poolWindows } : {}),
     ...(pool.poolLabel ? { poolLabel: pool.poolLabel } : {}),
+    ...(candidate.privateGateway ? { privateGateway: candidate.privateGateway } : {}),
   };
   return { profile };
 }

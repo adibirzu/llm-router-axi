@@ -29,6 +29,12 @@ export interface EngineProfile {
   poolWindows?: string[];
   /** Human pool name used only when a diagnostic must name a multi-window pool. */
   poolLabel?: string;
+  /**
+   * The private gateway this profile routes through (a loopback OpenCode
+   * provider). Stripped from the launch profile like the pricing fields; a
+   * diagnostic may still name it.
+   */
+  privateGateway?: string;
 }
 
 export interface EngineSettings {
@@ -181,7 +187,7 @@ export function classifyEvidence(text: string): string | null {
   return match ? match[0] : null;
 }
 
-/** The launch shape: pricing declarations never reach stdout. */
+/** The launch shape: pricing and gateway declarations never reach stdout. */
 function cleanProfile(profile: EngineProfile): EngineProfile {
   return {
     harness: profile.harness,
@@ -474,6 +480,12 @@ export function selectProfiles(params: {
    * pool is full), or null/absent when it can or the pool is unreadable.
    */
   localRefusal?: string | null;
+  /**
+   * Why a private-gateway local candidate cannot launch right now, or null
+   * when the gateway is ready. Consulted per profile; a profile without a
+   * `privateGateway` never calls it.
+   */
+  privateGatewayRefusalFor?: (profile: EngineProfile) => string | null;
 }): SelectionReport {
   const { profiles, quota, settings, now, home } = params;
   const state = structuredCloneState(params.state);
@@ -511,9 +523,15 @@ export function selectProfiles(params: {
       continue;
     }
     if (provider === LOCAL_PROVIDER) {
-      const refusal = params.localRefusal ?? null;
-      const detail = refusal ?? "unmetered local provider";
+      const eligibleLocal: EngineProfile[] = [];
       for (const profile of providerProfiles) {
+        const privateGateway = profile.privateGateway;
+        const refusal = privateGateway
+          ? (params.privateGatewayRefusalFor?.(profile) ?? null)
+          : (params.localRefusal ?? null);
+        const detail = privateGateway
+          ? (refusal ?? "private gateway ready")
+          : (refusal ?? "unmetered local provider");
         evaluations.push({
           profile,
           provider,
@@ -523,9 +541,10 @@ export function selectProfiles(params: {
           detail,
           spendPriority: null,
         });
+        if (refusal === null) eligibleLocal.push(profile);
       }
-      if (refusal === null) {
-        eligibleProviders.push({ provider, profiles: providerProfiles, telemetry: { provider } });
+      if (eligibleLocal.length > 0) {
+        eligibleProviders.push({ provider, profiles: eligibleLocal, telemetry: { provider } });
       }
       continue;
     }

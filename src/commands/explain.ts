@@ -43,7 +43,7 @@ export async function explainCommand(args: string[]): Promise<string> {
 
   const descriptor = parseDescriptor("explain", parsed);
   const { target, project, excludeFamilies } = descriptor;
-  const evaluation = evaluateDescriptor({
+  const evaluation = await evaluateDescriptor({
     ...target,
     excludeFamilies,
     allowXhigh: descriptor.allowXhigh,

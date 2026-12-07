@@ -111,7 +111,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
   // The MCP plan is part of the launch identity: it is settled, and may
   // refuse, before the route counts as made.
   let mcp: McpPlan | undefined;
-  const evaluation = evaluateDescriptor(
+  const evaluation = await evaluateDescriptor(
     {
       ...target,
       excludeFamilies: descriptor.excludeFamilies,

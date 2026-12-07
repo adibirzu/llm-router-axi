@@ -497,7 +497,7 @@ describe("private gateway route lane", () => {
       scout: {
         ...policy.kinds.scout,
         easy: {
-          effort: "easy",
+          effort: "low",
           candidates: [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "broken-gw" }],
         },
       },
@@ -526,7 +526,7 @@ describe("private gateway route lane", () => {
       scout: {
         ...policy.kinds.scout,
         easy: {
-          effort: "easy",
+          effort: "low",
           candidates: [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "broken-gw" }],
         },
       },
@@ -538,7 +538,7 @@ describe("private gateway route lane", () => {
     }, fetchSpy);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.output)).toMatchObject({
-      provider: "opencode",
+      provider: "opencode-go",
       model: "opencode-go/qwen3.8-flash",
     });
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -642,18 +642,18 @@ describe("buildPrivateGatewayLaunchSpec", () => {
       worktreePath: "/work/repo-wt",
     });
 
-    const config = spec.config as Json;
-    expect(config.enabled_providers).toEqual([GATEWAY]);
-    expect(config.model).toBe(`${GATEWAY}/${ALIAS}`);
-    expect(config.small_model).toBe(`${GATEWAY}/${ALIAS}`);
-    expect((config.permission as Json).execute).toBe("deny");
-    expect((config.permission as Json).webfetch).toBe("deny");
-    expect((config.permission as Json).websearch).toBe("deny");
-    expect((config.permission as Json).codesearch).toBe("deny");
-    expect((config.permission as Json).external_directory).toBe("deny");
-    expect(config.mcp).toEqual({});
+    const specConfig = spec.config as Json;
+    expect(specConfig.enabled_providers).toEqual([GATEWAY]);
+    expect(specConfig.model).toBe(`${GATEWAY}/${ALIAS}`);
+    expect(specConfig.small_model).toBe(`${GATEWAY}/${ALIAS}`);
+    expect((specConfig.permission as Json).execute).toBe("deny");
+    expect((specConfig.permission as Json).webfetch).toBe("deny");
+    expect((specConfig.permission as Json).websearch).toBe("deny");
+    expect((specConfig.permission as Json).codesearch).toBe("deny");
+    expect((specConfig.permission as Json).external_directory).toBe("deny");
+    expect(specConfig.mcp).toEqual({});
 
-    const provider = (config.provider as Json)[GATEWAY] as Json;
+    const provider = (specConfig.provider as Json)[GATEWAY] as Json;
     expect(provider.options.baseURL).toBe("http://127.0.0.1:49311/v1");
     expect(provider.options.apiKey).toBe("{file:/sandbox/nonce}");
 

@@ -1,0 +1,449 @@
+/**
+ * Private gateways: loopback OpenCode providers backed by an on-box LLM.
+ *
+ * This module owns the private-gateway seam only — reading and validating
+ * credentials, checking the gateway actually serves the configured model,
+ * the shared concurrency leases, and the OpenCode launch spec. The router
+ * and CLI wiring live elsewhere.
+ *
+ * The credentials never enter the process environment and no raw key or URL
+ * is ever carried in a result: every failure is redacted by design.
+ */
+import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { stateDir } from "./policy/index.js";
+import type { Candidate, Policy, PrivateGatewayConfig } from "./policy/types.js";
+import { withStateLock } from "./state.js";
+
+export type GatewayCredentialLoad =
+  | { ok: true; baseUrl: string; apiKey: string }
+  | { ok: false; code: "private_gateway_credential_invalid"; reason: string };
+
+export type VerifyGatewayModelResult =
+  | { ok: true; alias: string }
+  | {
+      ok: false;
+      code: "private_gateway_credential_invalid" | "private_gateway_unavailable" | "private_gateway_model_missing";
+      reason: string;
+    };
+
+export type AcquireSlotResult =
+  | { ok: true; leaseId: string; active: number; maxConcurrent: number }
+  | {
+      ok: false;
+      code: "private_gateway_concurrency_full";
+      reason: string;
+      active: number;
+      maxConcurrent: number;
+    };
+
+export interface PrivateGatewayLaunchOptions {
+  proxyPort: number;
+  nonceFilePath: string;
+  cwd?: string;
+  worktreePath?: string;
+}
+
+export interface PrivateGatewayLaunchSpec {
+  config: {
+    enabled_providers: string[];
+    model: string;
+    small_model: string;
+    permission: {
+      execute: "deny";
+      webfetch: "deny";
+      websearch: "deny";
+      codesearch: "deny";
+      external_directory: "deny";
+    };
+    mcp: Record<string, never>;
+    provider: Record<string, { options: { baseURL: string; apiKey: string } }>;
+  };
+  env: Record<string, string>;
+  cwd?: string;
+  worktreePath?: string;
+}
+
+function credentialFailure(reason: string): GatewayCredentialLoad {
+  return { ok: false, code: "private_gateway_credential_invalid", reason };
+}
+
+function resolveEnvFilePath(envFile: string): string {
+  if (envFile.startsWith("~/")) {
+    const home = process.env.HOME || homedir();
+    return join(home, envFile.slice(2));
+  }
+  return envFile;
+}
+
+/**
+ * Parse a `KEY=VALUE` env file strictly, in memory, without mutating
+ * `process.env`. A comment (`#`) or blank line is skipped; every other line
+ * must match `[export ]KEY=value` where the value is optionally wrapped in
+ * single or double quotes. A malformed line, duplicate key, or unquoted
+ * value is refused.
+ */
+function parseEnvFile(text: string): Map<string, string> | null {
+  const values = new Map<string, string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) return null;
+    let value = match[2].trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (values.has(match[1])) return null;
+    values.set(match[1], value);
+  }
+  return values;
+}
+
+/**
+ * Read and validate the private-gateway credentials file. Returns a redacted
+ * failure — never raw key or URL material — on any failure, so callers can
+ * carry the reason straight into a refusal without leaking secrets.
+ */
+export function loadPrivateGatewayCredentials(config: PrivateGatewayConfig): GatewayCredentialLoad {
+  const path = resolveEnvFilePath(config.envFile);
+
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return credentialFailure("env file is missing or unreadable");
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return credentialFailure("env file must be a regular file");
+  }
+  const uid = process.getuid?.();
+  if (stat.uid !== uid) {
+    return credentialFailure("env file is not owned by this user");
+  }
+  const requireMode = config.requireMode ?? "0600";
+  if (requireMode === "0600" && (stat.mode & 0o777) !== 0o600) {
+    return credentialFailure("env file must be mode 0600");
+  }
+
+  let values: Map<string, string> | null;
+  try {
+    values = parseEnvFile(readFileSync(path, "utf8"));
+  } catch {
+    return credentialFailure("env file is missing or unreadable");
+  }
+  if (values === null) {
+    return credentialFailure("env file has an unrecognized or malformed line");
+  }
+
+  const baseUrl = values.get(config.baseUrlVar);
+  if (baseUrl === undefined || baseUrl.trim().length === 0) {
+    return credentialFailure(`base url is missing (${config.baseUrlVar})`);
+  }
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return credentialFailure("base url must be an http(s) URL");
+    }
+  } catch {
+    return credentialFailure("base url must be an http(s) URL");
+  }
+  const apiKey = values.get(config.apiKeyVar);
+  if (apiKey === undefined || apiKey.trim().length === 0) {
+    return credentialFailure(`api key is missing (${config.apiKeyVar})`);
+  }
+  return { ok: true, baseUrl: baseUrl.trim().replace(/\/+$/, ""), apiKey };
+}
+
+/**
+ * Fetch the gateway's /models endpoint and check the configured alias is
+ * served. Fails closed with a redacted code on any failure.
+ */
+export async function verifyPrivateGatewayModel(
+  config: PrivateGatewayConfig,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<VerifyGatewayModelResult> {
+  const creds = loadPrivateGatewayCredentials(config);
+  if (!creds.ok) return creds;
+
+  const unavailable = (reason: string): VerifyGatewayModelResult => ({ ok: false, code: "private_gateway_unavailable", reason });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? 3000);
+  try {
+    const baseUrl = creds.baseUrl.replace(/\/+$/, "");
+    let res: Response;
+    try {
+      res = await fetchImpl(`${baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${creds.apiKey}` },
+        signal: controller.signal,
+      });
+    } catch {
+      return unavailable("models request failed");
+    }
+    if (!res.ok) {
+      return unavailable("models endpoint returned an error status");
+    }
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      return unavailable("models response was not valid JSON");
+    }
+    const ids = extractModelIds(data);
+    if (ids === null) {
+      return unavailable("models response had no usable model list");
+    }
+    if (ids.includes(config.alias)) {
+      return { ok: true, alias: config.alias };
+    }
+    return {
+      ok: false,
+      code: "private_gateway_model_missing",
+      reason: "model alias was not found in the models response",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractModelIds(data: unknown): string[] | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  const source = Array.isArray(record.data) ? record.data : Array.isArray(record.models) ? record.models : null;
+  if (source === null) return null;
+  const ids: string[] = [];
+  for (const entry of source) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const id = (entry as Record<string, unknown>).id;
+    if (typeof id === "string" && id.length > 0) ids.push(id);
+  }
+  return ids;
+}
+
+interface SlotLease {
+  leaseId: string;
+  gateway: string;
+  pid: number;
+  acquiredAt: number;
+}
+
+type SlotsOpts = { stateFile?: string };
+
+function slotsFilePath(opts?: SlotsOpts): string {
+  return opts?.stateFile ?? process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE ?? join(stateDir(), "private-gateway-slots.json");
+}
+
+function readSlots(path: string): SlotLease[] {
+  if (!existsSync(path)) return [];
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { leases?: unknown };
+  if (!Array.isArray(parsed.leases)) throw new Error(`private gateway slots are malformed: ${path}`);
+  const leases: SlotLease[] = [];
+  for (const entry of parsed.leases) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      typeof (entry as SlotLease).leaseId === "string" &&
+      (entry as SlotLease).leaseId.length > 0 &&
+      typeof (entry as SlotLease).gateway === "string" &&
+      Number.isInteger((entry as SlotLease).pid)
+    ) {
+      leases.push({
+        leaseId: (entry as SlotLease).leaseId,
+        gateway: (entry as SlotLease).gateway,
+        pid: (entry as SlotLease).pid,
+        acquiredAt: typeof (entry as SlotLease).acquiredAt === "number" ? (entry as SlotLease).acquiredAt : 0,
+      });
+    }
+  }
+  return leases;
+}
+
+function writeSlots(path: string, leases: SlotLease[]): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = `${path}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(temp, `${JSON.stringify({ version: 1, leases }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  renameSync(temp, path);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    return true;
+  }
+}
+
+function pruneAndRead(path: string): SlotLease[] {
+  const leases = readSlots(path);
+  const kept = leases.filter((lease) => isPidAlive(lease.pid));
+  if (kept.length !== leases.length) writeSlots(path, kept);
+  return kept;
+}
+
+/** Drop leases whose owning PID is dead, persist the result, and return the count pruned. */
+export function pruneStaleSlots(opts?: SlotsOpts): number {
+  const path = slotsFilePath(opts);
+  return withStateLock(() => {
+    const leases = readSlots(path);
+    const pruned = leases.filter((lease) => !isPidAlive(lease.pid)).length;
+    const kept = leases.filter((lease) => isPidAlive(lease.pid));
+    if (pruned > 0) writeSlots(path, kept);
+    return pruned;
+  }, path);
+}
+
+/** Number of live leases active for `gatewayName` (after pruning dead PIDs). */
+export function activePrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts): number {
+  const path = slotsFilePath(opts);
+  return withStateLock(() => {
+    const leases = pruneAndRead(path);
+    return leases.filter((lease) => lease.gateway === gatewayName).length;
+  }, path);
+}
+
+/** Acquire a lease on `gatewayName`, or refuse when the gateway is at capacity. */
+export function acquirePrivateGatewaySlot(
+  gatewayName: string,
+  config: PrivateGatewayConfig,
+  opts?: SlotsOpts,
+): AcquireSlotResult {
+  const path = slotsFilePath(opts);
+  return withStateLock(() => {
+    const leases = pruneAndRead(path);
+    const active = leases.filter((lease) => lease.gateway === gatewayName).length;
+    if (active >= config.maxConcurrent) {
+      return {
+        ok: false as const,
+        code: "private_gateway_concurrency_full" as const,
+        reason: `private gateway "${gatewayName}" is at capacity (${active} of ${config.maxConcurrent} slots active)`,
+        active,
+        maxConcurrent: config.maxConcurrent,
+      };
+    }
+    const lease: SlotLease = {
+      leaseId: `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`,
+      gateway: gatewayName,
+      pid: process.pid,
+      acquiredAt: Math.floor(Date.now() / 1000),
+    };
+    leases.push(lease);
+    writeSlots(path, leases);
+    return {
+      ok: true as const,
+      leaseId: lease.leaseId,
+      active: active + 1,
+      maxConcurrent: config.maxConcurrent,
+    };
+  }, path);
+}
+
+/** Release a lease by id. Returns true when the lease was found and removed. */
+export function releasePrivateGatewaySlot(leaseId: string, opts?: SlotsOpts): boolean {
+  const path = slotsFilePath(opts);
+  return withStateLock(() => {
+    const leases = pruneAndRead(path);
+    const index = leases.findIndex((lease) => lease.leaseId === leaseId);
+    if (index === -1) return false;
+    leases.splice(index, 1);
+    writeSlots(path, leases);
+    return true;
+  }, path);
+}
+
+/**
+ * Check every referenced private gateway with one fetch pass and record the
+ * verdict per gateway: `null` means ready, a string is a redacted refusal.
+ * Returns an empty map immediately when no candidate references one.
+ */
+export async function preparePrivateGateways(
+  policy: Policy,
+  candidates: Array<string | Candidate>,
+  opts?: { fetchImpl?: typeof fetch },
+): Promise<Map<string, string | null>> {
+  const verdicts = new Map<string, string | null>();
+  const keys: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "object" || candidate === null) continue;
+    const name = (candidate as Candidate).privateGateway;
+    if (typeof name !== "string" || name.length === 0) continue;
+    if (keys.includes(name)) continue;
+    keys.push(name);
+  }
+  if (keys.length === 0) return verdicts;
+
+  for (const key of keys) {
+    const config = policy.privateGateways?.[key];
+    if (!config) {
+      verdicts.set(key, "private_gateway_credential_invalid");
+      continue;
+    }
+    const result = await verifyPrivateGatewayModel(config, opts?.fetchImpl);
+    if (!result.ok) {
+      verdicts.set(key, result.code);
+      continue;
+    }
+    const active = activePrivateGatewaySlots(key);
+    if (active >= config.maxConcurrent) {
+      verdicts.set(key, "private_gateway_concurrency_full");
+      continue;
+    }
+    verdicts.set(key, null);
+  }
+  return verdicts;
+}
+
+/**
+ * Build the OpenCode launch spec for a private gateway. Zero secret literals
+ * and no filesystem paths live in the config or env; the API key rides an
+ * env-file reference inside the launch, and cwd/worktreePath surface as
+ * top-level spec fields only.
+ */
+export function buildPrivateGatewayLaunchSpec(
+  gatewayName: string,
+  config: PrivateGatewayConfig,
+  opts: PrivateGatewayLaunchOptions,
+): PrivateGatewayLaunchSpec {
+  return {
+    config: {
+      enabled_providers: [gatewayName],
+      model: `${gatewayName}/${config.alias}`,
+      small_model: `${gatewayName}/${config.alias}`,
+      permission: {
+        execute: "deny",
+        webfetch: "deny",
+        websearch: "deny",
+        codesearch: "deny",
+        external_directory: "deny",
+      },
+      mcp: {},
+      provider: {
+        [gatewayName]: {
+          options: {
+            baseURL: `http://127.0.0.1:${opts.proxyPort}/v1`,
+            apiKey: `{file:${opts.nonceFilePath}}`,
+          },
+        },
+      },
+    },
+    env: {
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      OPENCODE_DISABLE_TELEMETRY: "1",
+      OPENCODE_DISABLE_LSP: "1",
+    },
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.worktreePath ? { worktreePath: opts.worktreePath } : {}),
+  };
+}

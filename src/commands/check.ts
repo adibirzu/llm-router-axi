@@ -6,6 +6,7 @@ import { AxiError } from "axi-sdk-js";
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { capacityVerdict, localSlotRefusal } from "../capacity.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
+import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
 import { selectProfiles, type CandidateEvaluation, type EngineProfile } from "../selector.js";
@@ -100,11 +101,17 @@ export async function checkCommand(args: string[]): Promise<string> {
   };
 
   const localRefusal = localSlotRefusal(read.policy, quota, profiles);
+  const privateGatewayRefusals = await preparePrivateGateways(read.policy, chain);
+  const privateGatewayRefusalFor = (profile: EngineProfile) =>
+    profile.privateGateway
+      ? (privateGatewayRefusals.get(profile.privateGateway) ?? null)
+      : null;
   const evaluated = withStateLock(() => {
     const state = loadState();
     const requested = selectProfiles({
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
       localRefusal,
+      privateGatewayRefusalFor,
     });
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
     // selector learned; do not rotate least-recent-use state merely by probing.
@@ -120,6 +127,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           home: homeDir(),
           ranks: alternatives.map((_, index) => index),
           localRefusal,
+          privateGatewayRefusalFor,
         })
       : undefined;
     saveState({ ...gatedState, cooldowns: next?.state.cooldowns ?? gatedState.cooldowns });
@@ -135,9 +143,19 @@ export async function checkCommand(args: string[]): Promise<string> {
   const nextIndex = capacity.ok && evaluated.next?.selected
     ? profiles.slice(1).indexOf(evaluated.next.selected)
     : -1;
-  const next = nextIndex >= 0
+  let next = nextIndex >= 0
     ? launchCandidate(read.policy, chain[nextIndex + 1] as Candidate, profiles[nextIndex + 1] as EngineProfile)
     : null;
+  // A noFallback private gateway owns the override outright: when the
+  // requested candidate is refused, there is no `next` to point at.
+  const chain0Gateway = chain[0]?.privateGateway;
+  if (
+    chain0Gateway !== undefined &&
+    read.policy.privateGateways?.[chain0Gateway]?.noFallback === true &&
+    !requestedEvaluation.eligible
+  ) {
+    next = null;
+  }
   const forced = booleans.has("--force-override");
   const payload: CheckPayload = {
     allowed: eligible || forced,

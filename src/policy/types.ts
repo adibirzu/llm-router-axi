@@ -22,6 +22,32 @@ export type Difficulty = "easy" | "medium" | "hard";
  */
 export type Seat = "router" | "lead" | "worker" | "critic" | "scribe" | "grader";
 
+/**
+ * A private gateway: a loopback OpenCode provider backed by an on-box LLM.
+ * The candidate names it via `privateGateway`; the config below says how the
+ * credentials file is read, which variable names carry the base URL and
+ * API key, how many concurrent launches may ride it, whether it opts out of
+ * fallback routing, and when the /models check should time out.
+ */
+export interface PrivateGatewayConfig {
+  /** Exact model id served by the gateway (must match the candidate's model). */
+  alias: string;
+  /** Path (or `~/`-rooted path) of the 0600 env file holding the credentials. */
+  envFile: string;
+  /** Variable name inside the env file carrying the base URL. */
+  baseUrlVar: string;
+  /** Variable name inside the env file carrying the API key. */
+  apiKeyVar: string;
+  /** Mode the env file must carry; only "0600" is meaningful. */
+  requireMode?: "0600";
+  /** Maximum concurrent leases the gateway may hold at once. */
+  maxConcurrent: number;
+  /** When true, the route refuses instead of falling back to another lane. */
+  noFallback: boolean;
+  /** Timeout (ms) for the /models availability check (default 3000). */
+  timeoutMs?: number;
+}
+
 export interface Candidate {
   harness: Harness;
   provider: string;
@@ -29,6 +55,8 @@ export interface Candidate {
   pool?: string;
   effort?: Effort;
   needs?: string[];
+  /** Name of a `privateGateways` entry this candidate routes through. */
+  privateGateway?: string;
 }
 
 export interface DifficultyLane {
@@ -199,6 +227,12 @@ export interface Policy {
    */
   jev?: JevSettings;
   kinds: Record<Kind, KindLanes>;
+  /**
+   * Optional private gateways, keyed by name. Absent means no candidate may
+   * reference one; a candidate whose `privateGateway` names an absent entry
+   * fails validation.
+   */
+  privateGateways?: Record<string, PrivateGatewayConfig>;
   /**
    * The in-run step-down chains. Optional so an existing policy file written
    * before P2b keeps validating; the bundled default always declares them.

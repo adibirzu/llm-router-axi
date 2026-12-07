@@ -104,6 +104,12 @@ type RouteLaneParams = LaneTarget & {
   state: EngineState;
   now: number;
   home: string;
+  /**
+   * Per-gateway verdicts for the candidates in this lane (`null` = ready,
+   * a string = refused). A candidate without a `privateGateway` never reads
+   * it. Absent means no private-gateway candidate is expected.
+   */
+  privateGatewayRefusals?: ReadonlyMap<string, string | null>;
 };
 
 function targetLane(policy: Policy, target: LaneTarget): SeatLane {
@@ -255,6 +261,10 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         state,
         home,
         localRefusal: llamaSlotRefusal(policy.capacity, gauges),
+        privateGatewayRefusalFor: (profile) =>
+          profile.privateGateway
+            ? (params.privateGatewayRefusals?.get(profile.privateGateway) ?? null)
+            : null,
       })
     : {
         ok: false,
@@ -275,6 +285,28 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     routes: routed,
     evaluations: [...refused, ...report.evaluations],
   };
+  // A noFallback private gateway is a route-only binding: a fallback on the
+  // same lane refuses the route outright rather than quietly rerouting to a
+  // different provider. The primary (chain-leading) candidate owns the
+  // refusal when the gateway is refused.
+  const primary = routed[0];
+  const primaryGateway = primary?.candidate.privateGateway;
+  if (
+    primary !== undefined &&
+    primaryGateway !== undefined &&
+    policy.privateGateways?.[primaryGateway]?.noFallback === true &&
+    report.selected !== primary.profile
+  ) {
+    const eval0 = result.evaluations.find((item) => item.profile === primary.profile);
+    result.report = {
+      ...report,
+      ok: false,
+      selected: undefined,
+      exitCode: 3,
+      reason: eval0?.detail ?? report.reason,
+    };
+    return result;
+  }
   if (!report.ok || !report.selected) {
     return result;
   }
@@ -311,16 +343,24 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     },
   };
 
-  const selectedIdentity = profileIdentity(report.selected);
-  for (let index = 0; index < routed.length; index++) {
-    if (index === selectedIndex) continue;
-    const route = routed[index];
-    if (!route) continue;
-    if (profileIdentity(route.profile) === selectedIdentity) continue;
-    const evaluation = byProfile.get(route.profile);
-    if (!evaluation?.eligible) continue;
-    decision.fallbacks.push(describe(route));
-    if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
+  const selectedGateway = selectedRoute.candidate.privateGateway;
+  const selectedNoFallback =
+    selectedGateway !== undefined &&
+    policy.privateGateways?.[selectedGateway]?.noFallback === true;
+  // A noFallback private gateway owns the route outright: it never reports
+  // fallback candidates, even when siblings are eligible.
+  if (!selectedNoFallback) {
+    const selectedIdentity = profileIdentity(report.selected);
+    for (let index = 0; index < routed.length; index++) {
+      if (index === selectedIndex) continue;
+      const route = routed[index];
+      if (!route) continue;
+      if (profileIdentity(route.profile) === selectedIdentity) continue;
+      const evaluation = byProfile.get(route.profile);
+      if (!evaluation?.eligible) continue;
+      decision.fallbacks.push(describe(route));
+      if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
+    }
   }
 
   result.decision = decision;
