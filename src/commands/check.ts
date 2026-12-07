@@ -126,7 +126,15 @@ export async function checkCommand(args: string[]): Promise<string> {
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
     // selector learned; do not rotate least-recent-use state merely by probing.
     const gatedState = { ...state, cooldowns: requested.state.cooldowns };
-    const alternatives = profiles.slice(1);
+    // The same tail partition `route` applies: an opted-in unknown-quota
+    // candidate is considered only after every alternative with a real quota
+    // percentage, so `next` never suggests the lane ahead of metered headroom.
+    // The partition keeps the profile objects themselves, so the caller's
+    // index lookup into `profiles` still resolves.
+    const alternatives = [
+      ...profiles.slice(1).filter((_, index) => chain[index + 1]?.unknownQuota?.allow !== true),
+      ...profiles.slice(1).filter((_, index) => chain[index + 1]?.unknownQuota?.allow === true),
+    ];
     const next = alternatives.length > 0
       ? selectProfiles({
           profiles: alternatives,

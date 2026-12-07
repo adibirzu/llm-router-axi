@@ -340,6 +340,59 @@ describe("unknown-quota lane routing", () => {
     expect(result.output).toContain("paid cost");
   });
 
+  it("refuses a window reporting percentUsed 100 even without percentRemaining", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const used = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [{ id: "all", percentUsed: 100 }],
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([used])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses when the provider row reports credits.remaining 0", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const noCredits = { ...UNKNOWN_MISTRAL, credits: { remaining: 0 } } as Json;
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([noCredits])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses when quotaSemantics.status is known even with no scopes", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const known = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [],
+      quotaSemantics: { status: "known", effectiveAvailability: [] },
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([known])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses an unknown-semantics scope that still carries a numeric effectivePercentRemaining", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const scoped = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [],
+      quotaSemantics: {
+        status: "unknown",
+        effectiveAvailability: [{ scope: "all_models", status: "unknown", effectivePercentRemaining: 0 }],
+      },
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([scoped])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
   it("refuses when provider telemetry is missing", async () => {
     sandbox.writePolicy(vibePolicy());
     useMachine([]);

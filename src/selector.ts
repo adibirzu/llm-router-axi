@@ -40,6 +40,7 @@ export interface EngineSettings {
 interface QuotaWindow {
   id?: string;
   percentRemaining?: number;
+  percentUsed?: number;
   resetsAt?: string | null;
 }
 
@@ -58,6 +59,7 @@ interface UsagePool {
   provider?: string;
   windowIds: string[];
   percentRemaining?: number;
+  percentUsed?: number;
   models?: string[];
   modelCount?: number;
 }
@@ -68,7 +70,9 @@ export interface QuotaProvider {
   windows?: QuotaWindow[];
   pools?: UsagePool[];
   state?: { status?: string; stale?: boolean; error?: string };
-  quotaSemantics?: { effectiveAvailability?: EffectiveAvailability[] };
+  /** Real usage-axi provider field: a numeric remaining balance is quota data. */
+  credits?: { remaining?: number };
+  quotaSemantics?: { status?: string; effectiveAvailability?: EffectiveAvailability[] };
 }
 
 export interface QuotaTelemetry {
@@ -337,20 +341,28 @@ function numericField(value: unknown): number | null {
 
 /**
  * True when the provider telemetry carries any quota figure at all: a
- * numeric `percentRemaining` on any window or pool (whatever its value —
- * overdrawn, exhausted, and negative all count as real data), or a
- * `known` effective-availability scope. Only when none of those are present
- * is the telemetry positive evidence of an unknown quota.
+ * numeric `percentRemaining` or `percentUsed` on any window or pool
+ * (whatever its value — overdrawn, exhausted, and negative all count as
+ * real data), a numeric `credits.remaining` on the provider row or a window,
+ * a `known` quota-semantics status (top level or any scope), or a numeric
+ * `effectivePercentRemaining` on any availability scope. Only when none of
+ * those are present is the telemetry positive evidence of an unknown quota.
  */
 function providerCarriesQuotaData(provider: QuotaProvider): boolean {
+  if (numericField(provider.credits?.remaining) !== null) return true;
   for (const window of provider.windows ?? []) {
     if (numericField(window?.percentRemaining) !== null) return true;
+    if (numericField(window?.percentUsed) !== null) return true;
   }
   for (const pool of provider.pools ?? []) {
     if (numericField(pool?.percentRemaining) !== null) return true;
+    if (numericField(pool?.percentUsed) !== null) return true;
   }
-  for (const availability of provider.quotaSemantics?.effectiveAvailability ?? []) {
+  const semantics = provider.quotaSemantics;
+  if (semantics?.status === "known") return true;
+  for (const availability of semantics?.effectiveAvailability ?? []) {
     if (availability?.status === "known") return true;
+    if (numericField(availability?.effectivePercentRemaining) !== null) return true;
   }
   return false;
 }
@@ -379,8 +391,9 @@ function providerPaidCost(provider: QuotaProvider): number | null {
 /**
  * The unknown-quota override: only when the normal pricing refused the
  * candidate, the candidate opted in, and the provider telemetry carries no
- * quota figure at all (no numeric window or pool percentage, semantics not
- * `known`) — overdrawn, exhausted, or negative figures refuse. A real quota
+ * quota figure at all (no numeric `percentRemaining`/`percentUsed`/
+ * `credits.remaining`, no `known` semantics and no figured scope) —
+ * overdrawn, exhausted, or negative figures refuse. A real quota
  * window keeps the normal verdict. The admission itself is refused on a paid
  * cost above 0, an unreadable worker count, or `maxConcurrent` or more
  * workers of the harness already running (the cap counts the worker being

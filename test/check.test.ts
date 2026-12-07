@@ -317,4 +317,35 @@ describe("check override gate on the unknown-quota lane", () => {
       process.env.LLM_ROUTER_MACHINE_JSON = savedMachine;
     }
   });
+
+  it("never suggests the lane as next ahead of a candidate with real quota headroom", async () => {
+    // Group order puts the lane before claude; the lane must still lose.
+    const policy = JSON.parse(JSON.stringify(readDefaultPolicy())) as Policy;
+    policy.candidateGroups.workers = [
+      { harness: "codex", provider: "codex", model: "gpt-5.6" },
+      {
+        harness: "mistral-vibe", provider: "mistral", model: "mistral-large-4-0",
+        worktreeOnly: true, approvalPolicy: "auto-approve",
+        unknownQuota: { allow: true, maxConcurrent: 2 },
+      },
+      { harness: "claude", provider: "claude" },
+    ] as Policy["candidateGroups"][string];
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), "policy.json"), JSON.stringify(policy));
+    const savedMachine = process.env.LLM_ROUTER_MACHINE_JSON;
+    process.env.LLM_ROUTER_MACHINE_JSON = machineWithRoots([]);
+    try {
+      const usage = usageFile([provider("codex", 0), UNKNOWN_MISTRAL, provider("claude", 90)]);
+      const result = await run([
+        "check", "--harness", "codex", "--model", "gpt-5.6",
+        "--usage-json", usage, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(1);
+      const payload = JSON.parse(result.output);
+      expect(payload.allowed).toBe(false);
+      expect(payload.next).toMatchObject({ harness: "claude", provider: "claude" });
+    } finally {
+      process.env.LLM_ROUTER_MACHINE_JSON = savedMachine;
+    }
+  });
 });

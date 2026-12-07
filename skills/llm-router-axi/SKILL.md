@@ -99,11 +99,12 @@ carries no quota figure at all (no numeric window or pool percentage,
 semantics not `known`) it is admitted at cost 0, always ranked after every
 candidate with a real quota percentage (never through `preferExpiring`), and
 refused when `maxConcurrent` or more workers of its harness are already
-running (the cap counts the worker being started), when the worker count is
-unreadable, when the telemetry is missing or stale, or when it exposes a paid
-cost above 0. The default is off. A pick admitted that way — and only such a
-pick — adds `unknownQuota{maxConcurrent,runningWorkers}` to the decision and
-`--json`, and `--unknown-quota` to `--flags`.
+running (the cap counts the worker being started and is best-effort, not a
+hard reservation), when the worker count is unreadable, when the telemetry is
+missing or stale, or when it exposes a paid cost above 0. The default is off.
+A pick admitted that way — and only such a pick — adds
+`unknownQuota{maxConcurrent,runningWorkers}` to the decision and `--json`,
+and `--unknown-quota` to `--flags`.
 `--json` emits the same decision as JSON;
 `--flags` prints exactly `--harness X --model Y --effort Z` for fm-spawn; a pick
 declaring `worktreeOnly` or `approvalPolicy` appends `--worktree-only` and

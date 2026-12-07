@@ -329,9 +329,12 @@ export function readFleet(
   argvSnapshot: string | null,
   excludePids: ReadonlySet<number> = new Set(),
 ): FleetReading {
-  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
+  // Either snapshot missing makes the reading unreadable: without the argv
+  // snapshot, interpreter-hosted workers (node/python running an agent) are
+  // silently missed and the count would be a non-null undercount.
+  if (!commSnapshot || !argvSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
   const argv = new Map<number, string>();
-  for (const line of (argvSnapshot ?? "").split("\n")) {
+  for (const line of argvSnapshot.split("\n")) {
     const parsed = argvFrom(line);
     if (parsed) argv.set(parsed.pid, parsed.args);
   }

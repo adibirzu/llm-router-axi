@@ -112,12 +112,19 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     }
   });
 
-  it("returns a null root list (never an empty one) when the comm snapshot is unreadable", () => {
-    for (const [comm, argv] of [[null, null], [null, "100 vibe"], ["", ""]] as const) {
-      const fleet = readFleet(comm, argv);
-      expect(fleet.agents).toBeNull();
+  it("returns a null root list (never an empty one) when either snapshot is unreadable", () => {
+    const comm = "  100     1    4096 vibe";
+    for (const [commSnap, argvSnap] of [
+      [null, null],
+      [null, "100 vibe"],
+      ["", ""],
+      [comm, null], // comm ps ok but argv ps failed: interpreter-hosted workers would be missed
+      [comm, ""],
+    ] as const) {
+      const fleet = readFleet(commSnap, argvSnap);
+      expect(fleet.agents, `comm=${JSON.stringify(commSnap)} argv=${JSON.stringify(argvSnap)}`).toBeNull();
       // null, not []: a caller counting roots must fail closed on an
-      // unreadable snapshot instead of reading an empty list as zero.
+      // unreadable snapshot instead of reading a partial list as a count.
       expect(fleet.roots).toBeNull();
     }
   });

@@ -841,9 +841,10 @@ implement it; `src/usage.ts` owns provider identity and pool pricing, and
    always ranked last — after every candidate that has a real quota percentage —
    and never re-sorted by `preferExpiring`. It is admitted **at cost 0** only
    when the provider telemetry is fresh and carries no quota figure at all:
-   no numeric `percentRemaining` on any window or pool (overdrawn, exhausted,
-   and negative values all count as real data and refuse) and no `known`
-   effective-availability scope. A real quota window prices it through the
+   no numeric `percentRemaining`, `percentUsed`, or `credits.remaining` on any
+   window, pool, or the provider row (overdrawn, exhausted, and negative
+   values all count as real data and refuse), and no `known` semantics status
+   or figured availability scope. A real quota window prices it through the
    normal path. It is refused with a clear reason when `maxConcurrent` or more
    workers of its harness are already running (the machine invocation-root
    count for that harness; the cap counts the worker being started, so
