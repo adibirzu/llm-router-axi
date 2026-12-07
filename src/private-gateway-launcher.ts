@@ -20,6 +20,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -29,7 +30,7 @@ import {
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import {
@@ -78,6 +79,7 @@ export interface BuildSeatbeltProfileOptions {
   cwd: string;
   allowRw?: string[];
   proxyPort?: number;
+  secretDirs?: string[];
 }
 
 export interface LaunchPrivateGatewayOptions {
@@ -130,12 +132,47 @@ function expandPaths(p: string): string[] {
 }
 
 /**
+ * Collect the home roots that must never leak into the child: `homedir()`
+ * plus the account home via `userInfo()` (when readable). Deduplicated while
+ * preserving insertion order. Never hardcodes an absolute home path.
+ */
+function resolveHomeRoots(): string[] {
+  const roots = new Set<string>();
+  roots.add(homedir());
+  try {
+    const accountHome = userInfo().homedir;
+    if (typeof accountHome === "string" && accountHome.length > 0) {
+      roots.add(accountHome);
+    }
+  } catch {
+    // Account lookup unavailable — homedir() alone still applies.
+  }
+  return [...roots];
+}
+
+/**
+ * Resolve the default opencode executable: `~/.opencode/bin/opencode` under
+ * `homedir()`, else under the account home from `userInfo()`, else the
+ * homedir() path as a last resort.
+ */
+function resolveDefaultOpencodeBin(): string {
+  for (const root of resolveHomeRoots()) {
+    const candidate = join(root, ".opencode", "bin", "opencode");
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      // Treat unreadable candidates as absent.
+    }
+  }
+  return join(homedir(), ".opencode", "bin", "opencode");
+}
+
+/**
  * Build the Seatbelt profile applied to the child under macOS Seatbelt.
  * Never hardcodes an absolute home path — everything derives from
  * `homedir()` at call time.
  */
 export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string {
-  const home = homedir();
   const proxyPort = opts.proxyPort === undefined ? "*" : String(opts.proxyPort);
   const lines: string[] = [
     "(version 1)",
@@ -145,6 +182,11 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     "(allow network-outbound (remote unix-socket))",
     `(allow network-outbound (remote ip "localhost:${proxyPort}"))`,
   ];
+
+  // Home roots that must never leak into the child: homedir() plus the
+  // account home from userInfo(). Each root is expanded with realpath rules.
+  const roots = resolveHomeRoots();
+  const expandedRoots = roots.flatMap((r) => expandPaths(r));
 
   // Read-deny every home subpath that must never leak into the child.
   const homeSubpaths: string[][] = [
@@ -161,22 +203,26 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     ["orca", "workspaces"],
     ["dev"],
   ];
-  for (const parts of homeSubpaths) {
-    lines.push(`(deny file-read* (subpath "${escapeSbplPath(join(home, ...parts))}"))`);
+  for (const root of expandedRoots) {
+    for (const parts of homeSubpaths) {
+      lines.push(`(deny file-read* (subpath "${escapeSbplPath(join(root, ...parts))}"))`);
+    }
   }
 
-  // Broad write-deny on the home tree.
-  lines.push(`(deny file-write* (subpath "${escapeSbplPath(home)}"))`);
-  lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(home, "orca", "workspaces"))}"))`);
-  lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(home, "dev"))}"))`);
+  // Broad write-deny on the home tree (expanded roots).
+  for (const root of expandedRoots) {
+    lines.push(`(deny file-write* (subpath "${escapeSbplPath(root)}"))`);
+    lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(root, "orca", "workspaces"))}"))`);
+    lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(root, "dev"))}"))`);
+  }
 
   // Allowed paths and their read-metadata ancestor chain.
   const allowPaths = [opts.tmpDir, opts.cwd, ...(opts.allowRw ?? [])];
-  const homePrefix = home.endsWith("/") ? home : `${home}/`;
+  const rootPrefixes = expandedRoots.map((r) => (r.endsWith("/") ? r : `${r}/`));
   const metadataAncestors = new Set<string>();
   for (const p of allowPaths) {
     let current = dirname(resolve(p));
-    while (current.startsWith(homePrefix)) {
+    while (rootPrefixes.some((prefix) => current.startsWith(prefix))) {
       if (!metadataAncestors.has(current)) {
         metadataAncestors.add(current);
         lines.push(`(allow file-read-metadata (literal "${escapeSbplPath(current)}"))`);
@@ -195,6 +241,16 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   if (opts.opencodeBin) {
     for (const path of expandPaths(opts.opencodeBin)) {
       lines.push(`(allow file-read* (literal "${escapeSbplPath(path)}"))`);
+    }
+  }
+
+  // Final hard deny for explicit secret dirs. Emitting these last is load-bearing:
+  // Seatbelt last-match-wins, so an ancestor tmpDir/cwd/allowRw allow rule cannot
+  // be turned into a bypass for these paths.
+  for (const secretDir of opts.secretDirs ?? []) {
+    for (const p of expandPaths(secretDir)) {
+      lines.push(`(deny file-read* (subpath "${escapeSbplPath(p)}"))`);
+      lines.push(`(deny file-write* (subpath "${escapeSbplPath(p)}"))`);
     }
   }
 
@@ -654,7 +710,13 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     // Step F — launch.
     const providerId = opts.provider ?? opts.gatewayName;
     const cwd = resolve(opts.cwd ?? process.cwd());
-    const opencodeBin = opts.opencodeBin ?? process.env.LLM_ROUTER_OPENCODE_BIN ?? join(homedir(), ".opencode", "bin", "opencode");
+    const opencodeBin = opts.opencodeBin ?? process.env.LLM_ROUTER_OPENCODE_BIN ?? resolveDefaultOpencodeBin();
+
+    // Resolve the credential env file's directory as an explicit secret dir
+    // that must never be readable/writable by the child.
+    const rawEnvFile = config.envFile;
+    const expandedEnvFile = rawEnvFile.startsWith("~/") ? join(homedir(), rawEnvFile.slice(2)) : rawEnvFile;
+    const secretDir = dirname(resolve(expandedEnvFile));
 
     const spec = buildPrivateGatewayLaunchSpec(providerId, config, {
       proxyPort: resolvedPort,
@@ -730,6 +792,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       cwd,
       allowRw: opts.allowRw,
       proxyPort: resolvedPort,
+      secretDirs: [secretDir],
     });
 
     proxyCtx.peerCheck = opts.resolvePeerPid ?? defaultResolvePeerPid(opencodeBin);
