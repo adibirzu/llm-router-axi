@@ -120,10 +120,11 @@ from the router in P3:
 `route chain --harness H [--model M]` reproduces the fork script's walk: the
 entry after the recorded model, a model outside its chain steps to the chain
 head, a walked-out cyclic lane wraps to its head, else the next
-`fallbackLanes` harness, else `exhausted`. A lane move onto a harness that
-could never launch (an unpinned `mistral-vibe`, a model-less `local`) is
-reported as `exhausted` with the identity refusal as the reason, never as a
-move with an empty `to_model`. `fm-model-fallback.sh` keeps its
+`fallbackLanes` harness, else `exhausted`. A successor lane that could never
+launch (an unpinned `mistral-vibe`, a model-less `local`) is skipped, never
+reported as a move with an empty `to_model`; the walk continues to the next
+launchable lane and only then reports `exhausted`, with the last identity
+refusal as the reason. `fm-model-fallback.sh` keeps its
 evidence classification and cursor; only the chain walk moves here.
 
 ### 2.1 Candidate groups
@@ -142,8 +143,9 @@ A candidate declares the identity the router needs to price and spawn it:
   with `provider mistral is metered only on the mistral-vibe harness` — and
   requires an explicit `model` pin: `policy validate`, `route`, and `select`
   refuse an unpinned lane with `native harness mistral-vibe requires an
-  explicit model pin` (the pin check proves a model is declared; observing
-  which model actually ran is launcher-side).
+  explicit model pin`. The pin check proves a model is declared and non-empty;
+  no launcher-side guard yet verifies which model actually ran (an open
+  fm-spawn follow-up, not implemented here).
 - `worktreeOnly: true` restricts the candidate to isolated (Orca worktree)
   working directories, and `approvalPolicy` names the approval mode the launch
   may use (`ask`, `accept-edits`, `smart-approve`, `auto-approve`).
@@ -170,7 +172,9 @@ Groups keep the doctrine declared once. `workers` is the ordered
 Claude/Codex pair, and `reviewers-escalated` adds Claude/Codex so a `hard` review
 can escalate one level up. The `workers` tail ends with the `mistral-vibe` lane
 pinned to `mistral-large-4-0` (worktree-only auto-approve), so a fresh install
-routes to Vibe only behind every other worker. A lane may also inline a
+routes to Vibe only behind every other worker: because it declares
+`worktreeOnly`, `spendPriority.preferExpiring` never re-sorts it ahead of the
+general workers, whatever the quota reset times are. A lane may also inline a
 candidate object.
 
 ### 2.2 Lanes
@@ -269,8 +273,11 @@ is local. The rule is positive, not a list of known cloud routes, and
   `provider local cannot run a metered model (<family> family)`. The open-weight
   Mistral and GLM lines (`ministral`, `devstral`, `mixtral`, `zai-glm-*`) are
   self-hostable, so `ollama/ministral-3:14b` or `vllm/mixtral-8x7b` stay
-  admissible. One table serves both jobs, so a name cannot be a cloud model
-  when a critic is chosen and a free one when a local candidate is admitted.
+  admissible — but the API-only lines (`mistral-large`, `mistral-medium`,
+  `mistral-small`) have no open weights to self-serve and are refused with
+  `provider local cannot run a metered model (<line> is API-only)`. One table
+  serves both jobs, so a name cannot be a cloud model when a critic is chosen
+  and a free one when a local candidate is admitted.
 
 Plain aliases such as `adi-qwen3.8-flash-next` or `gemma4` pass. Without the
 rule a Go model declared as local would route as free with the Go quota at
@@ -480,7 +487,9 @@ decision:
 
 - `--json` emits the same object as JSON.
 - `--flags` prints exactly `--harness X --model Y --effort Z` for `fm-spawn`
-  (an unset axis is omitted; nothing else is printed).
+  (an unset axis is omitted). A pick declaring `worktreeOnly`/`approvalPolicy`
+  appends `--worktree-only` and `--approval-policy <mode>` after them, so a
+  `--flags` consumer sees the restriction.
 - `reason` and every fallback reuse the selector's diagnostic vocabulary (§5).
 - A kind route with none of the seat flags prints exactly the fields above.
   A seat or `--exclude-family` route adds `seat`, `families` (the picked

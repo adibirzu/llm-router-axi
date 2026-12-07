@@ -94,7 +94,9 @@ fallbacks[], capacity{ok,measured}`. A candidate declaring `worktreeOnly` or
 `approvalPolicy` adds those fields to the decision and to `--json`, so the
 launcher can enforce the worktree-only restriction and the approval mode.
 `--json` emits the same decision as JSON;
-`--flags` prints exactly `--harness X --model Y --effort Z` for fm-spawn.
+`--flags` prints exactly `--harness X --model Y --effort Z` for fm-spawn; a pick
+declaring `worktreeOnly` or `approvalPolicy` appends `--worktree-only` and
+`--approval-policy <mode>` after them.
 `explain` lists each candidate with its 1-based chain `rank`; a lane skipped
 by a 429-derived cooldown carries `cooldown: "429 at <iso>"` beside its
 cooldown reason.

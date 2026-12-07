@@ -250,6 +250,49 @@ describe("mistral-vibe route", () => {
     expect(toonResult.output).toContain("approvalPolicy: auto-approve");
   });
 
+  it("never picks the worktree-only vibe lane first under preferExpiring, even with the earliest reset", async () => {
+    // The seed sets spendPriority.preferExpiring: true and the vibe tail is
+    // worktree-only; a sooner mistral reset must not re-sort it ahead of the
+    // general workers.
+    sandbox.writePolicy(cloneDefaultPolicy());
+    const usageFile = sandbox.writeJson("usage.json", usage([
+      {
+        provider: "opencode-go",
+        state: { status: "fresh", stale: false },
+        windows: [
+          { id: "rolling", percentRemaining: 80, resetsAt: "2026-01-08T00:00:00Z" },
+          { id: "weekly", percentRemaining: 80, resetsAt: "2026-01-08T00:00:00Z" },
+        ],
+      },
+      {
+        provider: "mistral",
+        state: { status: "fresh", stale: false },
+        windows: [{ id: "all", percentRemaining: 80, resetsAt: "2026-01-01T01:00:00Z" }],
+      },
+    ]));
+    const result = await run([
+      "route", "--kind", "ship", "--difficulty", "medium",
+      "--usage-json", usageFile, "--now", NOW, "--json",
+    ]);
+    expect(result.exitCode).toBe(0);
+    const json = JSON.parse(result.output) as Json;
+    expect(json.harness).toBe("opencode");
+    expect(json.model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+
+  it("--flags carries worktreeOnly and approvalPolicy for the vibe pick", async () => {
+    sandbox.writePolicy(vibePolicy());
+    const result = await run([
+      "route", "--kind", "ship", "--difficulty", "easy",
+      "--usage-json", sandbox.writeJson("usage.json", usage([fresh("mistral", 80)])),
+      "--now", NOW, "--flags",
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(result.output.trim()).toBe(
+      "--harness mistral-vibe --model mistral-large-4-0 --effort high --worktree-only --approval-policy auto-approve",
+    );
+  });
+
   it("omits worktreeOnly and approvalPolicy for candidates that do not declare them", async () => {
     const policy = cloneDefaultPolicy();
     ((policy.kinds as Json).ship as Json).easy = {

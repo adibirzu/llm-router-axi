@@ -83,6 +83,15 @@ describe("in-run step-down chain", () => {
     expect(step.reason).toContain("model pin");
   });
 
+  it("skips an unlaunchable fallback lane and moves on to the next launchable one", () => {
+    const policy = cloneDefault();
+    policy.modelFallbackCycles = [];
+    policy.modelFallback = { claude: ["sonnet"] };
+    policy.fallbackLanes = ["claude", "mistral-vibe", "grok"];
+    const step = planStepDown(policy, "claude", "sonnet");
+    expect(step).toMatchObject({ action: "lane-move", toHarness: "grok", toModel: "" });
+  });
+
   it("lane-moves to mistral-vibe at its pinned chain head when the policy declares one", () => {
     const policy = cloneDefault();
     policy.modelFallbackCycles = [];
