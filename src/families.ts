@@ -12,6 +12,8 @@ export const FAMILY_VALUES = [
   "grok",
   "cursor",
   "opencode",
+  "mistral",
+  "zai",
   "local",
 ] as const;
 
@@ -25,6 +27,8 @@ export const FAMILY_ALIASES: Readonly<Record<Family, readonly string[]>> = {
   grok: ["grok", "xai"],
   cursor: ["cursor"],
   opencode: ["opencode"],
+  mistral: ["mistral"],
+  zai: ["zai"],
   local: ["local", "litellm"],
 };
 
@@ -41,6 +45,13 @@ const MODEL_VENDOR_BY_NAME = byName({
   codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4", "sol", "terra"],
   gemini: ["gemini", "google"],
   grok: ["grok", "xai"],
+  // Mistral's own model lines. `zai` is deliberately absent here: a Vibe run
+  // hosting `zai-glm-*` is GLM hardware, not a Mistral model, and must never
+  // claim mistral exclusivity (or its absence) in cross-family review. The
+  // zai family keys on the `zai` prefix only, so local models whose names
+  // merely contain "glm" (adi-glm53-flash-exl3) stay local.
+  mistral: ["mistral", "devstral", "codestral", "ministral", "pixtral", "mixtral"],
+  zai: ["zai"],
   local: ["local", "litellm"],
 });
 

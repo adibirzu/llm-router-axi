@@ -30,6 +30,7 @@ export const VERIFIED_HARNESSES: ReadonlySet<string> = new Set([
   "agy",
   "cline",
   "copilot",
+  "mistral-vibe",
   LOCAL_PROVIDER,
 ]);
 
@@ -42,6 +43,7 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  "mistral",
   LOCAL_PROVIDER,
 ]);
 
@@ -52,6 +54,7 @@ export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
   ["cursor", "cursor"],
   ["agy", "agy"],
   ["opencode", "opencode"],
+  ["mistral-vibe", "mistral"],
   [LOCAL_PROVIDER, LOCAL_PROVIDER],
 ]);
 
@@ -112,6 +115,12 @@ export function identityRefusal(
 ): string | null {
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
+  }
+  if (harness === "mistral-vibe" && !(model ?? "").trim()) {
+    // The Vibe CLI silently substitutes a fallback model when the pinned one
+    // is unavailable, so an unpinned mistral-vibe lane could run (and bill) a
+    // model the policy never named: fail closed on a missing model pin.
+    return "native harness mistral-vibe requires an explicit model pin";
   }
   return provider === LOCAL_PROVIDER ? localModelRefusal(model) : null;
 }
