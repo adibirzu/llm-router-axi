@@ -173,14 +173,13 @@ function resolveDefaultOpencodeBin(): string {
  * `homedir()` at call time.
  */
 export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string {
-  const proxyPort = opts.proxyPort === undefined ? "*" : String(opts.proxyPort);
   const lines: string[] = [
     "(version 1)",
     "(allow default)",
     "(deny network-outbound)",
     "(allow network-outbound (local unix-socket))",
     "(allow network-outbound (remote unix-socket))",
-    `(allow network-outbound (remote ip "localhost:${proxyPort}"))`,
+    '(allow network-outbound (remote ip "localhost:*"))',
   ];
 
   // Home roots that must never leak into the child: homedir() plus the
