@@ -140,7 +140,8 @@ describe("buildSeatbeltProfile", () => {
     expect(sbpl).toContain("(version 1)");
     expect(sbpl).toContain("(allow default)");
     expect(sbpl).toContain("(deny network-outbound)");
-    expect(sbpl).toContain('(allow network-outbound (remote ip "localhost:49152"))');
+    expect(sbpl).toContain('(allow network-outbound (remote ip "localhost:*"))');
+    expect(sbpl).not.toContain('(remote ip "localhost:49152")');
     expect(sbpl).toContain(`(deny file-read* (subpath "${join(homedir(), ".config", "orca", "secrets")}"))`);
     expect(sbpl).toContain(`(deny file-read* (subpath "${join(homedir(), ".ssh")}"))`);
     expect(sbpl).toContain(`(deny file-write* (subpath "${homedir()}"))`);
