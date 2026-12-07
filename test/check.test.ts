@@ -203,3 +203,118 @@ describe("check override gate", () => {
     });
   });
 });
+
+const UNKNOWN_MISTRAL = {
+  provider: "mistral",
+  state: { status: "fresh", stale: false },
+  windows: [],
+  quotaSemantics: { status: "unknown", effectiveAvailability: [] },
+};
+
+/** The default workers group with the mistral-vibe lane opted into unknownQuota. */
+function writeLaneWorkers(): void {
+  const policy = JSON.parse(JSON.stringify(readDefaultPolicy())) as Policy;
+  const workers = policy.candidateGroups.workers.map((candidate) =>
+    candidate.harness === "mistral-vibe" ? { ...candidate, unknownQuota: { allow: true, maxConcurrent: 2 } } : candidate,
+  );
+  policy.candidateGroups.workers = [
+    { harness: "codex", provider: "codex", model: "gpt-5.6" },
+    ...workers,
+  ] as Policy["candidateGroups"][string];
+  mkdirSync(configDir(), { recursive: true });
+  writeFileSync(join(configDir(), "policy.json"), JSON.stringify(policy));
+}
+
+function machineWithRoots(roots: unknown[]): string {
+  const healthy = JSON.parse(readFileSync(process.env.LLM_ROUTER_MACHINE_JSON as string, "utf8")) as Record<string, unknown>;
+  const path = join(dir, "machine.json");
+  writeFileSync(path, JSON.stringify({ ...healthy, roots }));
+  return path;
+}
+
+describe("check override gate on the unknown-quota lane", () => {
+  it("allows the lane under the same rules as route", async () => {
+    writeLaneWorkers();
+    const savedMachine = process.env.LLM_ROUTER_MACHINE_JSON;
+    process.env.LLM_ROUTER_MACHINE_JSON = machineWithRoots([]);
+    try {
+      const usage = usageFile([UNKNOWN_MISTRAL]);
+      const result = await run([
+        "check", "--harness", "mistral-vibe", "--model", "mistral-large-4-0",
+        "--usage-json", usage, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(0);
+      const payload = JSON.parse(result.output);
+      expect(payload.allowed).toBe(true);
+      expect(payload.forced).toBe(false);
+      expect(String(payload.reason)).toContain("cost 0");
+    } finally {
+      process.env.LLM_ROUTER_MACHINE_JSON = savedMachine;
+    }
+  });
+
+  it("refuses the lane when maxConcurrent workers of the harness are already running", async () => {
+    writeLaneWorkers();
+    const savedMachine = process.env.LLM_ROUTER_MACHINE_JSON;
+    process.env.LLM_ROUTER_MACHINE_JSON = machineWithRoots([
+      { pid: 11, comm: "vibe", match: "vibe", via: "comm" },
+      { pid: 12, comm: "vibe", match: "vibe", via: "comm" },
+    ]);
+    try {
+      const usage = usageFile([UNKNOWN_MISTRAL]);
+      const result = await run([
+        "check", "--harness", "mistral-vibe", "--model", "mistral-large-4-0",
+        "--usage-json", usage, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(1);
+      const payload = JSON.parse(result.output);
+      expect(payload.allowed).toBe(false);
+      expect(String(payload.reason)).toContain("maxConcurrent");
+    } finally {
+      process.env.LLM_ROUTER_MACHINE_JSON = savedMachine;
+    }
+  });
+
+  it("refuses the lane when the worker count is unreadable", async () => {
+    writeLaneWorkers();
+    // A failed ps probe must never count as 0: point the replay seam at
+    // missing files so the root list is unreadable and the lane fails closed.
+    const savedComm = process.env.LLM_ROUTER_MACHINE_PS_COMM;
+    const savedArgv = process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+    process.env.LLM_ROUTER_MACHINE_PS_COMM = join(dir, "missing.comm.ps");
+    process.env.LLM_ROUTER_MACHINE_PS_ARGV = join(dir, "missing.argv.ps");
+    try {
+      const usage = usageFile([UNKNOWN_MISTRAL]);
+      const result = await run([
+        "check", "--harness", "mistral-vibe", "--model", "mistral-large-4-0",
+        "--usage-json", usage, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(1);
+      expect(String(JSON.parse(result.output).reason)).toContain("unreadable");
+    } finally {
+      if (savedComm === undefined) delete process.env.LLM_ROUTER_MACHINE_PS_COMM;
+      else process.env.LLM_ROUTER_MACHINE_PS_COMM = savedComm;
+      if (savedArgv === undefined) delete process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+      else process.env.LLM_ROUTER_MACHINE_PS_ARGV = savedArgv;
+    }
+  });
+
+  it("suggests the lane as the next candidate when the requested override is exhausted", async () => {
+    writeLaneWorkers();
+    const savedMachine = process.env.LLM_ROUTER_MACHINE_JSON;
+    process.env.LLM_ROUTER_MACHINE_JSON = machineWithRoots([]);
+    try {
+      const usage = usageFile([provider("codex", 0), UNKNOWN_MISTRAL]);
+      const result = await run([
+        "check", "--harness", "codex", "--model", "gpt-5.6",
+        "--usage-json", usage, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(1);
+      const payload = JSON.parse(result.output);
+      expect(payload.allowed).toBe(false);
+      expect(payload.next).toMatchObject({ harness: "mistral-vibe", model: "mistral-large-4-0", provider: "mistral" });
+    } finally {
+      process.env.LLM_ROUTER_MACHINE_JSON = savedMachine;
+    }
+  });
+});

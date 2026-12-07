@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { capacityVerdict, localSlotRefusal } from "../capacity.js";
+import { evaluateGauges, localSlotRefusal, mergeGauges } from "../capacity.js";
+import { countHarnessWorkers } from "../machine.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
 import type { Candidate, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
@@ -24,8 +25,9 @@ const CHECK_FLAGS: FlagSpec[] = [
 export const CHECK_HELP = `usage: llm-router-axi check --harness <name> --model <id> [flags]
 description: Gate an explicit launch override on live quota, cooldown, runtime health, and machine capacity.
   A refusal carries the selector's exact reason and the next eligible candidate
-  from the matching policy candidate group. --force-override allows the launch
-  and appends a credential-free audit record.
+  from the matching policy candidate group. A candidate that opts into the
+  unknown-quota lane is gated under the same rules as \`route\`. --force-override
+  allows the launch and appends a credential-free audit record.
 inputs:
   --harness <name>            explicit harness override
   --model <id>                explicit model override
@@ -100,11 +102,26 @@ export async function checkCommand(args: string[]): Promise<string> {
   };
 
   const localRefusal = localSlotRefusal(read.policy, quota, profiles);
+  // One machine reading feeds both the capacity verdict and the unknown-quota
+  // worker counts, so `check` applies the lane under the same rules as route.
+  const gauges = mergeGauges(quota);
+  const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
+  chain.forEach((candidate, index) => {
+    const setting = candidate.unknownQuota;
+    const profile = profiles[index] as EngineProfile | undefined;
+    if (setting?.allow === true && profile) {
+      unknownQuota.set(profile, {
+        maxConcurrent: setting.maxConcurrent,
+        runningWorkers: countHarnessWorkers(gauges, profile.harness),
+      });
+    }
+  });
   const evaluated = withStateLock(() => {
     const state = loadState();
     const requested = selectProfiles({
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
       localRefusal,
+      ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
     // selector learned; do not rotate least-recent-use state merely by probing.
@@ -120,6 +137,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           home: homeDir(),
           ranks: alternatives.map((_, index) => index),
           localRefusal,
+          ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
         })
       : undefined;
     saveState({ ...gatedState, cooldowns: next?.state.cooldowns ?? gatedState.cooldowns });
@@ -127,7 +145,7 @@ export async function checkCommand(args: string[]): Promise<string> {
   });
 
   const requestedEvaluation = evaluated.requested.evaluations[0] as CandidateEvaluation;
-  const capacity = capacityVerdict(read.policy, quota);
+  const capacity = evaluateGauges(read.policy, gauges);
   const eligible = requestedEvaluation.eligible && capacity.ok;
   const reason = requestedEvaluation.eligible
     ? (capacity.ok ? requestedEvaluation.detail : (capacity.reasons[0] ?? "route refused by machine capacity"))

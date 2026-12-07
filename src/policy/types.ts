@@ -55,8 +55,9 @@ export interface Candidate {
 export interface UnknownQuotaSettings {
   allow: boolean;
   /**
-   * Refuse the lane when more than this many workers of its harness are
-   * already running (the machine invocation-root count).
+   * Refuse the lane when this many or more workers of its harness are
+   * already running (the machine invocation-root count). The cap counts the
+   * worker being started, so `maxConcurrent: 2` means at most 2 run in total.
    */
   maxConcurrent: number;
 }

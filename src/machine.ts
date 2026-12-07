@@ -304,7 +304,11 @@ export type FleetReading = {
   agents: number | null;
   procs: number | null;
   residentMb: number | null;
-  roots: AgentRoot[];
+  /**
+   * The counted roots behind `agents`, or `null` when the snapshot was
+   * unreadable: an unreadable probe must never look like a measured zero.
+   */
+  roots: AgentRoot[] | null;
 };
 
 /**
@@ -325,7 +329,7 @@ export function readFleet(
   argvSnapshot: string | null,
   excludePids: ReadonlySet<number> = new Set(),
 ): FleetReading {
-  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: [] };
+  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
   const argv = new Map<number, string>();
   for (const line of (argvSnapshot ?? "").split("\n")) {
     const parsed = argvFrom(line);
@@ -731,7 +735,9 @@ export function measureMachine(): MachineGauges {
     const exclude = live ? processTreePids(comm, process.pid) : new Set<number>();
     const fleet = readFleet(comm, argv, exclude);
     measured.agents = fleet.agents;
-    measured.roots = fleet.roots;
+    // An unreadable snapshot carries no root list at all, so the per-harness
+    // worker count stays unreadable (null) instead of counting as 0.
+    measured.roots = fleet.roots ?? undefined;
     if (measured.suiteCount === null && measured.suiteSlotFree === null) {
       measured.suiteCount = countSuiteRoots(comm, argv, exclude);
       measured.suiteSlotFree = measured.suiteCount === null ? null : measured.suiteCount === 0;

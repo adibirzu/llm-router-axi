@@ -292,8 +292,11 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   const gauges = mergeGauges(quota);
   // The opt-in unknown-quota admissions: each open candidate that declared
-  // one is priced at cost 0 when its fresh telemetry has no usable quota,
-  // capped by the machine count of its harness's running workers.
+  // one is priced at cost 0 when its fresh telemetry carries no quota data,
+  // capped by the machine count of its harness's running workers. The count
+  // is read once, at route time, so several route calls made before the first
+  // spawned worker appears in `ps` all see the same count: the cap is
+  // best-effort, not a reservation under the state lock.
   const unknownQuota = new Map<EngineProfile, UnknownQuotaAdmission>();
   for (const route of open) {
     const setting: UnknownQuotaSettings | undefined = route.candidate.unknownQuota;
@@ -355,8 +358,18 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   // A seat or filtered route reports vendor families, so the caller can pass
   // them to the next seat's --exclude-family; a plain kind route does not.
+  // The unknown-quota marker rides only on a pick the override actually
+  // admitted: a candidate that opted in but was priced on a real quota
+  // window is a metered pick and must not carry cost-0 handling.
   const describe = (route: RoutedCandidate): DecisionCandidate => ({
-    ...decisionCandidate(policy, route.candidate, route.profile, unknownQuota.get(route.profile)),
+    ...decisionCandidate(
+      policy,
+      route.candidate,
+      route.profile,
+      byProfile.get(route.profile)?.unknownQuotaAdmitted === true
+        ? unknownQuota.get(route.profile)
+        : undefined,
+    ),
     ...(params.seat || excluded.length > 0 ? { families: route.families } : {}),
   });
 

@@ -111,4 +111,14 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
       ).toEqual(golden);
     }
   });
+
+  it("returns a null root list (never an empty one) when the comm snapshot is unreadable", () => {
+    for (const [comm, argv] of [[null, null], [null, "100 vibe"], ["", ""]] as const) {
+      const fleet = readFleet(comm, argv);
+      expect(fleet.agents).toBeNull();
+      // null, not []: a caller counting roots must fail closed on an
+      // unreadable snapshot instead of reading an empty list as zero.
+      expect(fleet.roots).toBeNull();
+    }
+  });
 });

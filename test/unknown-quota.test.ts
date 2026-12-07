@@ -1,3 +1,5 @@
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { readDefaultPolicy, validatePolicy } from "../src/policy/index.js";
@@ -197,12 +199,20 @@ describe("unknown-quota lane routing", () => {
     expect(result.output).toContain("maxConcurrent");
   });
 
-  it("admits at exactly maxConcurrent running workers (refusal is strictly above the cap)", async () => {
+  it("admits below the cap (one of two slots taken)", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([vibeRoot(11)]);
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+    expect(result.exitCode).toBe(0);
+    expect(result.json.unknownQuota).toEqual({ maxConcurrent: 2, runningWorkers: 1 });
+  });
+
+  it("refuses when maxConcurrent workers of the harness are already running (the cap includes the worker being started)", async () => {
     sandbox.writePolicy(vibePolicy());
     useMachine([vibeRoot(11), vibeRoot(12)]);
     const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
-    expect(result.exitCode).toBe(0);
-    expect(result.json.unknownQuota).toEqual({ maxConcurrent: 2, runningWorkers: 2 });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("maxConcurrent");
   });
 
   it("refuses when the running worker count is unreadable", async () => {
@@ -231,6 +241,103 @@ describe("unknown-quota lane routing", () => {
     } finally {
       delete process.env.LLM_ROUTER_FLEET_AGENTS;
     }
+  });
+
+  it("refuses when the ps snapshot itself is unreadable (a failed probe never counts as 0)", async () => {
+    sandbox.writePolicy(vibePolicy());
+    // No agents/roots pinned in the fixture, so the live ps probe runs; both
+    // replay files are missing, so the snapshot is unreadable and the count
+    // must be null, not 0.
+    process.env.LLM_ROUTER_MACHINE_PS_COMM = join(sandbox.dir(), "missing.comm.ps");
+    process.env.LLM_ROUTER_MACHINE_PS_ARGV = join(sandbox.dir(), "missing.argv.ps");
+    process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
+      loadPerCore: 0.1,
+      memoryFreePct: 60,
+      memoryPressure: "normal",
+      swapUsedPct: 5,
+      swapouts: 0,
+      suiteSlotFree: true,
+      suiteCount: 0,
+      llamaParallel: 2,
+      llamaSlotsTotal: 2,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+    try {
+      const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("unreadable");
+      expect(result.output).not.toContain("0/2");
+    } finally {
+      delete process.env.LLM_ROUTER_MACHINE_PS_COMM;
+      delete process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+    }
+  });
+
+  it("refuses an overdrawn (negative) window percentage instead of treating it as no quota", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const overdrawn = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [{ id: "all", percentRemaining: -4 }],
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([overdrawn])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("no usable live window percentage");
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses an exhausted pool percentage (pools[] percentRemaining 0)", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const exhaustedPool = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [],
+      pools: [{ id: "mistral-pool", windowIds: ["all"], percentRemaining: 0 }],
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([exhaustedPool])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses known quota semantics even without a usable figure", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const knownSemantics = {
+      provider: "mistral",
+      state: { status: "fresh", stale: false },
+      windows: [],
+      quotaSemantics: {
+        effectiveAvailability: [{ scope: "all_models", status: "known" }],
+      },
+    };
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([knownSemantics])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).not.toContain("cost 0");
+  });
+
+  it("refuses a paid sessionCost above 0 on the provider row even when cost is 0", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const paid = { ...UNKNOWN_MISTRAL, cost: 0, sessionCost: 5 } as Json;
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([paid])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("paid cost");
+  });
+
+  it("refuses a paid sessionCost above 0 on a window even when the row cost is 0", async () => {
+    sandbox.writePolicy(vibePolicy());
+    useMachine([]);
+    const paid = {
+      ...UNKNOWN_MISTRAL,
+      cost: 0,
+      windows: [{ id: "session", sessionCost: 3 }],
+    } as Json;
+    const result = await routeJson(sandbox.writeJson("usage.json", usage([paid])));
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("paid cost");
   });
 
   it("refuses when provider telemetry is missing", async () => {
@@ -270,11 +377,20 @@ describe("unknown-quota lane routing", () => {
   it("prices a real quota window normally even when unknownQuota is declared", async () => {
     sandbox.writePolicy(vibePolicy());
     useMachine([]);
-    const result = await routeJson(sandbox.writeJson("usage.json", usage([fresh("mistral", 80)])));
+    const usageFile = sandbox.writeJson("usage.json", usage([fresh("mistral", 80)]));
+    const result = await routeJson(usageFile);
     expect(result.exitCode).toBe(0);
     expect(String(result.json.reason)).toContain("headroom=80%");
     // A real percentage takes the normal path, not the cost-0 admission.
     expect(String(result.json.reason)).not.toContain("cost 0");
+    // Only an unknown-quota pick carries the marker: a metered pick must not.
+    expect("unknownQuota" in result.json).toBe(false);
+    const flags = await run([
+      "route", "--kind", "ship", "--difficulty", "easy",
+      "--usage-json", usageFile, "--now", NOW, "--flags",
+    ]);
+    expect(flags.exitCode).toBe(0);
+    expect(flags.output).not.toContain("--unknown-quota");
   });
 
   it("keeps the reserve refusal on a real but exhausted quota window", async () => {
