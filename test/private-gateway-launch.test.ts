@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { main } from "../src/cli.js";
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
@@ -70,6 +70,7 @@ function usageFile(): string {
   writeFileSync(path, JSON.stringify({
     schemaVersion: 5,
     generatedAt: "1970-01-01T00:16:40.000Z",
+    machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
     providers: [
       { provider: "codex", state: { status: "fresh", stale: false }, windows: [{ id: "all", percentRemaining: 80 }] },
     ],
@@ -156,6 +157,22 @@ describe("buildSeatbeltProfile", () => {
     const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir: dir, cwd: dir, allowRw: [weird] });
     expect(sbpl).toContain('escape\\"me');
     expect(sbpl).not.toContain('escape"me');
+  });
+
+  it("keeps denying real account secrets and explicit secretDirs when HOME is overridden", () => {
+    const savedHome = process.env.HOME;
+    process.env.HOME = join(dir, "alt-home");
+    try {
+      const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir: dir, cwd: dir, allowRw: [dir], secretDirs: [join(dir, "custom-secrets")] });
+      expect(sbpl).toContain(`(deny file-read* (subpath "${join(userInfo().homedir, ".config", "orca", "secrets")}"))`);
+      expect(sbpl).toContain(`(deny file-read* (subpath "${join(userInfo().homedir, ".ssh")}"))`);
+      expect(sbpl).toContain(`(deny file-read* (subpath "${join(dir, "custom-secrets")}"))`);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${join(dir, "custom-secrets")}"))`);
+      expect(sbpl.lastIndexOf(`(deny file-read* (subpath "${join(dir, "custom-secrets")}"))`)).toBeGreaterThan(sbpl.indexOf(`(allow file-read* (subpath "${dir}"))`));
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });
 
@@ -308,6 +325,33 @@ describe("launchPrivateGateway", () => {
     });
     expect(result).toMatchObject({ ok: false, exitCode: 7 });
     expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile() })).toBe(0);
+  });
+
+  it("denies credential dir and falls back to account opencode binary under custom HOME", async () => {
+    delete process.env.LLM_ROUTER_OPENCODE_BIN;
+    const savedHome = process.env.HOME;
+    process.env.HOME = join(dir, "alt-home");
+    try {
+      let req: { bin: string; seatbeltProfile: string } | undefined;
+      const runChild: LaunchRunner = async r => {
+        req = r as { bin: string; seatbeltProfile: string };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+      await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), { status: 200, headers: { "content-type": "application/json" } }) as unknown as typeof fetch,
+        runChild,
+      });
+      expect(req?.seatbeltProfile).toContain(`(deny file-read* (subpath "${dirname(envFile())}"))`);
+      expect(req?.seatbeltProfile).toContain(`(deny file-read* (subpath "${join(userInfo().homedir, ".config", "orca", "secrets")}"))`);
+      const accountBin = join(userInfo().homedir, ".opencode", "bin", "opencode");
+      if (existsSync(accountBin)) {
+        expect(req?.bin).toBe(accountBin);
+      }
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });
 
