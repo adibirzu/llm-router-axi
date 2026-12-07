@@ -8,7 +8,15 @@ import {
 } from "./capacity.js";
 import { candidateFamilies, type Family } from "./families.js";
 import { resolveLaneCandidates } from "./policy/index.js";
-import type { Candidate, Difficulty, Effort, Kind, Policy, Seat } from "./policy/types.js";
+import type {
+  ApprovalPolicy,
+  Candidate,
+  Difficulty,
+  Effort,
+  Kind,
+  Policy,
+  Seat,
+} from "./policy/types.js";
 import {
   capEffort,
   isXhighModel,
@@ -40,6 +48,12 @@ interface DecisionCandidate {
   pool?: string;
   /** Vendor families, on a seat or filtered route. */
   families?: Family[];
+  /**
+   * Present only when the candidate declares them, so launchers can enforce
+   * the worktree-only restriction and the approval mode.
+   */
+  worktreeOnly?: boolean;
+  approvalPolicy?: ApprovalPolicy;
 }
 
 interface Decision {
@@ -339,6 +353,10 @@ function decisionCandidate(
     ...(profile.effort ? { effort: profile.effort } : {}),
     provider: profile.provider,
     ...(pool ? { pool } : {}),
+    // Launch-enforcement fields, emitted only when the candidate declares
+    // them so existing decisions keep their exact shape.
+    ...(candidate.worktreeOnly !== undefined ? { worktreeOnly: candidate.worktreeOnly } : {}),
+    ...(candidate.approvalPolicy !== undefined ? { approvalPolicy: candidate.approvalPolicy } : {}),
   };
 }
 

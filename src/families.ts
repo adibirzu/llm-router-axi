@@ -46,14 +46,25 @@ const MODEL_VENDOR_BY_NAME = byName({
   gemini: ["gemini", "google"],
   grok: ["grok", "xai"],
   // Mistral's own model lines. `zai` is deliberately absent here: a Vibe run
-  // hosting `zai-glm-*` is GLM hardware, not a Mistral model, and must never
-  // claim mistral exclusivity (or its absence) in cross-family review. The
-  // zai family keys on the `zai` prefix only, so local models whose names
-  // merely contain "glm" (adi-glm53-flash-exl3) stay local.
+  // hosting `zai-glm-*` is GLM hardware, not a Mistral model, so the model id
+  // alone never claims the mistral family (candidateFamilies still adds it
+  // for the harness and provider under the any-match rule, which errs closed
+  // in cross-family review). The zai family keys on the `zai` prefix only, so
+  // local models whose names merely contain "glm" (adi-glm53-flash-exl3) stay
+  // local.
   mistral: ["mistral", "devstral", "codestral", "ministral", "pixtral", "mixtral"],
   zai: ["zai"],
   local: ["local", "litellm"],
 });
+
+/**
+ * Families whose model lines are open-weight and routinely self-hosted on
+ * local gateways. Naming one of them in a model id does not make a
+ * `provider: local` route metered: `ollama/ministral-3:14b` or
+ * `vllm/mixtral-8x7b` run on the fleet's own hardware. Proprietary families
+ * (claude, codex, gemini, grok, ...) still disqualify a local candidate.
+ */
+export const SELF_HOSTABLE_FAMILIES: ReadonlySet<Family> = new Set(["local", "mistral", "zai"]);
 
 function byName(
   table: Readonly<Partial<Record<Family, readonly string[]>>>,

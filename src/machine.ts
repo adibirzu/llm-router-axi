@@ -75,6 +75,7 @@ const WORKER_NAMES = [
   "copilot",
   "muse",
   "agy",
+  "vibe",
 ];
 
 const TEST_RUNNER_RE =

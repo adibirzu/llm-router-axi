@@ -61,6 +61,25 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     ]);
   });
 
+  it("counts a running Vibe CLI invocation as one worker root and collapses its children", () => {
+    const comm = [
+      "  400     1    4096 vibe",
+      "  401   400    1024 node",
+      "  500     1    8192 node",
+    ].join("\n");
+    const argv = [
+      "400 vibe --model mistral-large-4-0",
+      "401 node /Users/adi/.local/share/vibe/worker.js",
+      "500 node /Users/adi/.local/bin/vibe",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(2);
+    expect(fleet.roots).toEqual([
+      { pid: 400, comm: "vibe", match: "vibe", via: "comm" },
+      { pid: 500, comm: "node", match: "vibe", via: "argv" },
+    ]);
+  });
+
   it("reproduces usage-axi's vendored invocation-root goldens (codex-triple, cursor-daemon)", () => {
     for (const name of ["codex-triple", "cursor-daemon"]) {
       const { comm, argv, golden } = readFixture(name);

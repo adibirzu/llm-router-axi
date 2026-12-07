@@ -1,4 +1,5 @@
 import type { Policy } from "./policy/types.js";
+import { identityRefusal, NATIVE_PROVIDER } from "./dispatch-profiles.js";
 
 /**
  * The in-run step-down decision, ported from firstmate's
@@ -107,12 +108,29 @@ export function planStepDown(
 
   const nextHarness = laneSuccessor(fallbacks.fallbackLanes, harness);
   if (nextHarness !== undefined) {
+    const nextModel = chainOf(fallbacks, nextHarness)[0] ?? "";
+    // A lane move the target harness could never launch (mistral-vibe without
+    // a model pin, local without a model id) must not be reported as a move:
+    // fail closed instead of handing the caller an unpinned launch.
+    const refusal = identityRefusal(
+      nextHarness,
+      NATIVE_PROVIDER.get(nextHarness) ?? nextHarness,
+      nextModel || undefined,
+    );
+    if (refusal) {
+      return {
+        ...base,
+        action: "exhausted",
+        ...(model ? { fromModel: model } : {}),
+        reason: `fallback lane ${nextHarness} is not launchable: ${refusal}`,
+      };
+    }
     return {
       ...base,
       action: "lane-move",
       ...(model ? { fromModel: model } : {}),
       toHarness: nextHarness,
-      toModel: chainOf(fallbacks, nextHarness)[0] ?? "",
+      toModel: nextModel,
     };
   }
 

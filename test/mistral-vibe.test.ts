@@ -85,7 +85,7 @@ describe("mistral-vibe policy validation", () => {
     }
   });
 
-  it("rejects mistral-vibe without an explicit model pin (fail-closed on silent fallback)", () => {
+  it("rejects mistral-vibe without an explicit model pin (fail-closed on a missing pin)", () => {
     const candidate = { ...VIBE_CANDIDATE } as Json;
     delete candidate.model;
     const result = validatePolicy(vibePolicy(candidate));
@@ -130,7 +130,10 @@ describe("mistral vendor family", () => {
     ).toEqual(["mistral"]);
   });
 
-  it("keeps a zai-glm model on mistral-vibe from claiming pure mistral", () => {
+  it("counts a zai-glm model on mistral-vibe as zai plus the harness/provider mistral family", () => {
+    // modelFamilies reads zai-glm-* as zai only; candidateFamilies still adds
+    // mistral for the harness and provider under the any-match rule, so a
+    // cross-family review errs closed rather than claiming pure mistral.
     const families = candidateFamilies({
       harness: "mistral-vibe",
       provider: "mistral",
@@ -171,6 +174,38 @@ describe("mistral-vibe dispatch profile", () => {
       parseDispatchProfiles(JSON.stringify({ harness: "mistral-vibe", provider: "claude", model: "mistral-large-4-0" })),
     ).toThrow(/native harness mistral-vibe requires provider mistral/);
   });
+
+  it.each(["cline", "pi"])("refuses provider mistral on the non-native harness %s", (harness) => {
+    expect(() =>
+      parseDispatchProfiles(JSON.stringify({ harness, provider: "mistral", model: "mistral-large-4-0" })),
+    ).toThrow(/mistral-vibe/);
+  });
+
+  it("refuses provider mistral on a non-native harness in policy validation", () => {
+    const result = validatePolicy(
+      vibePolicy({ harness: "cline", provider: "mistral", model: "mistral-large-4-0" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.some((issue) => issue.message.includes("mistral-vibe"))).toBe(true);
+    }
+  });
+});
+
+describe("bundled default policy", () => {
+  it("registers the pinned mistral-vibe lane in the default seed", () => {
+    const policy = readDefaultPolicy();
+    const vibe = policy.candidateGroups.workers.find(
+      (candidate) => candidate.harness === "mistral-vibe",
+    );
+    expect(vibe).toMatchObject({
+      provider: "mistral",
+      model: "mistral-large-4-0",
+      worktreeOnly: true,
+      approvalPolicy: "auto-approve",
+    });
+    expect(validatePolicy(policy)).toMatchObject({ ok: true });
+  });
 });
 
 describe("mistral-vibe route", () => {
@@ -197,6 +232,36 @@ describe("mistral-vibe route", () => {
       provider: "mistral",
       model: "mistral-large-4-0",
     });
+  });
+
+  it("carries worktreeOnly and approvalPolicy in the route decision and --json", async () => {
+    sandbox.writePolicy(vibePolicy());
+    const result = await route(sandbox.writeJson("usage.json", usage([fresh("mistral", 80)])));
+    expect(result.exitCode).toBe(0);
+    expect(result.json.worktreeOnly).toBe(true);
+    expect(result.json.approvalPolicy).toBe("auto-approve");
+    // The TOON body carries them too.
+    const toonResult = await run([
+      "route", "--kind", "ship", "--difficulty", "easy",
+      "--usage-json", sandbox.writeJson("usage2.json", usage([fresh("mistral", 80)])),
+      "--now", NOW,
+    ]);
+    expect(toonResult.output).toContain("worktreeOnly: true");
+    expect(toonResult.output).toContain("approvalPolicy: auto-approve");
+  });
+
+  it("omits worktreeOnly and approvalPolicy for candidates that do not declare them", async () => {
+    const policy = cloneDefaultPolicy();
+    ((policy.kinds as Json).ship as Json).easy = {
+      effort: "high",
+      candidates: [{ harness: "codex", provider: "codex" }],
+    };
+    sandbox.writePolicy(policy);
+    const result = await route(sandbox.writeJson("usage.json", usage([fresh("codex", 80)])));
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toMatchObject({ harness: "codex", provider: "codex" });
+    expect("worktreeOnly" in result.json).toBe(false);
+    expect("approvalPolicy" in result.json).toBe(false);
   });
 
   it("fails closed when mistral telemetry is missing", async () => {

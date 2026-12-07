@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { AxiError } from "axi-sdk-js";
 
-import { modelFamilies } from "./families.js";
+import { modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
@@ -85,9 +85,11 @@ const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"
  * known cloud routes: a model must be named (an omitted one would leave the
  * harness on whatever default it is configured with), it may sit behind one
  * local-gateway prefix and no other, and its name may not point at any
- * family but `local`. The name is read by the same recognizer that assigns
- * vendor families, so `o3` or `opus-5-5` is as much a cloud model here as it
- * is when a critic is chosen.
+ * family but `local` or a self-hostable one: the open-weight Mistral and GLM
+ * lines (`ministral`, `devstral`, `mixtral`, `zai-glm-*`) are routinely served
+ * from local gateways, so they stay admissible here. The name is read by the
+ * same recognizer that assigns vendor families, so `o3` or `opus-5-5` is as
+ * much a cloud model here as it is when a critic is chosen.
  */
 function localModelRefusal(model: string | undefined): string | null {
   const segments = (model ?? "").trim().toLowerCase().split("/");
@@ -99,7 +101,7 @@ function localModelRefusal(model: string | undefined): string | null {
   if (foreign !== undefined) {
     return `provider local cannot run a metered model (${foreign}/ prefix)`;
   }
-  const cloud = modelFamilies(name).find((family) => family !== "local");
+  const cloud = modelFamilies(name).find((family) => !SELF_HOSTABLE_FAMILIES.has(family));
   return cloud ? `provider local cannot run a metered model (${cloud} family)` : null;
 }
 
@@ -116,10 +118,16 @@ export function identityRefusal(
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
   }
+  if (provider === "mistral" && harness !== "mistral-vibe") {
+    // `mistral` is the metered identity of the mistral-vibe harness only; no
+    // other harness may claim it.
+    return "provider mistral is metered only on the mistral-vibe harness";
+  }
   if (harness === "mistral-vibe" && !(model ?? "").trim()) {
-    // The Vibe CLI silently substitutes a fallback model when the pinned one
-    // is unavailable, so an unpinned mistral-vibe lane could run (and bill) a
-    // model the policy never named: fail closed on a missing model pin.
+    // Fail closed on a missing model pin: without one the lane would launch
+    // Vibe on its default model. This check only proves a pin is declared and
+    // non-empty; observing which model actually ran is launcher-side (fm-spawn
+    // compares the pin against the Vibe runtime's meta.json model_name).
     return "native harness mistral-vibe requires an explicit model pin";
   }
   return provider === LOCAL_PROVIDER ? localModelRefusal(model) : null;

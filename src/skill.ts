@@ -101,7 +101,10 @@ npx -y ${BIN} shadow report
 \`\`\`
 
 \`route\` output: \`harness, model, effort, provider, pool, reason,
-fallbacks[], capacity{ok,measured}\`. \`--json\` emits the same decision as JSON;
+fallbacks[], capacity{ok,measured}\`. A candidate declaring \`worktreeOnly\` or
+\`approvalPolicy\` adds those fields to the decision and to \`--json\`, so the
+launcher can enforce the worktree-only restriction and the approval mode.
+\`--json\` emits the same decision as JSON;
 \`--flags\` prints exactly \`--harness X --model Y --effort Z\` for fm-spawn.
 \`explain\` lists each candidate with its 1-based chain \`rank\`; a lane skipped
 by a 429-derived cooldown carries \`cooldown: "429 at <iso>"\` beside its
@@ -110,7 +113,8 @@ cooldown reason.
 \`route --seat <seat>\` routes a seat lane and needs no \`--kind\`;
 \`--difficulty\` picks a tier. \`--exclude-family <vendor[,vendor]>\` drops every
 candidate in those vendor families (\`claude\`/\`anthropic\`, \`codex\`/\`openai\`,
-\`gemini\`/\`agy\`, \`local\`/\`litellm\`, \`opencode\`, \`grok\`, \`cursor\`). A
+\`gemini\`/\`agy\`, \`local\`/\`litellm\`, \`opencode\`, \`grok\`, \`cursor\`,
+\`mistral\`, \`zai\`). A
 candidate belongs to the families of its harness, its provider, and its model,
 so \`--exclude-family claude\` also drops an \`agy\` candidate running a Claude
 model. \`critic\` and \`grader\` refuse to route without it: pass the \`families\`

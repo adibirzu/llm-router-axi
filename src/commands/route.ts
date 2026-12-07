@@ -67,6 +67,8 @@ inputs:
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
     a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
+    a candidate declaring worktreeOnly/approvalPolicy adds those two fields, so launchers
+    can enforce the worktree-only restriction and the approval mode
     an active --mcp-mode adds mcp{mode,enforced,coverage,harnessFlags,note}
 flags[${ROUTE_FLAGS.length + 1}]:
 ${ROUTE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
