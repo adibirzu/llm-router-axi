@@ -40,6 +40,7 @@ export interface EngineSettings {
 interface QuotaWindow {
   id?: string;
   percentRemaining?: number;
+  percentUsed?: number;
   resetsAt?: string | null;
 }
 
@@ -58,6 +59,7 @@ interface UsagePool {
   provider?: string;
   windowIds: string[];
   percentRemaining?: number;
+  percentUsed?: number;
   models?: string[];
   modelCount?: number;
 }
@@ -68,7 +70,9 @@ export interface QuotaProvider {
   windows?: QuotaWindow[];
   pools?: UsagePool[];
   state?: { status?: string; stale?: boolean; error?: string };
-  quotaSemantics?: { effectiveAvailability?: EffectiveAvailability[] };
+  /** Real usage-axi provider field: a numeric remaining balance is quota data. */
+  credits?: { remaining?: number };
+  quotaSemantics?: { status?: string; effectiveAvailability?: EffectiveAvailability[] };
 }
 
 export interface QuotaTelemetry {
@@ -134,6 +138,8 @@ export interface CandidateEvaluation {
   spendPriority: number | null;
   /** `429 at <iso>` for a lane skipped by a 429-derived cooldown. */
   cooldown?: string;
+  /** True when this candidate was admitted by the unknown-quota override. */
+  unknownQuotaAdmitted?: boolean;
 }
 
 export interface SelectionReport {
@@ -287,6 +293,8 @@ interface PoolPricing {
   eligible: boolean;
   reason: string;
   windowId: string | null;
+  /** True when eligibility came from the unknown-quota override, not real pricing. */
+  viaUnknownQuota?: boolean;
 }
 
 /** Price exactly the window ids a candidate declares; never substitute. */
@@ -325,6 +333,110 @@ function priceDeclaredPool(
   const basis = `window ${tightest.id}`;
   const verdict = reserveVerdict(tightest.percentRemaining as number, basis, settings, reserve);
   return { ...verdict, windowId: tightest.id ?? windowIds[0] ?? null };
+}
+
+function numericField(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * True when the provider telemetry carries any quota figure at all: a
+ * numeric `percentRemaining` or `percentUsed` on any window or pool
+ * (whatever its value — overdrawn, exhausted, and negative all count as
+ * real data), a numeric `credits.remaining` on the provider row,
+ * a `known` quota-semantics status (top level or any scope), or a numeric
+ * `effectivePercentRemaining` on any availability scope. Only when none of
+ * those are present is the telemetry positive evidence of an unknown quota.
+ */
+function providerCarriesQuotaData(provider: QuotaProvider): boolean {
+  if (numericField(provider.credits?.remaining) !== null) return true;
+  for (const window of provider.windows ?? []) {
+    if (numericField(window?.percentRemaining) !== null) return true;
+    if (numericField(window?.percentUsed) !== null) return true;
+  }
+  for (const pool of provider.pools ?? []) {
+    if (numericField(pool?.percentRemaining) !== null) return true;
+    if (numericField(pool?.percentUsed) !== null) return true;
+  }
+  const semantics = provider.quotaSemantics;
+  if (semantics?.status === "known") return true;
+  for (const availability of semantics?.effectiveAvailability ?? []) {
+    if (availability?.status === "known") return true;
+    if (numericField(availability?.effectivePercentRemaining) !== null) return true;
+  }
+  return false;
+}
+
+/**
+ * The paid cost the telemetry exposes for the session, if it exposes one: a
+ * numeric `cost`/`sessionCost` on the provider row or on any of its windows.
+ * Every reported value is considered and the largest wins, so a `cost: 0`
+ * can never hide a positive `sessionCost`. `null` when no cost is reported.
+ */
+function providerPaidCost(provider: QuotaProvider): number | null {
+  let best: number | null = null;
+  const consider = (value: unknown): void => {
+    const num = numericField(value);
+    if (num !== null && (best === null || num > best)) best = num;
+  };
+  consider((provider as { cost?: unknown }).cost);
+  consider((provider as { sessionCost?: unknown }).sessionCost);
+  for (const window of provider.windows ?? []) {
+    consider((window as { cost?: unknown }).cost);
+    consider((window as { sessionCost?: unknown }).sessionCost);
+  }
+  return best;
+}
+
+/**
+ * The unknown-quota override: only when the normal pricing refused the
+ * candidate, the candidate opted in, and the provider telemetry carries no
+ * quota figure at all (no numeric `percentRemaining`/`percentUsed`/
+ * `credits.remaining`, no `known` semantics and no figured scope) —
+ * overdrawn, exhausted, or negative figures refuse. A real quota
+ * window keeps the normal verdict. The admission itself is refused on a paid
+ * cost above 0, an unreadable worker count, or `maxConcurrent` or more
+ * workers of the harness already running (the cap counts the worker being
+ * started, so at most `maxConcurrent` run including it).
+ */
+function applyUnknownQuota(
+  verdict: PoolPricing,
+  profile: EngineProfile,
+  provider: QuotaProvider,
+  admission: { maxConcurrent: number; runningWorkers: number | null } | undefined,
+): PoolPricing {
+  if (verdict.eligible || !admission || providerCarriesQuotaData(provider)) return verdict;
+  const cost = providerPaidCost(provider);
+  if (cost !== null && cost > 0) {
+    return {
+      eligible: false,
+      reason: `provider telemetry reports a paid cost of ${cost} (> 0)`,
+      windowId: verdict.windowId,
+    };
+  }
+  if (admission.runningWorkers === null) {
+    return {
+      eligible: false,
+      reason: `running ${profile.harness} worker count is unreadable`,
+      windowId: verdict.windowId,
+    };
+  }
+  if (admission.runningWorkers >= admission.maxConcurrent) {
+    return {
+      eligible: false,
+      reason:
+        `${admission.runningWorkers} ${profile.harness} workers already running, at the maxConcurrent cap ${admission.maxConcurrent} (the cap counts the worker being started)`,
+      windowId: verdict.windowId,
+    };
+  }
+  return {
+    eligible: true,
+    viaUnknownQuota: true,
+    reason:
+      `unknown quota admitted at cost 0 (fresh telemetry reports no quota data; ` +
+      `${admission.runningWorkers}/${admission.maxConcurrent} ${profile.harness} workers running)`,
+    windowId: verdict.windowId,
+  };
 }
 
 function priceCandidate(
@@ -474,6 +586,17 @@ export function selectProfiles(params: {
    * pool is full), or null/absent when it can or the pool is unreadable.
    */
   localRefusal?: string | null;
+  /**
+   * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
+   * fresh provider telemetry carries no quota figure at all (no numeric
+   * window or pool percentage, semantics not `known`) is admitted at cost 0
+   * instead of failing closed, unless telemetry exposes a paid cost above 0,
+   * the worker count is unreadable, or the machine count of already-running
+   * workers of its harness is at or above `maxConcurrent` (the cap counts
+   * the worker being started). Absent means the fail-closed default for
+   * every profile.
+   */
+  unknownQuota?: Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>;
 }): SelectionReport {
   const { profiles, quota, settings, now, home } = params;
   const state = structuredCloneState(params.state);
@@ -570,7 +693,12 @@ export function selectProfiles(params: {
       if (!priced.has(poolKey)) {
         priced.set(poolKey, priceCandidate(readiness.provider, profile, settings, reserve));
       }
-      const verdict = priced.get(poolKey) as PoolPricing;
+      const verdict = applyUnknownQuota(
+        priced.get(poolKey) as PoolPricing,
+        profile,
+        readiness.provider,
+        params.unknownQuota?.get(profile),
+      );
       const label = describePool(provider, profile);
       evaluations.push({
         profile,
@@ -580,6 +708,7 @@ export function selectProfiles(params: {
         reason: `candidate ${label} ${verdict.eligible ? "eligible" : "unavailable"}: ${verdict.reason}`,
         detail: verdict.reason,
         spendPriority: knownSpendPriority(readiness.provider, spendWindowIds(profile)),
+        ...(verdict.viaUnknownQuota ? { unknownQuotaAdmitted: true } : {}),
       });
       if (verdict.eligible) eligible.push(profile);
     }

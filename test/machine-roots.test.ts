@@ -111,4 +111,24 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
       ).toEqual(golden);
     }
   });
+
+  it("returns a null root list (never a partial one) when a snapshot is unreadable", () => {
+    const comm = "  100     1    4096 vibe";
+    // No comm snapshot: nothing can be counted at all.
+    for (const [commSnap, argvSnap] of [[null, null], [null, "100 vibe"], ["", ""]] as const) {
+      const fleet = readFleet(commSnap, argvSnap);
+      expect(fleet.agents).toBeNull();
+      expect(fleet.roots).toBeNull();
+    }
+    // Comm snapshot present but argv missing: the agent count still comes
+    // from comm (so the global agent ceiling keeps applying, matching
+    // usage-axi's readFleet), but the invocation-root list is null — a
+    // caller counting roots must fail closed instead of reading a partial
+    // list (interpreter-hosted workers would be missed).
+    for (const argvSnap of [null, ""]) {
+      const fleet = readFleet(comm, argvSnap);
+      expect(fleet.agents).toBe(1);
+      expect(fleet.roots).toBeNull();
+    }
+  });
 });

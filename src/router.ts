@@ -7,6 +7,7 @@ import {
   type CapacityVerdict,
 } from "./capacity.js";
 import { candidateFamilies, type Family } from "./families.js";
+import { countHarnessWorkers } from "./machine.js";
 import { resolveLaneCandidates } from "./policy/index.js";
 import type {
   ApprovalPolicy,
@@ -16,6 +17,7 @@ import type {
   Kind,
   Policy,
   Seat,
+  UnknownQuotaSettings,
 } from "./policy/types.js";
 import {
   capEffort,
@@ -54,6 +56,17 @@ interface DecisionCandidate {
    */
   worktreeOnly?: boolean;
   approvalPolicy?: ApprovalPolicy;
+  /**
+   * Present only when the picked candidate opts into the unknown-quota lane,
+   * so launchers can see the cost-0 admission and its worker cap.
+   */
+  unknownQuota?: UnknownQuotaAdmission;
+}
+
+/** The unknown-quota admission the decision carries, when it declared one. */
+export interface UnknownQuotaAdmission {
+  maxConcurrent: number;
+  runningWorkers: number | null;
 }
 
 interface Decision {
@@ -75,6 +88,7 @@ interface Decision {
    */
   worktreeOnly?: boolean;
   approvalPolicy?: ApprovalPolicy;
+  unknownQuota?: UnknownQuotaAdmission;
   reason: string;
   fallbacks: DecisionCandidate[];
   capacity: {
@@ -220,15 +234,18 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
+  const unknownQuotaAllow = (candidate: Candidate): boolean =>
+    candidate.unknownQuota?.allow === true;
   if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
     // A fenced candidate is already refused: its telemetry is never read, so
     // a malformed row for it cannot break the ranking of the rest. A
     // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
     // it is a restricted tail and must not jump ahead of the general workers
-    // just because its quota resets sooner.
+    // just because its quota resets sooner. An unknown-quota candidate never
+    // re-sorts either: it has no usable percentage to expire on.
     const resets = new Map(routed.map(({ profile, candidate, fenced }) => [
       profile,
-      fenced !== undefined || candidate.worktreeOnly === true
+      fenced !== undefined || candidate.worktreeOnly === true || unknownQuotaAllow(candidate)
         ? Infinity
         : nextQuotaReset(profile, quota, now),
     ]));
@@ -237,6 +254,15 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       const right = resets.get(b.profile) ?? Infinity;
       return left === right ? 0 : left - right;
     });
+  }
+  // An unknown-quota candidate is always last in order: it ranks after every
+  // candidate with a real quota percentage and never wins through
+  // preferExpiring, so the partition is applied even when that sort is off.
+  {
+    const withQuota = routed.filter((route) => !unknownQuotaAllow(route.candidate));
+    const withoutQuota = routed.filter((route) => unknownQuotaAllow(route.candidate));
+    routed.length = 0;
+    routed.push(...withQuota, ...withoutQuota);
   }
 
   const refused: CandidateEvaluation[] = [];
@@ -265,6 +291,22 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   }
 
   const gauges = mergeGauges(quota);
+  // The opt-in unknown-quota admissions: each open candidate that declared
+  // one is priced at cost 0 when its fresh telemetry carries no quota data,
+  // capped by the machine count of its harness's running workers. The count
+  // is read once, at route time, so several route calls made before the first
+  // spawned worker appears in `ps` all see the same count: the cap is
+  // best-effort, not a reservation under the state lock.
+  const unknownQuota = new Map<EngineProfile, UnknownQuotaAdmission>();
+  for (const route of open) {
+    const setting: UnknownQuotaSettings | undefined = route.candidate.unknownQuota;
+    if (setting?.allow === true) {
+      unknownQuota.set(route.profile, {
+        maxConcurrent: setting.maxConcurrent,
+        runningWorkers: countHarnessWorkers(gauges, route.profile.harness),
+      });
+    }
+  }
   const profiles = open.map((item) => item.profile);
   const report: SelectionReport = profiles.length > 0
     ? selectProfiles({
@@ -280,6 +322,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         state,
         home,
         localRefusal: llamaSlotRefusal(policy.capacity, gauges),
+        ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
       })
     : {
         ok: false,
@@ -315,8 +358,18 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   // A seat or filtered route reports vendor families, so the caller can pass
   // them to the next seat's --exclude-family; a plain kind route does not.
+  // The unknown-quota marker rides only on a pick the override actually
+  // admitted: a candidate that opted in but was priced on a real quota
+  // window is a metered pick and must not carry cost-0 handling.
   const describe = (route: RoutedCandidate): DecisionCandidate => ({
-    ...decisionCandidate(policy, route.candidate, route.profile),
+    ...decisionCandidate(
+      policy,
+      route.candidate,
+      route.profile,
+      byProfile.get(route.profile)?.unknownQuotaAdmitted === true
+        ? unknownQuota.get(route.profile)
+        : undefined,
+    ),
     ...(params.seat || excluded.length > 0 ? { families: route.families } : {}),
   });
 
@@ -356,6 +409,7 @@ function decisionCandidate(
   policy: Policy,
   candidate: Candidate,
   profile: EngineProfile,
+  unknownQuota?: UnknownQuotaAdmission,
 ): DecisionCandidate {
   const pool = candidatePoolName(policy, candidate);
   return {
@@ -368,6 +422,7 @@ function decisionCandidate(
     // them so existing decisions keep their exact shape.
     ...(candidate.worktreeOnly !== undefined ? { worktreeOnly: candidate.worktreeOnly } : {}),
     ...(candidate.approvalPolicy !== undefined ? { approvalPolicy: candidate.approvalPolicy } : {}),
+    ...(unknownQuota ? { unknownQuota } : {}),
   };
 }
 

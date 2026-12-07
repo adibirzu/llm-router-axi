@@ -350,6 +350,26 @@ export const POLICY_SCHEMA = {
           description:
             "Approval mode the launch may use. auto-approve is admitted only when worktreeOnly is true (enforced by validatePolicy).",
         },
+        unknownQuota: {
+          type: "object",
+          additionalProperties: false,
+          required: ["allow", "maxConcurrent"],
+          properties: {
+            allow: {
+              type: "boolean",
+              description:
+                "Admit this candidate at cost 0 when fresh telemetry reports an empty quota window or unknown quota semantics. Off unless true.",
+            },
+            maxConcurrent: {
+              type: "integer",
+              minimum: 1,
+              description:
+                "Refuse the lane when this many or more workers of its harness are already running; the cap counts the worker being started, so 2 means at most 2 run in total. The count is read once at route time, so the cap is best-effort, not a hard reservation.",
+            },
+          },
+          description:
+            "Opt-in unknown-quota admission: the candidate is always ranked after every candidate with a real quota percentage, is admitted at cost 0 only on fresh telemetry that carries no quota figure at all (no numeric percentRemaining, percentUsed, or credits.remaining, semantics not known), and never when telemetry exposes a paid cost above 0. Requires worktreeOnly: true (enforced by validatePolicy).",
+        },
       },
     },
     candidateChain: {

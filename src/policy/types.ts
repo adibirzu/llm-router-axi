@@ -42,6 +42,24 @@ export interface Candidate {
    * `worktreeOnly` is true (enforced by validatePolicy).
    */
   approvalPolicy?: ApprovalPolicy;
+  /**
+   * Opt-in unknown-quota admission. When `allow` is true the candidate may be
+   * admitted at cost 0 when fresh provider telemetry reports an empty quota
+   * window or unknown quota semantics, subject to `maxConcurrent`. Only valid
+   * on a `worktreeOnly` candidate (enforced by validatePolicy). Absent or
+   * `allow: false` keeps the fail-closed default.
+   */
+  unknownQuota?: UnknownQuotaSettings;
+}
+
+export interface UnknownQuotaSettings {
+  allow: boolean;
+  /**
+   * Refuse the lane when this many or more workers of its harness are
+   * already running (the machine invocation-root count). The cap counts the
+   * worker being started, so `maxConcurrent: 2` means at most 2 run in total.
+   */
+  maxConcurrent: number;
 }
 
 export interface DifficultyLane {

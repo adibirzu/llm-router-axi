@@ -63,13 +63,15 @@ inputs:
   --now <epoch>                fix the current epoch second (test seam)
   --json                       emit the same decision as JSON
   --flags                      print exactly ${FM_SPAWN_FLAGS}; a pick declaring worktreeOnly/
-                               approvalPolicy appends --worktree-only and --approval-policy <mode>;
+                               approvalPolicy appends --worktree-only and --approval-policy <mode>,
+                               and a pick admitted on the unknown-quota lane appends --unknown-quota;
                                in --mcp-mode none the harness's zero-MCP launch flags follow on the same line
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
     a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
     a candidate declaring worktreeOnly/approvalPolicy adds those two fields, so launchers
-    can enforce the worktree-only restriction and the approval mode
+    can enforce the worktree-only restriction and the approval mode; a pick admitted on
+    the opt-in unknown-quota lane adds unknownQuota{maxConcurrent,runningWorkers}
     an active --mcp-mode adds mcp{mode,enforced,coverage,harnessFlags,note}
 flags[${ROUTE_FLAGS.length + 1}]:
 ${ROUTE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
@@ -195,6 +197,7 @@ function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   if (decision.effort) parts.push(`--effort ${decision.effort}`);
   if (decision.worktreeOnly) parts.push("--worktree-only");
   if (decision.approvalPolicy) parts.push(`--approval-policy ${decision.approvalPolicy}`);
+  if (decision.unknownQuota) parts.push("--unknown-quota");
   return [...parts, ...(mcp?.harnessFlags ?? [])].join(" ");
 }
 
