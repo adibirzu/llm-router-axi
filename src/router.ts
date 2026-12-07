@@ -8,7 +8,15 @@ import {
 } from "./capacity.js";
 import { candidateFamilies, type Family } from "./families.js";
 import { resolveLaneCandidates } from "./policy/index.js";
-import type { Candidate, Difficulty, Effort, Kind, Policy, Seat } from "./policy/types.js";
+import type {
+  ApprovalPolicy,
+  Candidate,
+  Difficulty,
+  Effort,
+  Kind,
+  Policy,
+  Seat,
+} from "./policy/types.js";
 import {
   capEffort,
   isXhighModel,
@@ -40,6 +48,12 @@ interface DecisionCandidate {
   pool?: string;
   /** Vendor families, on a seat or filtered route. */
   families?: Family[];
+  /**
+   * Present only when the candidate declares them, so launchers can enforce
+   * the worktree-only restriction and the approval mode.
+   */
+  worktreeOnly?: boolean;
+  approvalPolicy?: ApprovalPolicy;
 }
 
 interface Decision {
@@ -55,6 +69,12 @@ interface Decision {
   excludedFamilies?: Family[];
   /** The effort the policy declared, when a seat cap or the xhigh guard lowered it. */
   effortCappedFrom?: string;
+  /**
+   * Present only when the picked candidate declares them, so the launcher can
+   * enforce the worktree-only restriction and the approval mode.
+   */
+  worktreeOnly?: boolean;
+  approvalPolicy?: ApprovalPolicy;
   reason: string;
   fallbacks: DecisionCandidate[];
   capacity: {
@@ -202,10 +222,15 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
     // A fenced candidate is already refused: its telemetry is never read, so
-    // a malformed row for it cannot break the ranking of the rest.
-    const resets = new Map(routed.map(({ profile, fenced }) => [
+    // a malformed row for it cannot break the ranking of the rest. A
+    // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
+    // it is a restricted tail and must not jump ahead of the general workers
+    // just because its quota resets sooner.
+    const resets = new Map(routed.map(({ profile, candidate, fenced }) => [
       profile,
-      fenced === undefined ? nextQuotaReset(profile, quota, now) : Infinity,
+      fenced !== undefined || candidate.worktreeOnly === true
+        ? Infinity
+        : nextQuotaReset(profile, quota, now),
     ]));
     routed.sort((a, b) => {
       const left = resets.get(a.profile) ?? Infinity;
@@ -339,6 +364,10 @@ function decisionCandidate(
     ...(profile.effort ? { effort: profile.effort } : {}),
     provider: profile.provider,
     ...(pool ? { pool } : {}),
+    // Launch-enforcement fields, emitted only when the candidate declares
+    // them so existing decisions keep their exact shape.
+    ...(candidate.worktreeOnly !== undefined ? { worktreeOnly: candidate.worktreeOnly } : {}),
+    ...(candidate.approvalPolicy !== undefined ? { approvalPolicy: candidate.approvalPolicy } : {}),
   };
 }
 

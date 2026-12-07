@@ -138,7 +138,14 @@
       },
       { "harness": "grok", "provider": "grok" },
       { "harness": "cursor", "provider": "cursor", "pool": "auto_usage" },
-      { "harness": "agy", "provider": "agy", "pool": "gemini" }
+      { "harness": "agy", "provider": "agy", "pool": "gemini" },
+      {
+        "harness": "mistral-vibe",
+        "provider": "mistral",
+        "model": "mistral-large-4-0",
+        "worktreeOnly": true,
+        "approvalPolicy": "auto-approve"
+      }
     ]
   },
   "modelFallback": {

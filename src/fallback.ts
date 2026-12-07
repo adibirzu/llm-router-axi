@@ -1,4 +1,5 @@
 import type { Policy } from "./policy/types.js";
+import { identityRefusal, NATIVE_PROVIDER } from "./dispatch-profiles.js";
 
 /**
  * The in-run step-down decision, ported from firstmate's
@@ -105,21 +106,37 @@ export function planStepDown(
     };
   }
 
-  const nextHarness = laneSuccessor(fallbacks.fallbackLanes, harness);
-  if (nextHarness !== undefined) {
-    return {
-      ...base,
-      action: "lane-move",
-      ...(model ? { fromModel: model } : {}),
-      toHarness: nextHarness,
-      toModel: chainOf(fallbacks, nextHarness)[0] ?? "",
-    };
+  // Walk the fallback lanes past any successor that could never launch (an
+  // unpinned mistral-vibe, a model-less local): the move goes to the next
+  // launchable lane, and only when none remains is the fallback exhausted.
+  let refusalReason: string | undefined;
+  let nextHarness = laneSuccessor(fallbacks.fallbackLanes, harness);
+  while (nextHarness !== undefined) {
+    const nextModel = chainOf(fallbacks, nextHarness)[0] ?? "";
+    const refusal = identityRefusal(
+      nextHarness,
+      NATIVE_PROVIDER.get(nextHarness) ?? nextHarness,
+      nextModel || undefined,
+    );
+    if (!refusal) {
+      return {
+        ...base,
+        action: "lane-move",
+        ...(model ? { fromModel: model } : {}),
+        toHarness: nextHarness,
+        toModel: nextModel,
+      };
+    }
+    refusalReason = `fallback lane ${nextHarness} is not launchable: ${refusal}`;
+    nextHarness = laneSuccessor(fallbacks.fallbackLanes, nextHarness);
   }
 
   return {
     ...base,
     action: "exhausted",
     ...(model ? { fromModel: model } : {}),
-    reason: `every model in the '${harness}' chain is depleted and no fallbackLanes successor exists`,
+    reason:
+      refusalReason ??
+      `every model in the '${harness}' chain is depleted and no fallbackLanes successor exists`,
   };
 }

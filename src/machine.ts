@@ -77,6 +77,15 @@ const WORKER_NAMES = [
   "agy",
 ];
 
+/**
+ * Worker names that match only exactly: as the whole comm, or as a whole
+ * path/word component of an interpreter's argv. `vibe` is in this list
+ * because the Vibe desktop app ships `vibe-app-server` and `vibe-kanban`
+ * daemons that would otherwise match a `vibe-` prefix; they are app
+ * services, not coding-agent invocations.
+ */
+const EXACT_WORKER_NAMES = ["vibe"];
+
 const TEST_RUNNER_RE =
   /(?:^|[\s/])(vitest|jest|mocha|ava|tap|pytest|phpunit|rspec|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn (?:run )?test|bun (?:run )?test|deno test|gradle (?:run )?test|mvn (?:run )?test)(?:$|[\s])/;
 
@@ -173,11 +182,12 @@ function baseName(path: string): string {
  * The adapter a command basename names, if any: an exact adapter name, or an
  * adapter followed by `-`, `_`, or `.` (e.g. `codex.js`, `muse-bin-1`). Exact
  * equality is checked across the whole list first so `pi-signed` resolves to
- * itself rather than to the `pi` prefix. Deliberately not a bare substring:
- * `pip` must never read as `pi`.
+ * itself rather than to the `pi` prefix, and the exact-only names match
+ * nothing beyond themselves (`vibe-app-server` is not a `vibe` worker).
+ * Deliberately not a bare substring: `pip` must never read as `pi`.
  */
 function namesWorkerMatch(value: string): string | null {
-  if (WORKER_NAMES.includes(value)) return value;
+  if (WORKER_NAMES.includes(value) || EXACT_WORKER_NAMES.includes(value)) return value;
   for (const name of WORKER_NAMES) {
     if (value.startsWith(`${name}-`) || value.startsWith(`${name}_`) || value.startsWith(`${name}.`)) {
       return name;
@@ -189,12 +199,18 @@ function namesWorkerMatch(value: string): string | null {
 /**
  * The adapter named as a whole path or word component of an interpreter's argv,
  * anchored on both sides for the same reason (`python -m pi` matches; the `pi`
- * inside `pip` does not).
+ * inside `pip` does not). Prefix-matchable names also accept a following `-`,
+ * `_`, `.`, or `/`; exact-only names require the component to be exactly the
+ * name, so `.../vibe-kanban/server.js` does not read as a `vibe` worker.
  */
 function argvNamesWorkerMatch(value: string): string | null {
   for (const name of WORKER_NAMES) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`(^|/|\\s)${escaped}([-_./]|\\s|$)`).test(value)) return name;
+  }
+  for (const name of EXACT_WORKER_NAMES) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(^|/|\\s)${escaped}(/|\\s|$)`).test(value)) return name;
   }
   return null;
 }

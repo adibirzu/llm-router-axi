@@ -84,8 +84,9 @@ function opencodeUsage(percentRemaining = 94): unknown {
 }
 
 /**
- * The Mac capture shape behind P2c: the default 13-candidate `workers` chain
- * with OpenCode Go's weekly window at 76% while Grok carries 100% headroom and
+ * The Mac capture shape behind P2c: the default 14-candidate `workers` chain
+ * (the mistral-vibe tail has no telemetry row here, so it is refused) with
+ * OpenCode Go's weekly window at 76% while Grok carries 100% headroom and
  * a known spendPriority. Chain order (deepseek first) must win anyway.
  */
 function macCaptureUsage(): unknown {
@@ -587,10 +588,16 @@ describe("explain", () => {
       candidates: Array<{ rank: number; model: string; decision: string }>;
     };
     expect(report.selected?.model).toBe("opencode-go/deepseek-v4.1-flash");
-    expect(report.candidates).toHaveLength(13);
-    expect(report.candidates.every((row) => row.decision === "eligible")).toBe(true);
+    expect(report.candidates).toHaveLength(14);
+    expect(
+      report.candidates.slice(0, 13).every((row) => row.decision === "eligible"),
+    ).toBe(true);
+    expect(report.candidates[13]).toMatchObject({
+      harness: "mistral-vibe",
+      decision: "refused",
+    });
     expect(report.candidates.map((row) => row.rank)).toEqual(
-      Array.from({ length: 13 }, (_, index) => index + 1),
+      Array.from({ length: 14 }, (_, index) => index + 1),
     );
     expect(report.candidates[0]?.model).toBe("opencode-go/deepseek-v4.1-flash");
 
@@ -606,7 +613,7 @@ describe("explain", () => {
       usageFile,
     ]);
     expect(toonOutput.exitCode).toBe(0);
-    expect(toonOutput.output).toContain("candidates[13]{rank,");
+    expect(toonOutput.output).toContain("candidates[14]{rank,");
   });
 
   it("omits the selected line when no candidate is eligible", async () => {

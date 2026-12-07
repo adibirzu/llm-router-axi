@@ -71,6 +71,40 @@ describe("in-run step-down chain", () => {
     expect(step).toMatchObject({ action: "lane-move", toHarness: "grok", toModel: "" });
   });
 
+  it("fails closed when a lane move lands on mistral-vibe without a model pin", () => {
+    const policy = cloneDefault();
+    policy.modelFallbackCycles = [];
+    policy.modelFallback = { claude: ["sonnet"] };
+    policy.fallbackLanes = ["claude", "mistral-vibe"];
+    const step = planStepDown(policy, "claude", "sonnet");
+    expect(step.action).toBe("exhausted");
+    expect(step.toHarness).toBeUndefined();
+    expect(step.reason).toContain("mistral-vibe");
+    expect(step.reason).toContain("model pin");
+  });
+
+  it("skips an unlaunchable fallback lane and moves on to the next launchable one", () => {
+    const policy = cloneDefault();
+    policy.modelFallbackCycles = [];
+    policy.modelFallback = { claude: ["sonnet"] };
+    policy.fallbackLanes = ["claude", "mistral-vibe", "grok"];
+    const step = planStepDown(policy, "claude", "sonnet");
+    expect(step).toMatchObject({ action: "lane-move", toHarness: "grok", toModel: "" });
+  });
+
+  it("lane-moves to mistral-vibe at its pinned chain head when the policy declares one", () => {
+    const policy = cloneDefault();
+    policy.modelFallbackCycles = [];
+    policy.modelFallback = { claude: ["sonnet"], "mistral-vibe": ["mistral-large-4-0"] };
+    policy.fallbackLanes = ["claude", "mistral-vibe"];
+    const step = planStepDown(policy, "claude", "sonnet");
+    expect(step).toMatchObject({
+      action: "lane-move",
+      toHarness: "mistral-vibe",
+      toModel: "mistral-large-4-0",
+    });
+  });
+
   it("reports exhausted when no chain or lane successor is left", () => {
     const policy = cloneDefault();
     policy.modelFallbackCycles = [];

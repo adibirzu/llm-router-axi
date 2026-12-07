@@ -180,6 +180,13 @@ function checkCandidateIdentities(policy: Policy): PolicyIssue[] {
   const check = (candidate: Candidate, path: string): void => {
     const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
     if (refusal) issues.push({ path, message: refusal });
+    if (candidate.approvalPolicy === "auto-approve" && candidate.worktreeOnly !== true) {
+      issues.push({
+        path,
+        message:
+          "approvalPolicy auto-approve requires worktreeOnly: true (auto-approve is admitted only inside isolated worktrees)",
+      });
+    }
   };
   for (const [name, group] of Object.entries(policy.candidateGroups)) {
     group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));

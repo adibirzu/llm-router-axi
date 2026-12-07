@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { identityRefusal, parseDispatchProfiles } from "../src/dispatch-profiles.js";
 import { validatePolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { candidateToProfile } from "../src/usage.js";
@@ -81,6 +82,59 @@ describe("policy local candidates", () => {
 
   it("still refuses a harness outside the enum", () => {
     expect(validatePolicy(localPolicy([{ harness: "ollama", provider: "local" }])).ok).toBe(false);
+  });
+
+  // Open-weight Mistral and GLM lines are routinely self-hosted on the
+  // fleet's own gateways, so naming one must not make a local route metered.
+  it.each([
+    "ollama/ministral-3:14b",
+    "litellm/devstral-small",
+    "vllm/mixtral-8x7b",
+    "local/mistral-7b",
+    "ollama/zai-glm-5.3-flash",
+  ])("admits the open-weight model %s on provider local", (model) => {
+    expect(identityRefusal("opencode", "local", model)).toBeNull();
+    expect(
+      validatePolicy(localPolicy([{ harness: "opencode", provider: "local", model }])),
+    ).toMatchObject({ ok: true });
+    const [parsed] = parseDispatchProfiles(
+      JSON.stringify({ harness: "local", provider: "local", model }),
+    );
+    expect(parsed.profile.model).toBe(model);
+  });
+
+  it("still refuses proprietary vendor names on provider local", () => {
+    expect(identityRefusal("opencode", "local", "ollama/opus-5-5")).toContain("claude family");
+    expect(identityRefusal("opencode", "local", "ollama/o3")).toContain("codex family");
+    expect(identityRefusal("opencode", "local", "litellm/gpt5")).toContain("codex family");
+  });
+
+  // Regression: the open-weight Mistral lines (Mistral Large 3 and Small 3
+  // are Apache-2.0 open weight) are routinely self-hosted, so they stay
+  // admissible on provider local exactly as before the API-only refusal.
+  it.each([
+    "ollama/mistral-small:24b",
+    "vllm/mistral-small-3.2-24b-instruct",
+    "ollama/mistral-large:123b",
+    "adi-mistral-small-3",
+  ])("admits the open-weight Mistral model %s on provider local", (model) => {
+    expect(identityRefusal("opencode", "local", model)).toBeNull();
+    expect(
+      validatePolicy(localPolicy([{ harness: "opencode", provider: "local", model }])),
+    ).toMatchObject({ ok: true });
+  });
+
+  it("routes a locally served ministral model with no mistral telemetry at all", async () => {
+    sandbox.writePolicy(
+      localPolicy([{ harness: "opencode", provider: "local", model: "ollama/ministral-3:14b" }]),
+    );
+    const result = await run(["route", ...SHIP, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.output)).toMatchObject({
+      harness: "opencode",
+      provider: "local",
+      model: "ollama/ministral-3:14b",
+    });
   });
 });
 

@@ -319,8 +319,12 @@ export const POLICY_SCHEMA = {
         "opencode",
         "copilot",
         "cline",
+        "mistral-vibe",
         "local",
       ],
+    },
+    approvalPolicy: {
+      enum: ["ask", "accept-edits", "smart-approve", "auto-approve"],
     },
     candidate: {
       type: "object",
@@ -335,6 +339,16 @@ export const POLICY_SCHEMA = {
         needs: {
           type: "array",
           items: { type: "string", minLength: 1 },
+        },
+        worktreeOnly: {
+          type: "boolean",
+          description:
+            "Restrict this candidate to isolated (Orca worktree) working directories; required before approvalPolicy may be auto-approve.",
+        },
+        approvalPolicy: {
+          $ref: "#/definitions/approvalPolicy",
+          description:
+            "Approval mode the launch may use. auto-approve is admitted only when worktreeOnly is true (enforced by validatePolicy).",
         },
       },
     },
