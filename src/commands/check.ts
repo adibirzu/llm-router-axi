@@ -179,7 +179,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       ]));
 }
 
-function overrideChain(policy: Policy, harness: string, model: string): Candidate[] {
+export function overrideChain(policy: Policy, harness: string, model: string): Candidate[] {
   let generic: Candidate[] | undefined;
   for (const group of Object.values(policy.candidateGroups)) {
     if (group.some((candidate) => candidate.harness === harness && candidate.model === model)) {

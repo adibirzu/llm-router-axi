@@ -6,7 +6,7 @@ import { main } from "../src/cli.js";
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { acquirePrivateGatewaySlot, activePrivateGatewaySlots, releasePrivateGatewaySlot } from "../src/private-gateway.js";
-import { buildSeatbeltProfile, launchPrivateGateway, type LaunchRunner } from "../src/private-gateway-launcher.js";
+import { buildSeatbeltProfile, canApplySeatbelt, launchPrivateGateway, type LaunchRunner } from "../src/private-gateway-launcher.js";
 
 let dir = "";
 let savedExitCode: number | undefined;
@@ -49,11 +49,11 @@ function writePolicy(): void {
     },
   };
   policy.candidateGroups.workers = [
-    { harness: "opencode", provider: "litellm-inkling", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling" },
+    { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling" },
     { harness: "codex", provider: "codex", model: "gpt-5.6" },
   ];
   policy.kinds.ship.medium.candidates = [
-    { harness: "opencode", provider: "litellm-inkling", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling" },
+    { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling" },
     { harness: "codex", provider: "codex", model: "gpt-5.6" },
   ];
   mkdirSync(configDir(), { recursive: true });
@@ -257,6 +257,27 @@ describe("launchPrivateGateway", () => {
     expect(result).toMatchObject({ ok: true, exitCode: 0 });
     expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile() })).toBe(0);
     expect(existsSync(join(noncePath as string, ".."))).toBe(false);
+  });
+
+  it.runIf(canApplySeatbelt())("runs a real 0o700 child under real /usr/bin/sandbox-exec", async () => {
+    const scriptPath = join(dir, "stub-opencode.sh");
+    writeFileSync(scriptPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    chmodSync(scriptPath, 0o700);
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+    const result = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      opencodeBin: scriptPath,
+      fetchImpl: modelsOk as typeof fetch,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      exitCode: 0,
+      activeSlotsDuringRun: 1,
+      activeSlotsAfter: 0,
+    });
   });
 
   it("refuses at capacity and releases its lease when the child fails", async () => {

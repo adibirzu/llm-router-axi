@@ -6,6 +6,7 @@ import { classifyCommand, CLASSIFY_HELP } from "./commands/classify.js";
 import { checkCommand, CHECK_HELP } from "./commands/check.js";
 import { doctorCommand, DOCTOR_HELP } from "./commands/doctor.js";
 import { explainCommand, EXPLAIN_HELP } from "./commands/explain.js";
+import { launchCommand, LAUNCH_HELP } from "./commands/launch.js";
 import { pickCommand, PICK_HELP } from "./commands/pick.js";
 import { policyCommand } from "./commands/policy.js";
 import { recordCommand, RECORD_HELP } from "./commands/record.js";
@@ -23,9 +24,9 @@ export { DESCRIPTION };
 
 const LANE_COUNT = 15;
 
-export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow> [flags]
-commands[12]:
-  policy=<init|show|validate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow
+export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch> [flags]
+commands[13]:
+  policy=<init|show|validate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch
   route chain=<harness step-down walk>
   shadow report=<read-only shadow ledger summary>
 flags[2]:
@@ -46,6 +47,7 @@ examples:
   llm-router-axi pick --task "Fix the login retry bug" --candidate opencode:opencode-go/qwen3.8-flash --candidate claude:claude-opus
   llm-router-axi doctor
   llm-router-axi shadow report
+  llm-router-axi launch --harness codex --model gpt-5.6 -- probe-arg
 `;
 
 export type MainOptions = {
@@ -74,6 +76,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
       record: (args) => recordCommand(args),
       policy: (args) => policyCommand(args),
       shadow: (args) => shadowCommand(args),
+      launch: (args) => launchCommand(args),
     },
     home: () => homeView(),
     getCommandHelp: (command) => {
@@ -104,6 +107,8 @@ export async function main(options: MainOptions = {}): Promise<void> {
           return RECORD_HELP;
         case "shadow":
           return SHADOW_HELP;
+        case "launch":
+          return LAUNCH_HELP;
         default:
           // `policy` owns per-subcommand help inside its handler.
           return undefined;
