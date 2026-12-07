@@ -95,8 +95,9 @@ fallbacks[], capacity{ok,measured}`. A candidate declaring `worktreeOnly` or
 launcher can enforce the worktree-only restriction and the approval mode.
 A worktree-only candidate may also opt into the unknown-quota lane with
 `unknownQuota: { "allow": true, "maxConcurrent": 2 }`: on fresh telemetry that
-carries no quota figure at all (no numeric window or pool percentage,
-semantics not `known`) it is admitted at cost 0, always ranked after every
+carries no quota figure at all (no numeric `percentRemaining`,
+`percentUsed`, or `credits.remaining`, semantics not `known`) it is
+admitted at cost 0, always ranked after every
 candidate with a real quota percentage (never through `preferExpiring`), and
 refused when `maxConcurrent` or more workers of its harness are already
 running (the cap counts the worker being started and is best-effort, not a

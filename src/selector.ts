@@ -343,7 +343,7 @@ function numericField(value: unknown): number | null {
  * True when the provider telemetry carries any quota figure at all: a
  * numeric `percentRemaining` or `percentUsed` on any window or pool
  * (whatever its value — overdrawn, exhausted, and negative all count as
- * real data), a numeric `credits.remaining` on the provider row or a window,
+ * real data), a numeric `credits.remaining` on the provider row,
  * a `known` quota-semantics status (top level or any scope), or a numeric
  * `effectivePercentRemaining` on any availability scope. Only when none of
  * those are present is the telemetry positive evidence of an unknown quota.

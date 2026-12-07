@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -268,6 +269,71 @@ describe("unknown-quota lane routing", () => {
       expect(result.exitCode).toBe(1);
       expect(result.output).toContain("unreadable");
       expect(result.output).not.toContain("0/2");
+    } finally {
+      delete process.env.LLM_ROUTER_MACHINE_PS_COMM;
+      delete process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+    }
+  });
+
+  it("keeps the global agent ceiling when the argv ps snapshot fails (12 agents, ceiling 10)", async () => {
+    sandbox.writePolicy(vibePolicy());
+    // No agents pinned in the fixture, so the live ps probe runs: the comm
+    // replay carries 12 claude workers, the argv replay file is missing.
+    const comm = Array.from({ length: 12 }, (_, i) => `  ${101 + i}     1    4096 claude`).join("\n");
+    const commFile = join(sandbox.dir(), "comm.ps");
+    writeFileSync(commFile, comm);
+    process.env.LLM_ROUTER_MACHINE_PS_COMM = commFile;
+    process.env.LLM_ROUTER_MACHINE_PS_ARGV = join(sandbox.dir(), "missing.argv.ps");
+    process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
+      loadPerCore: 0.1,
+      memoryFreePct: 60,
+      memoryPressure: "normal",
+      swapUsedPct: 5,
+      swapouts: 0,
+      suiteSlotFree: true,
+      suiteCount: 0,
+      llamaParallel: 2,
+      llamaSlotsTotal: 2,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+    try {
+      const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("10-agent ceiling");
+      expect(result.output).toContain("agents=12");
+    } finally {
+      delete process.env.LLM_ROUTER_MACHINE_PS_COMM;
+      delete process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+    }
+  });
+
+  it("still refuses the lane as unreadable when only the argv ps snapshot fails", async () => {
+    sandbox.writePolicy(vibePolicy());
+    // Comm replay has one vibe worker (agents=1, under the ceiling), argv
+    // replay missing: the root list must be null, so the lane fails closed.
+    const commFile = join(sandbox.dir(), "comm.ps");
+    writeFileSync(commFile, "  101     1    4096 vibe");
+    process.env.LLM_ROUTER_MACHINE_PS_COMM = commFile;
+    process.env.LLM_ROUTER_MACHINE_PS_ARGV = join(sandbox.dir(), "missing.argv.ps");
+    process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
+      loadPerCore: 0.1,
+      memoryFreePct: 60,
+      memoryPressure: "normal",
+      swapUsedPct: 5,
+      swapouts: 0,
+      suiteSlotFree: true,
+      suiteCount: 0,
+      llamaParallel: 2,
+      llamaSlotsTotal: 2,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+    try {
+      const result = await routeJson(sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL])));
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("unreadable");
+      expect(result.output).not.toContain("cost 0");
     } finally {
       delete process.env.LLM_ROUTER_MACHINE_PS_COMM;
       delete process.env.LLM_ROUTER_MACHINE_PS_ARGV;

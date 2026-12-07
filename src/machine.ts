@@ -323,18 +323,28 @@ export type FleetReading = {
  *
  * `excludePids` drops this process's own transient probe tree only (see
  * `processTreePids`); it must never exclude an unrelated agent.
+ *
+ * When the argv snapshot is missing, `agents`/`procs`/`residentMb` still
+ * come from the comm snapshot (usage-axi parity, so the agent ceiling keeps
+ * applying), but `roots` is `null`: the root list would miss
+ * interpreter-hosted workers, so it is unreadable rather than partial.
  */
 export function readFleet(
   commSnapshot: string | null,
   argvSnapshot: string | null,
   excludePids: ReadonlySet<number> = new Set(),
 ): FleetReading {
-  // Either snapshot missing makes the reading unreadable: without the argv
-  // snapshot, interpreter-hosted workers (node/python running an agent) are
-  // silently missed and the count would be a non-null undercount.
-  if (!commSnapshot || !argvSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
+  // No comm snapshot: nothing can be counted at all.
+  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
+  // A missing argv snapshot still leaves the comm-based agent count intact
+  // (matching usage-axi's readFleet, so the global agent ceiling keeps
+  // applying), but the invocation-root list is unreadable: interpreter-
+  // hosted workers (node/python running an agent) would be silently missed,
+  // so roots is null, never a partial list, and root-counting callers fail
+  // closed.
+  const argvMissing = !argvSnapshot;
   const argv = new Map<number, string>();
-  for (const line of argvSnapshot.split("\n")) {
+  for (const line of (argvSnapshot ?? "").split("\n")) {
     const parsed = argvFrom(line);
     if (parsed) argv.set(parsed.pid, parsed.args);
   }
@@ -385,7 +395,12 @@ export function readFleet(
       current = next;
     }
   }
-  return { agents: roots.length, procs, residentMb: Math.floor(residentKb / 1024), roots };
+  return {
+    agents: roots.length,
+    procs,
+    residentMb: Math.floor(residentKb / 1024),
+    roots: argvMissing ? null : roots,
+  };
 }
 
 /**

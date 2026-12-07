@@ -112,19 +112,22 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     }
   });
 
-  it("returns a null root list (never an empty one) when either snapshot is unreadable", () => {
+  it("returns a null root list (never a partial one) when a snapshot is unreadable", () => {
     const comm = "  100     1    4096 vibe";
-    for (const [commSnap, argvSnap] of [
-      [null, null],
-      [null, "100 vibe"],
-      ["", ""],
-      [comm, null], // comm ps ok but argv ps failed: interpreter-hosted workers would be missed
-      [comm, ""],
-    ] as const) {
+    // No comm snapshot: nothing can be counted at all.
+    for (const [commSnap, argvSnap] of [[null, null], [null, "100 vibe"], ["", ""]] as const) {
       const fleet = readFleet(commSnap, argvSnap);
-      expect(fleet.agents, `comm=${JSON.stringify(commSnap)} argv=${JSON.stringify(argvSnap)}`).toBeNull();
-      // null, not []: a caller counting roots must fail closed on an
-      // unreadable snapshot instead of reading a partial list as a count.
+      expect(fleet.agents).toBeNull();
+      expect(fleet.roots).toBeNull();
+    }
+    // Comm snapshot present but argv missing: the agent count still comes
+    // from comm (so the global agent ceiling keeps applying, matching
+    // usage-axi's readFleet), but the invocation-root list is null — a
+    // caller counting roots must fail closed instead of reading a partial
+    // list (interpreter-hosted workers would be missed).
+    for (const argvSnap of [null, ""]) {
+      const fleet = readFleet(comm, argvSnap);
+      expect(fleet.agents).toBe(1);
       expect(fleet.roots).toBeNull();
     }
   });
