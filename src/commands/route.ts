@@ -62,11 +62,14 @@ inputs:
   --usage-json <path>          usage telemetry fixture instead of usage-axi
   --now <epoch>                fix the current epoch second (test seam)
   --json                       emit the same decision as JSON
-  --flags                      print exactly ${FM_SPAWN_FLAGS}; in --mcp-mode none the
-                               harness's zero-MCP launch flags follow on the same line
+  --flags                      print exactly ${FM_SPAWN_FLAGS}; a pick declaring worktreeOnly/
+                               approvalPolicy appends --worktree-only and --approval-policy <mode>;
+                               in --mcp-mode none the harness's zero-MCP launch flags follow on the same line
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
     a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
+    a candidate declaring worktreeOnly/approvalPolicy adds those two fields, so launchers
+    can enforce the worktree-only restriction and the approval mode
     an active --mcp-mode adds mcp{mode,enforced,coverage,harnessFlags,note}
 flags[${ROUTE_FLAGS.length + 1}]:
 ${ROUTE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
@@ -177,9 +180,10 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
 }
 
 /**
- * `--flags` prints exactly the fm-spawn flags, omitting an unset axis. With
- * an MCP plan it appends that plan's harness-native launch flags and nothing
- * else.
+ * `--flags` prints exactly the fm-spawn flags, omitting an unset axis. A pick
+ * declaring `worktreeOnly`/`approvalPolicy` appends those two launcher flags
+ * after them, so a `--flags` consumer sees the restriction. With an MCP plan
+ * the plan's harness-native launch flags follow on the same line.
  */
 function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   const decision = result.decision;
@@ -189,6 +193,8 @@ function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   const parts = [`--harness ${decision.harness}`];
   if (decision.model) parts.push(`--model ${decision.model}`);
   if (decision.effort) parts.push(`--effort ${decision.effort}`);
+  if (decision.worktreeOnly) parts.push("--worktree-only");
+  if (decision.approvalPolicy) parts.push(`--approval-policy ${decision.approvalPolicy}`);
   return [...parts, ...(mcp?.harnessFlags ?? [])].join(" ");
 }
 

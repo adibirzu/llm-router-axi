@@ -97,7 +97,9 @@ rule, or a rule with no fence, routes the full chain.
 `preferExpiring` overrides that setting. The router uses the earliest future
 `resetsAt` among usable quota windows in each candidate's scope. Candidates
 with a future reset rank first. Tied reset times and candidates with no future
-reset retain their declared order. Reserve, freshness, cooldown, and capacity
+reset retain their declared order. A `worktreeOnly` candidate counts as having
+no future reset in user policies too, so listing one first does not shield it
+from the re-sort. Reserve, freshness, cooldown, and capacity
 checks still apply. When a policy omits both reset preferences it uses the
 declared order. `select` keeps its Firstmate ranking.
 
@@ -120,7 +122,11 @@ from the router in P3:
 `route chain --harness H [--model M]` reproduces the fork script's walk: the
 entry after the recorded model, a model outside its chain steps to the chain
 head, a walked-out cyclic lane wraps to its head, else the next
-`fallbackLanes` harness, else `exhausted`. `fm-model-fallback.sh` keeps its
+`fallbackLanes` harness, else `exhausted`. A successor lane that could never
+launch (an unpinned `mistral-vibe`, a model-less `local`) is skipped, never
+reported as a move with an empty `to_model`; the walk continues to the next
+launchable lane and only then reports `exhausted`, with the last identity
+refusal as the reason. `fm-model-fallback.sh` keeps its
 evidence classification and cursor; only the chain walk moves here.
 
 ### 2.1 Candidate groups
@@ -134,7 +140,21 @@ A candidate declares the identity the router needs to price and spawn it:
 
 - `harness` is one of `claude`, `codex`, `grok`, `cursor`, `agy`, `opencode`
   (the firstmate selector's native set plus `opencode`), `copilot`, `cline`,
-  or `local` (§2.6).
+  `mistral-vibe`, or `local` (§2.6). `mistral-vibe` is native to provider
+  `mistral` — the metered `mistral` identity is refused on any other harness
+  with `provider mistral is metered only on the mistral-vibe harness` — and
+  requires an explicit `model` pin: `policy validate`, `route`, and `select`
+  refuse an unpinned lane with `native harness mistral-vibe requires an
+  explicit model pin`. The pin check proves a model is declared and non-empty;
+  no launcher-side guard yet verifies which model actually ran (an open
+  fm-spawn follow-up, not implemented here).
+- `worktreeOnly: true` restricts the candidate to isolated (Orca worktree)
+  working directories, and `approvalPolicy` names the approval mode the launch
+  may use (`ask`, `accept-edits`, `smart-approve`, `auto-approve`).
+  `auto-approve` is admitted only together with `worktreeOnly: true`
+  (`policy validate` refuses otherwise), and `route` emits both fields in the
+  decision and `--json` when the candidate declares them, so the launcher can
+  enforce them.
 - `provider` is the `usage-axi` provider id used to join telemetry. OpenCode
   profiles carry an explicit provider; `opencode` is valid for either pool and
   lets routing choose the live telemetry row, while `opencode-go` is valid only
@@ -152,7 +172,12 @@ A candidate declares the identity the router needs to price and spawn it:
 Groups keep the doctrine declared once. `workers` is the ordered
 `ship`/`scout` chain, `reviewers` is the review chain, `architects` the
 Claude/Codex pair, and `reviewers-escalated` adds Claude/Codex so a `hard` review
-can escalate one level up. A lane may also inline a candidate object.
+can escalate one level up. The `workers` tail ends with the `mistral-vibe` lane
+pinned to `mistral-large-4-0` (worktree-only auto-approve), so a fresh install
+routes to Vibe only behind every other worker: because it declares
+`worktreeOnly`, `spendPriority.preferExpiring` never re-sorts it ahead of the
+general workers, whatever the quota reset times are. A lane may also inline a
+candidate object.
 
 ### 2.2 Lanes
 
@@ -244,10 +269,14 @@ is local. The rule is positive, not a list of known cloud routes, and
   `provider local cannot run a metered model (<prefix>/ prefix)`.
 - **Not a cloud vendor's name.** The name, bare or behind a local prefix, is
   read by the same recognizer that assigns vendor families (§2.7), together
-  with the family alias table. If it points at any family but `local` (for
-  example `o3`, `gpt5`, `sol`, `opus-5-5`, `gemini-4-neon-high`,
-  `cursor-fast`), it is refused with
-  `provider local cannot run a metered model (<family> family)`. One table
+  with the family alias table. If it points at any family but `local` or a
+  self-hostable one (for example `o3`, `gpt5`, `sol`, `opus-5-5`,
+  `gemini-4-neon-high`, `cursor-fast`), it is refused with
+  `provider local cannot run a metered model (<family> family)`. The open-weight
+  Mistral and GLM lines (`ministral`, `devstral`, `mixtral`, `zai-glm-*`) are
+  self-hostable, so `ollama/ministral-3:14b` or `vllm/mixtral-8x7b` stay
+  admissible, and so do the open-weight `mistral-large`/`mistral-small` lines
+  (`ollama/mistral-small:24b`, `ollama/mistral-large:123b`). One table
   serves both jobs, so a name cannot be a cloud model when a critic is chosen
   and a free one when a local candidate is admitted.
 
@@ -287,6 +316,8 @@ the names each answers to are:
 | `grok` | `xai` |
 | `cursor` | |
 | `opencode` | |
+| `mistral` | |
+| `zai` | |
 | `local` | `litellm` |
 
 A candidate's families come from two kinds of evidence, read separately.
@@ -298,9 +329,13 @@ A candidate's families come from two kinds of evidence, read separately.
    only: `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `fable` for
    `claude`; `codex`, `openai`, `gpt`, `chatgpt`, `o1`, `o3`, `o4`, `sol`, `terra` for
    `codex`; `gemini`, `google` for `gemini`; `grok`, `xai` for `grok`;
-   `local`, `litellm` for `local`. Harness names are not in this list, so a
-   harness prefix in a model id (`agy/opus-5-5-high`, `opencode/big-pickle`)
-   says nothing about the vendor.
+   `mistral`, `devstral`, `codestral`, `ministral`, `pixtral`, `mixtral` for
+   `mistral`; `zai` for `zai`; `local`, `litellm` for `local`. Harness names
+   are not in this list, so a harness prefix in a model id
+   (`agy/opus-5-5-high`, `opencode/big-pickle`) says nothing about the vendor.
+   `zai` keys on the prefix only, so `zai-glm-*` is the `zai` family and never
+   `mistral` by model id alone (the harness and provider can still add
+   `mistral` under the any-match rule, which errs closed).
 
 Each string is split on punctuation, and a token matches whole (`o3`) or on
 its leading letters (`gpt5` as `gpt`). So `agy` running `gemini-4-neon-high`
@@ -453,11 +488,16 @@ decision:
 
 - `--json` emits the same object as JSON.
 - `--flags` prints exactly `--harness X --model Y --effort Z` for `fm-spawn`
-  (an unset axis is omitted; nothing else is printed).
+  (an unset axis is omitted). A pick declaring `worktreeOnly`/`approvalPolicy`
+  appends `--worktree-only` and `--approval-policy <mode>` after them, so a
+  `--flags` consumer sees the restriction.
 - `reason` and every fallback reuse the selector's diagnostic vocabulary (§5).
 - A kind route with none of the seat flags prints exactly the fields above.
   A seat or `--exclude-family` route adds `seat`, `families` (the picked
   candidate's), `excludedFamilies`, and `effortCappedFrom` where they apply.
+  A candidate declaring `worktreeOnly` or `approvalPolicy` adds those fields,
+  in the decision and in every `fallbacks[]` entry that declares them, so the
+  launcher can enforce the worktree-only restriction and the approval mode.
 
 **MCP mode.** `--mcp-mode none|project` says how many MCP servers the launch
 should start. It defaults to `none` on a seat route and is unset on a kind

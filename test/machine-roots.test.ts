@@ -61,6 +61,46 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     ]);
   });
 
+  it("counts a running Vibe CLI invocation as one worker root and collapses its children", () => {
+    const comm = [
+      "  400     1    4096 vibe",
+      "  401   400    1024 node",
+      "  500     1    8192 node",
+    ].join("\n");
+    const argv = [
+      "400 vibe --model mistral-large-4-0",
+      "401 node /Users/adi/.local/share/vibe/worker.js",
+      "500 node /Users/adi/.local/bin/vibe",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(2);
+    expect(fleet.roots).toEqual([
+      { pid: 400, comm: "vibe", match: "vibe", via: "comm" },
+      { pid: 500, comm: "node", match: "vibe", via: "argv" },
+    ]);
+  });
+
+  it("does not count the Vibe desktop app or kanban daemon as a worker", () => {
+    // `vibe` matches exactly (a whole comm or a whole argv path/word
+    // component): the desktop app's `vibe-app-server` and `vibe-kanban` are
+    // long-lived app daemons, not coding-agent invocations.
+    const comm = [
+      "  400     1    4096 vibe",
+      "  471     1    4096 vibe-app-server",
+      "  472   471    1024 node",
+      "  473     1    2048 vibe-kanban",
+    ].join("\n");
+    const argv = [
+      "400 vibe --model mistral-large-4-0",
+      "471 /Applications/Vibe.app/Contents/MacOS/vibe-app-server",
+      "472 node /Applications/Vibe.app/Contents/Resources/vibe-kanban/server.js",
+      "473 vibe-kanban",
+    ].join("\n");
+    const fleet = readFleet(comm, argv);
+    expect(fleet.agents).toBe(1);
+    expect(fleet.roots).toEqual([{ pid: 400, comm: "vibe", match: "vibe", via: "comm" }]);
+  });
+
   it("reproduces usage-axi's vendored invocation-root goldens (codex-triple, cursor-daemon)", () => {
     for (const name of ["codex-triple", "cursor-daemon"]) {
       const { comm, argv, golden } = readFixture(name);

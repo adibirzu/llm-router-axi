@@ -9,7 +9,10 @@ export type Harness =
   | "opencode"
   | "copilot"
   | "cline"
+  | "mistral-vibe"
   | "local";
+
+export type ApprovalPolicy = "ask" | "accept-edits" | "smart-approve" | "auto-approve";
 
 export type Kind = "ship" | "scout" | "review" | "architecture" | "admin";
 
@@ -57,6 +60,16 @@ export interface Candidate {
   needs?: string[];
   /** Name of a `privateGateways` entry this candidate routes through. */
   privateGateway?: string;
+  /**
+   * Restrict this candidate to isolated (Orca worktree) working directories.
+   * Required before `approvalPolicy` may be `"auto-approve"`.
+   */
+  worktreeOnly?: boolean;
+  /**
+   * Approval mode the launch may use. `"auto-approve"` is admitted only when
+   * `worktreeOnly` is true (enforced by validatePolicy).
+   */
+  approvalPolicy?: ApprovalPolicy;
 }
 
 export interface DifficultyLane {
