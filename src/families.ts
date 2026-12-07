@@ -66,15 +66,6 @@ const MODEL_VENDOR_BY_NAME = byName({
  */
 export const SELF_HOSTABLE_FAMILIES: ReadonlySet<Family> = new Set(["local", "mistral", "zai"]);
 
-/**
- * Model lines inside the self-hostable families that exist only as hosted API
- * endpoints — no open weights to self-serve — so naming one on the local
- * provider is still a metered route (`litellm/mistral-large-4-0` skips no
- * telemetry or reserve). The open-weight lines (`mistral-7b`, `mixtral`,
- * `ministral`, `devstral`, `codestral`, `pixtral`, `zai-glm-*`) stay local.
- */
-export const API_ONLY_MODEL_LINES = ["mistral-large", "mistral-medium", "mistral-small"] as const;
-
 function byName(
   table: Readonly<Partial<Record<Family, readonly string[]>>>,
 ): ReadonlyMap<string, Family> {

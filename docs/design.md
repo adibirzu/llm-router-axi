@@ -97,7 +97,9 @@ rule, or a rule with no fence, routes the full chain.
 `preferExpiring` overrides that setting. The router uses the earliest future
 `resetsAt` among usable quota windows in each candidate's scope. Candidates
 with a future reset rank first. Tied reset times and candidates with no future
-reset retain their declared order. Reserve, freshness, cooldown, and capacity
+reset retain their declared order. A `worktreeOnly` candidate counts as having
+no future reset in user policies too, so listing one first does not shield it
+from the re-sort. Reserve, freshness, cooldown, and capacity
 checks still apply. When a policy omits both reset preferences it uses the
 declared order. `select` keeps its Firstmate ranking.
 
@@ -273,9 +275,8 @@ is local. The rule is positive, not a list of known cloud routes, and
   `provider local cannot run a metered model (<family> family)`. The open-weight
   Mistral and GLM lines (`ministral`, `devstral`, `mixtral`, `zai-glm-*`) are
   self-hostable, so `ollama/ministral-3:14b` or `vllm/mixtral-8x7b` stay
-  admissible — but the API-only lines (`mistral-large`, `mistral-medium`,
-  `mistral-small`) have no open weights to self-serve and are refused with
-  `provider local cannot run a metered model (<line> is API-only)`. One table
+  admissible, and so do the open-weight `mistral-large`/`mistral-small` lines
+  (`ollama/mistral-small:24b`, `ollama/mistral-large:123b`). One table
   serves both jobs, so a name cannot be a cloud model when a critic is chosen
   and a free one when a local candidate is admitted.
 

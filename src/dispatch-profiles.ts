@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { AxiError } from "axi-sdk-js";
 
-import { API_ONLY_MODEL_LINES, modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
+import { modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
@@ -86,12 +86,11 @@ const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"
  * harness on whatever default it is configured with), it may sit behind one
  * local-gateway prefix and no other, and its name may not point at any
  * family but `local` or a self-hostable one: the open-weight Mistral and GLM
- * lines (`ministral`, `devstral`, `mixtral`, `zai-glm-*`) are routinely served
- * from local gateways, so they stay admissible here — except the API-only
- * lines (`mistral-large`, `mistral-medium`, `mistral-small`), which have no
- * open weights to self-serve. The name is read by the same recognizer that
- * assigns vendor families, so `o3` or `opus-5-5` is as much a cloud model
- * here as it is when a critic is chosen.
+ * lines (`ministral`, `devstral`, `mixtral`, `mistral-small`, `zai-glm-*`)
+ * are routinely served from local gateways, so they stay admissible here.
+ * The name is read by the same recognizer that assigns vendor families, so
+ * `o3` or `opus-5-5` is as much a cloud model here as it is when a critic is
+ * chosen.
  */
 function localModelRefusal(model: string | undefined): string | null {
   const segments = (model ?? "").trim().toLowerCase().split("/");
@@ -102,10 +101,6 @@ function localModelRefusal(model: string | undefined): string | null {
   );
   if (foreign !== undefined) {
     return `provider local cannot run a metered model (${foreign}/ prefix)`;
-  }
-  const apiOnly = API_ONLY_MODEL_LINES.find((line) => name.includes(line));
-  if (apiOnly !== undefined) {
-    return `provider local cannot run a metered model (${apiOnly} is API-only)`;
   }
   const cloud = modelFamilies(name).find((family) => !SELF_HOSTABLE_FAMILIES.has(family));
   return cloud ? `provider local cannot run a metered model (${cloud} family)` : null;

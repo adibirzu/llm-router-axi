@@ -109,18 +109,19 @@ describe("policy local candidates", () => {
     expect(identityRefusal("opencode", "local", "litellm/gpt5")).toContain("codex family");
   });
 
-  it("refuses API-only Mistral lines on provider local even behind a local prefix", () => {
-    // mistral-large/medium/small exist only as hosted endpoints; unlike the
-    // open-weight lines they must not pose as a self-hosted local model.
-    expect(identityRefusal("opencode", "local", "litellm/mistral-large-4-0")).toContain(
-      "metered model",
-    );
-    expect(identityRefusal("opencode", "local", "litellm/mistral-small-latest")).toContain(
-      "metered model",
-    );
+  // Regression: the open-weight Mistral lines (Mistral Large 3 and Small 3
+  // are Apache-2.0 open weight) are routinely self-hosted, so they stay
+  // admissible on provider local exactly as before the API-only refusal.
+  it.each([
+    "ollama/mistral-small:24b",
+    "vllm/mistral-small-3.2-24b-instruct",
+    "ollama/mistral-large:123b",
+    "adi-mistral-small-3",
+  ])("admits the open-weight Mistral model %s on provider local", (model) => {
+    expect(identityRefusal("opencode", "local", model)).toBeNull();
     expect(
-      validatePolicy(localPolicy([{ harness: "opencode", provider: "local", model: "litellm/mistral-large-4-0" }])).ok,
-    ).toBe(false);
+      validatePolicy(localPolicy([{ harness: "opencode", provider: "local", model }])),
+    ).toMatchObject({ ok: true });
   });
 
   it("routes a locally served ministral model with no mistral telemetry at all", async () => {
