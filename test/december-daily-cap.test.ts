@@ -1,0 +1,1159 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Server } from "node:http";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  admissionHoldRefusal,
+  dayKeyFor,
+  dayStartUtc,
+} from "../src/daily-ceiling.js";
+import type { Policy } from "../src/policy/types.js";
+import { validatePolicy } from "../src/policy/index.js";
+import { cloneDefault, fresh, run, useSandbox } from "./helpers.js";
+
+const sandbox = useSandbox("december");
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/** 2026-12-15 10:00 UTC = 12:00 EET, inside the December cap window. */
+const NOW = Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000);
+const GENERATED_AT = "2026-12-15T10:00:00Z";
+/** 2026-12-15 00:00 EET. */
+const DAY_START = Math.floor(Date.parse("2026-12-14T22:00:00Z") / 1000);
+/** 2026-12-31 23:59:59 EET — the last enforced second of the cap. */
+const CAP_LAST = Math.floor(Date.parse("2026-12-31T21:59:59Z") / 1000);
+/** 2027-01-01 00:00 EET — the first second after the cap. */
+const CAP_ROLLED = Math.floor(Date.parse("2026-12-31T22:00:00Z") / 1000);
+
+type Json = Record<string, unknown>;
+
+const CLAUDE_CAND = { harness: "claude", provider: "claude", model: "claude-opus-5-5" };
+const LOCAL_CAND = { harness: "opencode", provider: "local", model: "vllm/local-glm53" };
+const AGY_CAND = { harness: "agy", provider: "agy", pool: "gemini" };
+
+const CEILING: Json = {
+  enabled: true,
+  timezone: "Europe/Bucharest",
+  effectiveThrough: "2026-12-31",
+  maxDailyPercent: 15,
+  reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+  reservationTtlSeconds: 7200,
+  onExpiry: "disable-cap",
+  accounts: {
+    "claude-primary": { provider: "claude", aliases: ["claude@acct0001"] },
+  },
+};
+
+const HEALTHY_MACHINE: Json = {
+  agents: 1,
+  agentCeiling: 50,
+  loadPerCore: 0.1,
+  memoryFreePct: 60,
+  memoryPressure: "normal",
+  swapUsedPct: 5,
+  swapouts: 0,
+  suiteSlotFree: true,
+  suiteCount: 0,
+};
+
+function basePolicy(candidates: unknown[] = [CLAUDE_CAND, LOCAL_CAND, AGY_CAND]): Json {
+  const policy = cloneDefault() as unknown as Json;
+  (policy.spendPriority as Json).preferExpiring = false;
+  ((policy.kinds as Json).ship as Json).medium = { effort: "medium", candidates };
+  return policy;
+}
+
+function withCeiling(policy: Json, ceiling: Json = CEILING): Json {
+  policy.dailyQuotaCeiling = ceiling;
+  return policy;
+}
+
+function writePolicy(policy: Json): void {
+  sandbox.writePolicy(policy);
+}
+
+/** A fresh claude@acct0001 row whose fixed weekly window burned usedPct today. */
+function cappedRow(usedPct: number, window: Json = {}, row: Json = {}): Json {
+  return {
+    provider: "claude@acct0001",
+    state: { status: "fresh", stale: false },
+    windows: [
+      {
+        id: "weekly",
+        windowSeconds: 604800,
+        resetsAt: "2026-12-21T00:00:00Z",
+        percentUsed: usedPct,
+        percentRemaining: 100 - usedPct,
+        ...window,
+      },
+    ],
+    ...row,
+  };
+}
+
+function fixture(rows: unknown[]): string {
+  return sandbox.writeJson("usage.json", {
+    schemaVersion: 5,
+    generatedAt: GENERATED_AT,
+    providers: rows,
+    machine: HEALTHY_MACHINE,
+  });
+}
+
+const SHIP = ["route", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW)];
+
+async function routeShip(usagePath: string, extra: string[] = []): Promise<{ output: string; exitCode: number }> {
+  return run([...SHIP, "--usage-json", usagePath, ...extra]);
+}
+
+function decisionOf(output: string): Json {
+  return JSON.parse(output) as Json;
+}
+
+function routesLocal(output: string): boolean {
+  return output.includes('"opencode"') && output.includes("vllm/local-glm53");
+}
+
+// ---------------------------------------------------------------------------
+// A. Policy schema & validation
+// ---------------------------------------------------------------------------
+
+describe("policy schema: december additions", () => {
+  it("accepts admissionHolds, dailyQuotaCeiling, and localGateway", () => {
+    const policy = withCeiling(basePolicy());
+    policy.admissionHolds = {
+      holds: {
+        "agy-paused": {
+          active: true,
+          target: { harness: "agy" },
+          reason: "agy under review",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    policy.localGateway = { healthUrl: "http://127.0.0.1:4000/health", timeoutMs: 3000 };
+    expect(validatePolicy(policy as unknown as Policy)).toMatchObject({ ok: true });
+  });
+
+  it("refuses an unknown IANA timezone", () => {
+    const policy = withCeiling(basePolicy());
+    (policy.dailyQuotaCeiling as Json).timezone = "Mars/Olympus";
+    expect(validatePolicy(policy as unknown as Policy).ok).toBe(false);
+  });
+
+  it("refuses effectiveFrom after effectiveThrough and malformed dates", () => {
+    const bad: Json = { ...CEILING, effectiveFrom: "2027-01-01", effectiveThrough: "2026-12-31" };
+    expect(validatePolicy(withCeiling(basePolicy(), bad) as unknown as Policy).ok).toBe(false);
+    const malformed: Json = { ...CEILING, effectiveThrough: "2026-13-45" };
+    expect(validatePolicy(withCeiling(basePolicy(), malformed) as unknown as Policy).ok).toBe(false);
+  });
+
+  it("refuses maxDailyPercent outside (0, 100]", () => {
+    expect(
+      validatePolicy(withCeiling(basePolicy(), { ...CEILING, maxDailyPercent: 0 }) as unknown as Policy).ok,
+    ).toBe(false);
+    expect(
+      validatePolicy(withCeiling(basePolicy(), { ...CEILING, maxDailyPercent: 101 }) as unknown as Policy).ok,
+    ).toBe(false);
+  });
+
+  it("refuses revert-policy without afterExpiry and a hold with no target", () => {
+    expect(
+      validatePolicy(
+        withCeiling(basePolicy(), { ...CEILING, onExpiry: "revert-policy" }) as unknown as Policy,
+      ).ok,
+    ).toBe(false);
+    const policy = basePolicy();
+    policy.admissionHolds = {
+      holds: { x: { active: true, target: {}, reason: "r", noAutoExpiry: true } },
+    };
+    expect(validatePolicy(policy as unknown as Policy).ok).toBe(false);
+  });
+
+  it("refuses duplicate account aliases across accounts", () => {
+    const ceiling: Json = {
+      ...CEILING,
+      accounts: {
+        a1: { provider: "claude", aliases: ["claude@acct0001"] },
+        a2: { provider: "other", aliases: ["claude@acct0001"] },
+      },
+    };
+    expect(validatePolicy(withCeiling(basePolicy(), ceiling) as unknown as Policy).ok).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B1. DST-safe Bucharest calendar day
+// ---------------------------------------------------------------------------
+
+describe("Bucharest calendar-day boundary", () => {
+  it("maps winter midnights (EET, +02:00) exactly", () => {
+    expect(dayKeyFor(NOW, "Europe/Bucharest")).toBe("2026-12-15");
+    expect(dayStartUtc("2026-12-15", "Europe/Bucharest")).toBe(DAY_START);
+    expect(dayKeyFor(CAP_LAST, "Europe/Bucharest")).toBe("2026-12-31");
+    expect(dayKeyFor(CAP_ROLLED, "Europe/Bucharest")).toBe("2027-01-01");
+    expect(dayStartUtc("2027-01-01", "Europe/Bucharest")).toBe(CAP_ROLLED);
+  });
+
+  it("maps summer midnights (EEST, +03:00) exactly", () => {
+    const summerDay = Math.floor(Date.parse("2026-07-15T21:00:00Z") / 1000);
+    expect(dayKeyFor(summerDay, "Europe/Bucharest")).toBe("2026-07-16");
+    expect(dayKeyFor(summerDay - 1, "Europe/Bucharest")).toBe("2026-07-15");
+    expect(dayStartUtc("2026-07-16", "Europe/Bucharest")).toBe(summerDay);
+  });
+
+  it("keeps midnight on the EET side at the spring transition and EEST side in autumn", () => {
+    // EU DST starts 2026-03-29 at 03:00 EET, so midnight that day is still +02:00.
+    expect(dayStartUtc("2026-03-29", "Europe/Bucharest")).toBe(
+      Math.floor(Date.parse("2026-03-28T22:00:00Z") / 1000),
+    );
+    // EU DST ends 2026-10-25 at 04:00 EEST, so midnight that day is still +03:00.
+    expect(dayStartUtc("2026-10-25", "Europe/Bucharest")).toBe(
+      Math.floor(Date.parse("2026-10-24T21:00:00Z") / 1000),
+    );
+  });
+
+  it("round-trips dayStartUtc through dayKeyFor", () => {
+    for (const day of ["2026-03-28", "2026-03-29", "2026-07-16", "2026-10-25", "2026-12-31", "2027-01-01"]) {
+      expect(dayKeyFor(dayStartUtc(day, "Europe/Bucharest"), "Europe/Bucharest")).toBe(day);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A3. admissionHolds refuse matching lanes before and after the cap expires
+// ---------------------------------------------------------------------------
+
+const AGY_HOLD = {
+  holds: {
+    "agy-paused": {
+      active: true,
+      target: { harness: "agy" },
+      reason: "agy under review",
+      noAutoExpiry: true,
+    },
+  },
+};
+
+describe("admissionHolds", () => {
+  it("refuses the held harness with admission_hold before the cap expires", async () => {
+    const policy = withCeiling(basePolicy());
+    policy.admissionHolds = AGY_HOLD;
+    writePolicy(policy);
+    const path = fixture([cappedRow(3)]);
+    const result = await routeShip(path, ["--json"]);
+    expect(decisionOf(result.output).harness).toBe("opencode");
+    const explain = await run([
+      "explain", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW),
+      "--usage-json", path, "--json",
+    ]);
+    const rows = (JSON.parse(explain.output) as Json).candidates as Array<Json>;
+    const agy = rows.find((row) => row.harness === "agy") as Json;
+    expect(agy.decision).toBe("refused");
+    expect(String(agy.reason)).toContain("admission_hold: agy under review");
+  });
+
+  it("still refuses the held harness after the cap expires (noAutoExpiry)", async () => {
+    const policy = withCeiling(basePolicy());
+    policy.admissionHolds = AGY_HOLD;
+    writePolicy(policy);
+    const path = fixture([cappedRow(3)]);
+    const later = String(CAP_ROLLED + 86400);
+    const result = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--now", later, "--usage-json", path, "--json",
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(decisionOf(result.output).harness).toBe("opencode");
+    const explain = await run([
+      "explain", "--kind", "ship", "--difficulty", "medium", "--now", later, "--usage-json", path, "--json",
+    ]);
+    const rows = (JSON.parse(explain.output) as Json).candidates as Array<Json>;
+    expect(String((rows.find((row) => row.harness === "agy") as Json).reason)).toContain("admission_hold:");
+  });
+
+  it("ignores an inactive hold and matches provider, account, and pool targets", () => {
+    const policy = basePolicy() as unknown as Policy;
+    (policy as unknown as Json).admissionHolds = {
+      holds: {
+        off: { active: false, target: { harness: "claude" }, reason: "off", noAutoExpiry: true },
+        byProvider: { active: true, target: { provider: "agy" }, reason: "provider hold", noAutoExpiry: true },
+        byAccount: { active: true, target: { accountId: "claude-primary" }, reason: "account hold", noAutoExpiry: true },
+        byPool: { active: true, target: { pool: "gemini" }, reason: "pool hold", noAutoExpiry: true },
+      },
+    };
+    expect(admissionHoldRefusal(policy, { harness: "claude", provider: "claude" }, "claude-primary"))
+      .toContain("account hold");
+    expect(admissionHoldRefusal(policy, { harness: "agy", provider: "agy", pool: "gemini" }, null))
+      .toContain("provider hold");
+    expect(admissionHoldRefusal(policy, { harness: "codex", provider: "codex" }, null)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B4. Same-day window: exact daily accounting
+// ---------------------------------------------------------------------------
+
+describe("same-day daily window", () => {
+  it("refuses 20% used today with daily_ceiling_exceeded and falls back to local", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    // windowStart == dayStart: the whole window is today, so usedPct is exact.
+    const path = fixture([cappedRow(20, {
+      id: "daily",
+      windowSeconds: 86400,
+      resetsAt: "2026-12-15T22:00:00Z",
+    })]);
+    const result = await routeShip(path, ["--json"]);
+    expect(result.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+
+  it("fails closed with NO_ELIGIBLE_CANDIDATE and queueRequired when no lane remains", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = fixture([cappedRow(20, {
+      id: "daily",
+      windowSeconds: 86400,
+      resetsAt: "2026-12-15T22:00:00Z",
+    })]);
+    const result = await routeShip(path);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("NO_ELIGIBLE_CANDIDATE");
+    expect(result.output).toContain("queueRequired");
+  });
+
+  it("admits 3% used today and records a reservation with --reserve", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3, {
+      id: "daily",
+      windowSeconds: 86400,
+      resetsAt: "2026-12-15T22:00:00Z",
+    })]);
+    const result = await routeShip(path, ["--reserve", "--task", "t-42", "--json"]);
+    const decision = decisionOf(result.output);
+    expect(decision.harness).toBe("claude");
+    expect(decision.reservationId).toMatch(/^res-/);
+    expect(decision.reservedPercent).toBe(5);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B4 case 4: mid-day first observation without a day-start baseline
+// ---------------------------------------------------------------------------
+
+describe("mid-day first observation without a baseline", () => {
+  it("fails closed with daily_baseline_unmeasured when usedPct exceeds the cap", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND, LOCAL_CAND])));
+    const result = await routeShip(fixture([cappedRow(16)]));
+    expect(result.output).toContain("daily_baseline_unmeasured");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+
+  it("uses the conservative upper bound and admits only up to the remaining cap", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(8)]);
+    const first = await routeShip(path, ["--reserve", "--json"]);
+    expect(decisionOf(first.output).harness).toBe("claude");
+    // 8% measured + 5% already reserved + 5% requested = 18% > 15%.
+    const second = await routeShip(path, ["--reserve", "--json"]);
+    expect(second.output).toContain("daily_ceiling_exceeded");
+    // A no-reserve route is also gated: admission itself is capped.
+    const third = await routeShip(path, ["--json"]);
+    expect(third.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(third.output)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B4 case 3: mid-day reset accumulation
+// ---------------------------------------------------------------------------
+
+describe("mid-day reset accumulation", () => {
+  it("refuses when prior-cycle burn plus a new cycle exceeds the cap", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    // First observation: baseline 2% for cycle resetsAt 2026-12-21.
+    await routeShip(fixture([cappedRow(2)]), ["--reserve", "--json"]);
+    // Same cycle burns to 4%: the prior contribution becomes 4 - 2 = 2.
+    await routeShip(fixture([cappedRow(4)]), ["--json"]);
+    // Mid-day reset: a new cycle appears with 9% used. 2 + 9 = 11 measured.
+    const refused = await routeShip(fixture([cappedRow(9, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(refused.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(refused.output)).toBe(true);
+  });
+
+  it("admits a fitting new cycle and keeps accumulating within the same day", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    await routeShip(fixture([cappedRow(2)]), ["--reserve", "--json"]);
+    await routeShip(fixture([cappedRow(4)]), ["--json"]);
+    // 2 (prior) + 8 (new cycle) = 10, +5 reserve = 15 <= 15.
+    const admitted = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(decisionOf(admitted.output).harness).toBe("claude");
+    // The next reservation on the accumulated day is refused: 10 + 5 + 5 > 15.
+    const again = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(again.output).toContain("daily_ceiling_exceeded");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B4: rolling-only telemetry and the rolling secondary guard
+// ---------------------------------------------------------------------------
+
+describe("rolling-window refusal", () => {
+  it("refuses rolling-only telemetry with rolling_window_unsupported", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([{
+      provider: "claude@acct0001",
+      state: { status: "fresh", stale: false },
+      windows: [{ id: "session", windowSeconds: 18000, resetsAt: "2026-12-15T15:00:00Z", percentRemaining: 80 }],
+    }]);
+    const result = await routeShip(path, ["--json"]);
+    expect(result.output).toContain("rolling_window_unsupported");
+  });
+
+  it("refuses when only a rolling window has room (secondary availability guard)", async () => {
+    // The candidate declares its pool so the selector prices only the weekly
+    // window and the gate's rolling guard is what refuses.
+    writePolicy(withCeiling(basePolicy([{ ...CLAUDE_CAND, pool: "weekly" }, LOCAL_CAND])));
+    const path = fixture([cappedRow(3, {}, {
+      windows: [
+        {
+          id: "weekly",
+          windowSeconds: 604800,
+          resetsAt: "2026-12-21T00:00:00Z",
+          percentUsed: 3,
+          percentRemaining: 97,
+        },
+        { id: "session", windowSeconds: 18000, resetsAt: "2026-12-15T15:00:00Z", percentRemaining: 2 },
+      ],
+    })]);
+    const result = await routeShip(path, ["--json"]);
+    expect(result.output).toContain("rolling_reserve_exhausted");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B4: unbounded telemetry and stale/missing telemetry
+// ---------------------------------------------------------------------------
+
+describe("unbounded and stale telemetry", () => {
+  const cases: Array<[string, Json]> = [
+    ["credits.unlimited", { credits: { unlimited: true } }],
+    ["extraUsage.unlimited", { extraUsage: { unlimited: true } }],
+    ["onDemand used", { onDemand: { used: 3 } }],
+    ["onDemand unlimited", { onDemand: { unlimited: true } }],
+  ];
+  for (const [label, row] of cases) {
+    it(`refuses ${label} with quota_unbounded`, async () => {
+      writePolicy(withCeiling(basePolicy()));
+      const result = await routeShip(fixture([cappedRow(3, {}, row)]), ["--json"]);
+      expect(result.output).toContain("quota_unbounded");
+      expect(routesLocal(result.output)).toBe(true);
+    });
+  }
+
+  it("admits an unbounded account only when allowUnbounded is true", async () => {
+    const ceiling: Json = {
+      ...CEILING,
+      accounts: {
+        "claude-primary": { provider: "claude", aliases: ["claude@acct0001"], allowUnbounded: true },
+      },
+    };
+    writePolicy(withCeiling(basePolicy(), ceiling));
+    const result = await routeShip(fixture([cappedRow(3, {}, { credits: { unlimited: true } })]), ["--json"]);
+    expect(decisionOf(result.output).harness).toBe("claude");
+  });
+
+  it("refuses stale telemetry with telemetry_stale", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const stale = fixture([{
+      provider: "claude@acct0001",
+      state: { status: "stale", stale: true },
+      windows: [{
+        id: "weekly",
+        windowSeconds: 604800,
+        resetsAt: "2026-12-21T00:00:00Z",
+        percentUsed: 3,
+        percentRemaining: 97,
+      }],
+    }]);
+    const result = await routeShip(stale, ["--json"]);
+    expect(result.output).toContain("telemetry_stale");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+
+  it("refuses a managed account with no telemetry rows at all", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const absent = fixture([fresh("grok", 90)]);
+    const result = await routeShip(absent, ["--json"]);
+    expect(result.output).toContain("telemetry_unavailable");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B3. Cross-alias aggregation
+// ---------------------------------------------------------------------------
+
+describe("cross-alias aggregation", () => {
+  it("takes the strictest daily usage across fresh aliases of one canonical account", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(8), { ...cappedRow(12), provider: "claude" }]);
+    const result = await routeShip(path, ["--reserve", "--json"]);
+    // 12% (strictest) + 5% reserve = 17% > 15%.
+    expect(result.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(result.output)).toBe(true);
+  });
+
+  it("shares one cap across aliases: admits when the strictest alias fits", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(8), { ...cappedRow(10), provider: "claude" }]);
+    const result = await routeShip(path, ["--reserve", "--json"]);
+    expect(decisionOf(result.output).harness).toBe("claude");
+  });
+
+  it("never lets a stale alias lower the strictest fresh reading", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([
+      cappedRow(12),
+      { ...cappedRow(2), state: { status: "stale", stale: true } },
+    ]);
+    const result = await routeShip(path, ["--reserve", "--json"]);
+    expect(result.output).toContain("daily_ceiling_exceeded");
+  });
+
+  it("counts external (non-Orca) consumption seen on the next read", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const first = await routeShip(fixture([cappedRow(3)]), ["--reserve", "--json"]);
+    expect(decisionOf(first.output).harness).toBe("claude");
+    // External usage pushed the account-global reading to 14%: a delta of 11
+    // over the observed baseline, over the cap once the reservation is added.
+    const second = await routeShip(fixture([cappedRow(14), { ...cappedRow(14), provider: "claude" }]), ["--json"]);
+    expect(second.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(second.output)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B5. Concurrent multi-process race
+// ---------------------------------------------------------------------------
+
+function childEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    XDG_CONFIG_HOME: join(sandbox.dir(), "config"),
+    XDG_STATE_HOME: join(sandbox.dir(), "state"),
+    LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
+    LLM_ROUTER_MACHINE_JSON: "",
+  };
+}
+
+function runChild(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 180_000): { status: number | null; stdout: string } {
+  const result = spawnSync(process.execPath, ["--import", "tsx", "bin/llm-router-axi.ts", ...args], {
+    cwd: ROOT,
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  return { status: result.status, stdout: result.stdout ?? "" };
+}
+
+describe("concurrent multi-process race for the daily budget", () => {
+  it("never admits more than 15% of reservations for one canonical account", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const env = childEnv();
+    const args = ["reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", path, "--now", String(NOW), "--json"];
+    const children = Array.from({ length: 6 }, () => runChild(args, env));
+    const reserved: number[] = [];
+    for (const child of children) {
+      expect(child.status != null, child.stdout).toBe(true);
+      const parsed = JSON.parse(child.stdout) as Json;
+      if (parsed["reserved"] === true) reserved.push(parsed["reservedPercent"] as number);
+      else expect(parsed["code"]).toBe("daily_ceiling_exceeded");
+    }
+    const total = reserved.reduce((sum, value) => sum + value, 0);
+    expect(total).toBeLessThanOrEqual(15);
+    expect(reserved.length).toBe(2);
+  }, 300_000);
+
+  it("switches excess callers to the next eligible lane (local) without over-reserving", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const env = childEnv();
+    const args = ["route", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW), "--usage-json", path, "--reserve", "--json"];
+    const children = Array.from({ length: 4 }, () => runChild(args, env));
+    let claudeAdmitted = 0;
+    let localAdmitted = 0;
+    for (const child of children) {
+      const decision = JSON.parse(child.stdout) as Json;
+      if (decision["harness"] === "claude") {
+        claudeAdmitted += 1;
+        expect(typeof decision["reservationId"]).toBe("string");
+      } else {
+        expect(decision["harness"]).toBe("opencode");
+        localAdmitted += 1;
+        expect(decision["reservationId"]).toBeUndefined();
+      }
+    }
+    expect(claudeAdmitted).toBe(2);
+    expect(localAdmitted).toBe(2);
+  }, 300_000);
+});
+
+// ---------------------------------------------------------------------------
+// B5. Reconciliation
+// ---------------------------------------------------------------------------
+
+async function reserveOne(path: string, now: number = NOW): Promise<string> {
+  const result = await run([
+    "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+    "--usage-json", path, "--now", String(now), "--json",
+  ]);
+  expect(result.exitCode, result.output).toBe(0);
+  return (JSON.parse(result.output) as Json)["reservationId"] as string;
+}
+
+async function reconcile(id: string, path: string, now: number): Promise<Json> {
+  const result = await run([
+    "reconcile", "--reservation", id, "--outcome", "ok", "--usage-json", path, "--now", String(now), "--json",
+  ]);
+  return JSON.parse(result.output) as Json;
+}
+
+describe("reconciliation", () => {
+  it("releases the hold immediately on cancelled", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(10)]);
+    const id = await reserveOne(path);
+    const done = await run(["reconcile", "--reservation", id, "--outcome", "cancelled", "--now", String(NOW), "--json"]);
+    expect(JSON.parse(done.output)).toMatchObject({ status: "cancelled" });
+    const again = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    expect(JSON.parse(again.output)["reserved"]).toBe(true);
+  });
+
+  it("folds fresh post-completion telemetry into the floor and closes the hold", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const before = fixture([cappedRow(3)]);
+    const id = await reserveOne(before);
+    // Fresh telemetry captured after finishedAt: 14% burned (delta over baseline).
+    const after = sandbox.writeJson("usage-after.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 600) * 1000).toISOString(),
+      providers: [cappedRow(14)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id, after, NOW + 900);
+    expect(done).toMatchObject({ status: "reconciled" });
+    const status = await run(["daily-status", "--usage-json", after, "--now", String(NOW + 900), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    expect(account["reconciledFloor"]).toBe(14);
+    // The next reservation sees floor 14% + 5% > 15% and is refused.
+    const refused = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", after, "--now", String(NOW + 900), "--json",
+    ]);
+    expect(JSON.parse(refused.output)["code"]).toBe("daily_ceiling_exceeded");
+  });
+
+  it("keeps a conservative reconcile_pending hold when telemetry pre-dates the finish", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id1 = await reserveOne(path);
+    await reserveOne(path);
+    // Stale telemetry: generatedAt is BEFORE finishedAt.
+    const stale = sandbox.writeJson("usage-stale.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW - 60) * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id1, stale, NOW + 600);
+    expect(done).toMatchObject({ status: "reconcile_pending" });
+    // Two holds (one pending, one active) still count: 3 + 5 + 5 + 5 > 15.
+    const refused = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", path, "--now", String(NOW + 600), "--json",
+    ]);
+    expect(JSON.parse(refused.output)["code"]).toBe("daily_ceiling_exceeded");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B2/B6. Cap rollover and daily-status
+// ---------------------------------------------------------------------------
+
+describe("cap rollover and daily-status", () => {
+  it("enforces the cap at 23:59:59 EET and rolls over cleanly at 00:00:00 EET", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const hot = fixture([cappedRow(90)]);
+    const last = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_LAST), "--usage-json", hot, "--json",
+    ]);
+    expect(last.output).toContain("daily_ceiling_exceeded");
+    expect(routesLocal(last.output)).toBe(true);
+    const rolled = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_ROLLED), "--usage-json", hot, "--json",
+    ]);
+    expect(decisionOf(rolled.output).harness).toBe("claude");
+  });
+
+  it("applies afterExpiry routing overrides under revert-policy", async () => {
+    const ceiling: Json = {
+      ...CEILING,
+      onExpiry: "revert-policy",
+      afterExpiry: { routing: { reservePercent: 20 } },
+    };
+    const policy = basePolicy();
+    (policy.routing as Json).reservePercent = 99;
+    withCeiling(policy, ceiling);
+    writePolicy(policy);
+    const hot = fixture([cappedRow(3)]);
+    // reservePercent 99 refuses the 97%-remaining window before expiry.
+    const before = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_LAST), "--usage-json", hot, "--json",
+    ]);
+    expect(before.output).toContain("NO_ELIGIBLE_CANDIDATE");
+    const after = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--now", String(CAP_ROLLED), "--usage-json", hot, "--json",
+    ]);
+    expect(decisionOf(after.output).harness).toBe("claude");
+  });
+
+  it("reports the ledger through daily-status", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    await reserveOne(path);
+    const status = await run(["daily-status", "--usage-json", path, "--now", String(NOW), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    expect(report).toMatchObject({
+      dayKey: "2026-12-15",
+      effectiveThrough: "2026-12-31",
+      dailyCeilingActive: true,
+    });
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    expect(account).toMatchObject({
+      accountId: "claude-primary",
+      measuredDailyUsed: 3,
+      activeReservations: 1,
+      effectiveMaxPercent: 15,
+    });
+  });
+
+  it("reports active admission holds through daily-status", async () => {
+    const policy = withCeiling(basePolicy());
+    policy.admissionHolds = {
+      holds: { x: { active: true, target: { provider: "claude" }, reason: "held", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    const status = await run(["daily-status", "--usage-json", fixture([cappedRow(3)]), "--now", String(NOW), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    expect(report["admissionHolds"]).toEqual([expect.objectContaining({ reason: "held" })]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A4. localGateway health & model verification
+// ---------------------------------------------------------------------------
+
+describe("localGateway verification", () => {
+  let server: Server | undefined;
+  let served: { health: number; models: string[] } = { health: 200, models: ["vllm/local-glm53"] };
+  let base = "";
+
+  async function start(): Promise<void> {
+    served = { health: 200, models: ["vllm/local-glm53"] };
+    server = createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(served.health, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: served.models.map((id) => ({ id })) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server?.address() as AddressInfo).port}`;
+  }
+
+  function stop(): void {
+    server?.close();
+    server = undefined;
+  }
+
+  it("verifies a healthy local gateway and model presence", async () => {
+    await start();
+    try {
+      const policy = basePolicy();
+      policy.localGateway = { healthUrl: `${base}/health`, modelsUrl: `${base}/v1/models`, timeoutMs: 3000 };
+      writePolicy(policy);
+      const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+      expect(decisionOf(result.output)).toMatchObject({ harness: "opencode", provider: "local" });
+    } finally {
+      stop();
+    }
+  });
+
+  it("fails closed with local_gateway_unavailable when the gateway is down", async () => {
+    // Port 1 on loopback refuses connections without touching the network.
+    const policy = basePolicy();
+    policy.localGateway = { healthUrl: "http://127.0.0.1:1/health", timeoutMs: 500 };
+    writePolicy(policy);
+    const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+    expect(result.output).toContain("local_gateway_unavailable");
+    expect(routesLocal(result.output)).toBe(false);
+  });
+
+  it("fails closed with local_model_unavailable when the model is absent", async () => {
+    await start();
+    try {
+      served = { health: 200, models: ["vllm/other-model"] };
+      const policy = basePolicy();
+      policy.localGateway = { healthUrl: `${base}/health`, modelsUrl: `${base}/v1/models`, timeoutMs: 3000 };
+      writePolicy(policy);
+      const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+      expect(result.output).toContain("local_model_unavailable");
+    } finally {
+      stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D. Example policy
+// ---------------------------------------------------------------------------
+
+describe("examples/policy.december-daily-cap.json", () => {
+  const examplePath = join(ROOT, "examples", "policy.december-daily-cap.json");
+  const text = readFileSync(examplePath, "utf8");
+  const example = JSON.parse(text) as Json;
+
+  it("passes the CLI policy validator", async () => {
+    const result = await run(["policy", "validate", "--file", examplePath, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.output)).toMatchObject({ valid: true });
+  });
+
+  it("carries no home paths, public IPs, or emails", () => {
+    expect(text).not.toMatch(/\/Users\/|\/home\//);
+    expect(text).not.toMatch(/[a-z0-9._%+-]+@[a-z0-9-]+\.(com|org|net|ro)/);
+    const ips = text.match(/\b\d{1,3}(\.\d{1,3}){3}\b/g) ?? [];
+    for (const ip of ips) expect(ip.startsWith("127.")).toBe(true);
+  });
+
+  it("caps december at 15% Bucharest time with disable-cap expiry", () => {
+    const ceiling = example["dailyQuotaCeiling"] as Json;
+    expect(ceiling).toMatchObject({
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      onExpiry: "disable-cap",
+    });
+    expect((ceiling["accounts"] as Json)["claude-primary"]).toMatchObject({ provider: "claude" });
+  });
+
+  it("leads with local GLM, keeps cline bulk, codex heavy, agy gemini, and fences agy/cursor on CYB", () => {
+    const groups = example["candidateGroups"] as Json;
+    const workers = groups["december-workers"] as Array<Json>;
+    expect(workers[0]).toMatchObject({ harness: "opencode", provider: "local", model: "vllm/local-glm53" });
+    expect(workers.some((c) => c["harness"] === "cline" && c["provider"] === "local")).toBe(true);
+    expect(workers.some((c) => c["model"] === "gpt-6.2-sol")).toBe(true);
+    const reviewers = groups["december-reviewers"] as Array<Json>;
+    expect(reviewers.some((c) => c["harness"] === "agy" && c["pool"] === "gemini")).toBe(true);
+    const projects = example["projects"] as Json;
+    expect(Object.values(projects)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ excludeHarnesses: expect.arrayContaining(["agy", "cursor"]) })]),
+    );
+  });
+
+  it("shows an inactive noAutoExpiry hold operators can toggle", () => {
+    const holds = (example["admissionHolds"] as Json)["holds"] as Json;
+    expect(Object.values(holds)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ noAutoExpiry: true })]),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C. orca-worker-guard
+// ---------------------------------------------------------------------------
+
+interface SpawnRecord { bin: string; args: string[] }
+type GuardSpawn = (bin: string, args: string[]) => { status: number | null };
+
+const WORKER_START = [
+  "orchestration", "worker-start",
+  "--agent", "codex", "--model", "gpt-6.2-sol",
+  "--repo", "/tmp/proj/cyb-sec", "--task", "t-7",
+];
+
+function guardPolicy(withCap = true): Json {
+  const policy = basePolicy();
+  if (withCap) withCeiling(policy);
+  (policy.projects as Json)["cyb-sec"] = { excludeHarnesses: ["agy", "cursor"] };
+  (policy.candidateGroups as Json)["guard-lane"] = [CLAUDE_CAND, LOCAL_CAND];
+  ((policy.kinds as Json).ship as Json).medium = { effort: "medium", candidates: ["guard-lane"] };
+  return policy;
+}
+
+function guardCache(rows: unknown[]): string {
+  return sandbox.writeJson("guard-cache.json", {
+    schemaVersion: 5,
+    generatedAt: GENERATED_AT,
+    providers: rows,
+    machine: HEALTHY_MACHINE,
+  });
+}
+
+async function withGuardEnv<T>(fn: () => Promise<T>): Promise<T> {
+  process.env.ORCA_REAL_BIN = "/mock/orca";
+  process.env.LLM_ROUTER_MACHINE_JSON = "";
+  try {
+    return await fn();
+  } finally {
+    delete process.env.ORCA_REAL_BIN;
+    delete process.env.LLM_ROUTER_USAGE_CACHE;
+  }
+}
+
+describe("orca-worker-guard", () => {
+  function mockOrca(): string {
+    const path = join(sandbox.dir(), "mock-orca.sh");
+    writeFileSync(path, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$GUARD_SPAWN_LOG"\nexit ${GUARD_ORCA_EXIT:-0}\n');
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  function guardDeps(log: SpawnRecord[], status = 0): { spawn: GuardSpawn } {
+    return {
+      spawn: (bin, args) => {
+        log.push({ bin, args });
+        return { status };
+      },
+    };
+  }
+
+  it("passes through non-worker-start invocations untouched", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(["--", "status", "--json"], guardDeps(log));
+      expect(output).toBe("");
+      expect(log).toEqual([{ bin: "/mock/orca", args: ["status", "--json"] }]);
+    });
+  });
+
+  it("passes through --terminal reuse of open jobs without gating", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      await guardMain(
+        ["--", "orchestration", "worker-start", "--terminal", "t1", "--agent", "codex"],
+        guardDeps(log),
+      );
+      expect(log).toHaveLength(1);
+      expect(log[0]?.args).toContain("--terminal");
+    });
+  });
+
+  it("refuses a held agent without spawning and names the next lane", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    const policy = guardPolicy();
+    policy.admissionHolds = {
+      holds: { x: { active: true, target: { harness: "codex" }, reason: "codex paused", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed).toMatchObject({ allowed: false, code: "admission_hold" });
+      expect(String(parsed["reason"])).toContain("codex paused");
+      expect(parsed["next"]).toMatchObject({ harness: "opencode" });
+    });
+  });
+
+  it("refuses an over-cap start and suggests the local lane", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(12)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed).toMatchObject({ allowed: false, code: "daily_ceiling_exceeded", queueRequired: true });
+      expect(parsed["next"]).toMatchObject({ harness: "opencode", provider: "local" });
+    });
+  });
+
+  it("admits a start, spawns orca with the exact args, and records the reservation", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed).toMatchObject({ allowed: true, agent: "codex", harness: "codex" });
+      expect(typeof parsed["reservationId"]).toBe("string");
+      expect(log).toEqual([{ bin: "/mock/orca", args: WORKER_START }]);
+    });
+  });
+
+  it("rolls the reservation back when the orca child exits non-zero", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(8)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      await guardMain(["--now", String(NOW), "--", ...WORKER_START], guardDeps(log, 3));
+      expect(log).toHaveLength(1);
+      // The rollback freed the budget: a fresh start is admitted again. With a
+      // leaked reservation the second start would see 8+5+5 > 15 and refuse.
+      const second = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps([]));
+      const parsed = JSON.parse(second) as Json;
+      expect(parsed["allowed"]).toBe(true);
+    });
+  });
+
+  it("dry-run evaluates without spawning or reserving", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(["--dry-run", "--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed).toMatchObject({ allowed: true, dryRun: true });
+      expect(parsed["reservationId"] ?? null).toBeNull();
+    });
+  });
+
+  it("maps antigravity to agy and enforces the project fence", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "antigravity", "--repo", "/tmp/proj/cyb-sec"],
+        guardDeps(log),
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(String(parsed["reason"])).toContain("agy is excluded for project cyb-sec");
+    });
+  });
+
+  it("works as a subprocess via bin/orca-worker-guard.ts against a mock ORCA_REAL_BIN", async () => {
+    writePolicy(guardPolicy());
+    const cachePath = guardCache([cappedRow(3)]);
+    const orca = mockOrca();
+    const logPath = join(sandbox.dir(), "spawn-log");
+    const result = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(ROOT, "bin", "orca-worker-guard.ts"), "--json", "--now", String(NOW), "--", ...WORKER_START],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 120_000,
+        env: {
+          ...process.env,
+          ORCA_REAL_BIN: orca,
+          GUARD_SPAWN_LOG: logPath,
+          XDG_CONFIG_HOME: join(sandbox.dir(), "config"),
+          XDG_STATE_HOME: join(sandbox.dir(), "state"),
+          LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
+          LLM_ROUTER_USAGE_CACHE: cachePath,
+          LLM_ROUTER_MACHINE_JSON: "",
+        },
+      },
+    );
+    expect(result.status, `${result.stderr}`).toBe(0);
+    const parsed = JSON.parse(result.stdout) as Json;
+    expect(parsed["allowed"]).toBe(true);
+    expect(readFileSync(logPath, "utf8").split("\n").slice(0, 2)).toEqual(["orchestration", "worker-start"]);
+  }, 180_000);
+});
+
+// ---------------------------------------------------------------------------
+// check integration
+// ---------------------------------------------------------------------------
+
+describe("check with december gates", () => {
+  it("refuses a capped override with the ceiling code and reserves when allowed", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(12)]);
+    const refused = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--reserve", "--json",
+    ]);
+    expect(JSON.parse(refused.output)).toMatchObject({ allowed: false });
+    expect(refused.output).toContain("daily_ceiling_exceeded");
+
+    const ok = fixture([cappedRow(3)]);
+    const allowed = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", ok, "--now", String(NOW), "--reserve", "--task", "t-9", "--json",
+    ]);
+    const payload = JSON.parse(allowed.output) as Json;
+    expect(payload["allowed"]).toBe(true);
+    expect(typeof payload["reservationId"]).toBe("string");
+    expect(payload["reservedPercent"]).toBe(5);
+  });
+
+  it("refuses an override fenced out of the project", async () => {
+    writePolicy(guardPolicy(false));
+    const result = await run([
+      "check", "--harness", "agy", "--model", "gemini-4-neon-high", "--project", "cyb-sec",
+      "--usage-json", fixture([]), "--now", String(NOW), "--json",
+    ]);
+    const payload = JSON.parse(result.output) as Json;
+    expect(payload["allowed"]).toBe(false);
+    expect(payload["reason"]).toContain("agy is excluded for project cyb-sec");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// select integration
+// ---------------------------------------------------------------------------
+
+describe("select with project fences", () => {
+  it("drops fenced harnesses from the profile array", async () => {
+    writePolicy(guardPolicy(false));
+    const result = await run([
+      "select",
+      JSON.stringify({ use: [{ harness: "agy", provider: "agy" }, { harness: "codex", provider: "codex" }] }),
+      "--project", "cyb-sec",
+      "--quota-json", fixture([fresh("codex", 90)]),
+      "--now", String(NOW),
+      "--json",
+    ]);
+    expect(JSON.parse(result.output)).toMatchObject({ harness: "codex", provider: "codex" });
+  });
+
+  it("refuses when every profile is fenced", async () => {
+    writePolicy(guardPolicy(false));
+    const result = await run([
+      "select",
+      JSON.stringify({ use: [{ harness: "agy", provider: "agy" }] }),
+      "--project", "cyb-sec",
+      "--quota-json", fixture([]),
+      "--now", String(NOW),
+    ]);
+    expect(result.exitCode).toBe(3);
+  });
+});
