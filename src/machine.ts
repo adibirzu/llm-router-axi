@@ -86,6 +86,36 @@ const WORKER_NAMES = [
  */
 const EXACT_WORKER_NAMES = ["vibe"];
 
+/**
+ * The worker names a harness's invocation roots are counted under. Most
+ * harnesses match their own name; `mistral-vibe` runs as the `vibe` binary and
+ * `cursor` as `cursor-agent`.
+ */
+const HARNESS_WORKER_NAMES: Record<string, string[]> = {
+  "mistral-vibe": ["vibe"],
+  cursor: ["cursor-agent"],
+};
+
+/** The worker-root match names a harness's agents run under. */
+export function harnessWorkerNames(harness: string): string[] {
+  return HARNESS_WORKER_NAMES[harness] ?? [harness];
+}
+
+/**
+ * How many workers of one harness are currently running, counted from the
+ * auditable invocation `roots` the fleet reading carries. `null` when the
+ * root list was never measured, so a caller can fail closed instead of
+ * guessing.
+ */
+export function countHarnessWorkers(
+  gauges: Pick<MachineGauges, "roots">,
+  harness: string,
+): number | null {
+  if (!gauges.roots) return null;
+  const names = new Set(harnessWorkerNames(harness));
+  return gauges.roots.filter((root) => names.has(root.match)).length;
+}
+
 const TEST_RUNNER_RE =
   /(?:^|[\s/])(vitest|jest|mocha|ava|tap|pytest|phpunit|rspec|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn (?:run )?test|bun (?:run )?test|deno test|gradle (?:run )?test|mvn (?:run )?test)(?:$|[\s])/;
 
@@ -274,7 +304,11 @@ export type FleetReading = {
   agents: number | null;
   procs: number | null;
   residentMb: number | null;
-  roots: AgentRoot[];
+  /**
+   * The counted roots behind `agents`, or `null` when the snapshot was
+   * unreadable: an unreadable probe must never look like a measured zero.
+   */
+  roots: AgentRoot[] | null;
 };
 
 /**
@@ -289,13 +323,26 @@ export type FleetReading = {
  *
  * `excludePids` drops this process's own transient probe tree only (see
  * `processTreePids`); it must never exclude an unrelated agent.
+ *
+ * When the argv snapshot is missing, `agents`/`procs`/`residentMb` still
+ * come from the comm snapshot (usage-axi parity, so the agent ceiling keeps
+ * applying), but `roots` is `null`: the root list would miss
+ * interpreter-hosted workers, so it is unreadable rather than partial.
  */
 export function readFleet(
   commSnapshot: string | null,
   argvSnapshot: string | null,
   excludePids: ReadonlySet<number> = new Set(),
 ): FleetReading {
-  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: [] };
+  // No comm snapshot: nothing can be counted at all.
+  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
+  // A missing argv snapshot still leaves the comm-based agent count intact
+  // (matching usage-axi's readFleet, so the global agent ceiling keeps
+  // applying), but the invocation-root list is unreadable: interpreter-
+  // hosted workers (node/python running an agent) would be silently missed,
+  // so roots is null, never a partial list, and root-counting callers fail
+  // closed.
+  const argvMissing = !argvSnapshot;
   const argv = new Map<number, string>();
   for (const line of (argvSnapshot ?? "").split("\n")) {
     const parsed = argvFrom(line);
@@ -348,7 +395,12 @@ export function readFleet(
       current = next;
     }
   }
-  return { agents: roots.length, procs, residentMb: Math.floor(residentKb / 1024), roots };
+  return {
+    agents: roots.length,
+    procs,
+    residentMb: Math.floor(residentKb / 1024),
+    roots: argvMissing ? null : roots,
+  };
 }
 
 /**
@@ -508,6 +560,26 @@ function probeLoadPerCore(): number | null {
   return Math.round((load / cores) * 1000) / 1000;
 }
 
+/** Validate one fixture `roots[]` entry; anything else drops the whole list. */
+function parseFixtureRoots(value: unknown): AgentRoot[] | null {
+  if (!Array.isArray(value)) return null;
+  const roots: AgentRoot[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") return null;
+    const item = entry as Record<string, unknown>;
+    if (
+      typeof item.pid !== "number" ||
+      typeof item.comm !== "string" ||
+      typeof item.match !== "string" ||
+      (item.via !== "comm" && item.via !== "argv")
+    ) {
+      return null;
+    }
+    roots.push({ pid: item.pid, comm: item.comm, match: item.match, via: item.via });
+  }
+  return roots;
+}
+
 /** Read a complete gauge fixture from `LLM_ROUTER_MACHINE_JSON`, when set. */
 export function readMachineFixture(): Partial<MachineGauges> | null {
   const path = process.env["LLM_ROUTER_MACHINE_JSON"];
@@ -520,7 +592,9 @@ export function readMachineFixture(): Partial<MachineGauges> | null {
   }
   const num = (key: string): number | null => (typeof raw[key] === "number" ? (raw[key] as number) : null);
   const pressure = raw["memoryPressure"];
+  const roots = parseFixtureRoots(raw["roots"]);
   return {
+    ...(roots ? { roots } : {}),
     agents: num("agents"),
     loadPerCore: num("loadPerCore"),
     memoryFreePct: num("memoryFreePct"),
@@ -679,7 +753,9 @@ export function measureMachine(): MachineGauges {
     const exclude = live ? processTreePids(comm, process.pid) : new Set<number>();
     const fleet = readFleet(comm, argv, exclude);
     measured.agents = fleet.agents;
-    measured.roots = fleet.roots;
+    // An unreadable snapshot carries no root list at all, so the per-harness
+    // worker count stays unreadable (null) instead of counting as 0.
+    measured.roots = fleet.roots ?? undefined;
     if (measured.suiteCount === null && measured.suiteSlotFree === null) {
       measured.suiteCount = countSuiteRoots(comm, argv, exclude);
       measured.suiteSlotFree = measured.suiteCount === null ? null : measured.suiteCount === 0;

@@ -835,6 +835,31 @@ implement it; `src/usage.ts` owns provider identity and pool pricing, and
    `spendPriority` (higher scalar wins, scaled by `spendPriority.weight`) is the
    tie-breaker, then least-recent use. `select` (no chain) keeps the fork's
    spendPriority-first ranking.
+
+   **Unknown-quota lane (opt-in).** A `worktreeOnly` candidate may declare
+   `unknownQuota: { "allow": true, "maxConcurrent": 2 }`. Such a candidate is
+   always ranked last — after every candidate that has a real quota percentage —
+   and never re-sorted by `preferExpiring`. It is admitted **at cost 0** only
+   when the provider telemetry is fresh and carries no quota figure at all:
+   no numeric `percentRemaining` or `percentUsed` on any window or pool, no
+   numeric `credits.remaining` on the provider row (overdrawn, exhausted, and
+   negative values all count as real data and refuse), and no `known`
+   semantics status or figured availability scope. A real quota window prices
+   it through the normal path. It is refused with a clear reason when
+   `maxConcurrent` or more
+   workers of its harness are already running (the machine invocation-root
+   count for that harness; the cap counts the worker being started, so
+   `maxConcurrent: 2` means at most 2 run in total — the count is read once at
+   route time, so the cap is best-effort, not a reservation), when the
+   telemetry is missing or stale, when the root count is unreadable (a failed
+   `ps` probe never counts as 0), or when the telemetry exposes a paid session
+   cost above 0 (the largest reported `cost`/`sessionCost` on the provider row
+   or any window, so a `cost: 0` cannot hide a positive `sessionCost`). The
+   default is off, and every other candidate keeps the fail-closed behavior.
+   `check` applies the same admission rules to an explicit override.
+   `route --json` shows the admission as `unknownQuota{maxConcurrent,runningWorkers}`
+   and `--flags` appends `--unknown-quota` — but only for a pick the override
+   actually admitted, never for one priced on a real quota window.
 5. **Fallbacks.** Emit the next `maxFallbacks` eligible candidates in lane
    order.
 6. **Capacity verdict.** Fold in `usage-axi machine{}`: refuse when the fleet is
