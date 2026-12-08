@@ -4,7 +4,7 @@ import { createServer, type AddressInfo, type Server } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   admissionHoldRefusal,
@@ -1378,5 +1378,76 @@ describe("pool-targeted admission holds (P1-2)", () => {
       expect(res.exitCode).toBe(1);
       expect(JSON.parse(res.output)).toMatchObject({ allowed: false, code: "admission_hold" });
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P1-3. route --reserve leak prevention
+// ---------------------------------------------------------------------------
+
+describe("route --reserve leak prevention (P1-3)", () => {
+  it("cancels the reservation when machine capacity refuses", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const overloadedPath = sandbox.writeJson("usage-overloaded.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3)],
+      machine: { ...HEALTHY_MACHINE, agents: 99, agentCeiling: 50 },
+    });
+    const res = await routeShip(overloadedPath, ["--reserve"]);
+    expect(res.exitCode).toBe(1);
+    const status = await run(["daily-status", "--usage-json", overloadedPath, "--now", String(NOW), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    expect(account["activeReservations"]).toBe(0);
+  });
+
+  it("cancels the reservation when the MCP plan throws after the route reserves", async () => {
+    const policy = basePolicy([AGY_CAND]);
+    withCeiling(policy, { ...CEILING, accounts: { "agy-primary": { provider: "agy", aliases: ["agy@acct0001"] } } });
+    writePolicy(policy);
+    const agyUsage = sandbox.writeJson("usage-agy.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [
+        {
+          provider: "agy",
+          pool: "gemini",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "gemini_5h", percentRemaining: 97 },
+            { id: "gemini_weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 3, percentRemaining: 97 },
+          ],
+        },
+      ],
+      machine: HEALTHY_MACHINE,
+    });
+    const res = await routeShip(agyUsage, ["--reserve", "--mcp-mode", "none", "--mcp-servers", "foo"]);
+    expect(res.exitCode).toBe(2);
+    expect(res.output).toContain("cannot switch off named MCP servers");
+    const status = await run(["daily-status", "--usage-json", agyUsage, "--now", String(NOW), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    expect(account["activeReservations"]).toBe(0);
+  });
+
+  it("emits reservation metadata on stderr with --flags while stdout stays --flags", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND, LOCAL_CAND])));
+    const path = fixture([cappedRow(3)]);
+    let stderr = "";
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+    try {
+      const res = await routeShip(path, ["--reserve", "--flags"]);
+      expect(res.exitCode).toBe(0);
+      expect(res.output).toContain("--harness claude");
+      expect(res.output).not.toContain("reservationId=");
+      expect(stderr).toContain("reservationId=");
+      expect(stderr).toContain("reservedPercent=5");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
