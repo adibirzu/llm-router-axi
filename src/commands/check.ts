@@ -8,10 +8,12 @@ import { capacityVerdict, localSlotRefusal, mergeGauges } from "../capacity.js";
 import {
   admissionHoldRefusal,
   applyAfterExpiry,
+  candidatePoolFromPolicy,
   canonicalAccount,
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
+import { localGatewayRefusal, prepareLocalGateway } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
@@ -124,11 +126,37 @@ export async function checkCommand(args: string[]): Promise<string> {
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
+  const localGateway = await prepareLocalGateway(policy);
   const profiles = chain.map((candidate) => toProfile(policy, candidate, quota));
   // The next-candidate suggestion never suggests a fenced harness.
   const openPairs = chain
     .map((candidate, index) => ({ candidate, profile: profiles[index] as EngineProfile }))
     .filter((pair) => !fence.includes(pair.candidate.harness));
+  // The next-candidate suggestion only names an admissible lane: a candidate
+  // held by an admission hold, refused by the local gateway, or over the
+  // daily ceiling is never suggested. All checks run before the state lock.
+  const admissibleAlternatives = openPairs.slice(1).filter((pair) => {
+    const pool = candidatePoolName(policy, pair.candidate);
+    const account = canonicalAccount(policy, pair.profile.provider);
+    if (
+      admissionHoldRefusal(
+        policy,
+        { harness: pair.candidate.harness, provider: pair.candidate.provider, ...(pool ? { pool } : {}) },
+        account ? account.id : null,
+      )
+    ) {
+      return false;
+    }
+    if (localGatewayRefusal(localGateway, pair.profile) !== null) return false;
+    return gateDailyAdmission({
+      policy,
+      quota,
+      profile: pair.profile,
+      now,
+      ...(project !== undefined ? { project } : {}),
+      reserve: false,
+    }).ok;
+  });
   const settings = {
     reservePercent: policy.routing.reservePercent,
     telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
@@ -155,6 +183,7 @@ export async function checkCommand(args: string[]): Promise<string> {
     const requested = selectProfiles({
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
       localRefusal,
+      localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
@@ -166,8 +195,8 @@ export async function checkCommand(args: string[]): Promise<string> {
     // The partition keeps the open pairs, so the caller's index lookup into
     // `openPairs` still resolves.
     const alternatives = [
-      ...openPairs.slice(1).filter((pair) => pair.candidate.unknownQuota?.allow !== true),
-      ...openPairs.slice(1).filter((pair) => pair.candidate.unknownQuota?.allow === true),
+      ...admissibleAlternatives.filter((pair) => pair.candidate.unknownQuota?.allow !== true),
+      ...admissibleAlternatives.filter((pair) => pair.candidate.unknownQuota?.allow === true),
     ].map((pair) => pair.profile);
     const next = alternatives.length > 0
       ? selectProfiles({
@@ -179,6 +208,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           home: homeDir(),
           ranks: alternatives.map((_, index) => index),
           localRefusal,
+          localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
           ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
         })
       : undefined;
@@ -206,18 +236,27 @@ export async function checkCommand(args: string[]): Promise<string> {
   let reservation: LedgerReservation | undefined;
   if (eligible) {
     const account = canonicalAccount(policy, requestedProfile.provider);
+    const requestedPool = candidatePoolName(policy, chain[0] as Candidate)
+      ?? candidatePoolFromPolicy(policy, requestedProfile.harness, requestedProfile.provider, requestedProfile.model);
     const hold = admissionHoldRefusal(
       policy,
       {
         harness: requestedProfile.harness,
         provider: requestedProfile.provider,
-        ...(chain[0]?.pool ? { pool: chain[0].pool } : {}),
+        ...(requestedPool ? { pool: requestedPool } : {}),
       },
       account ? account.id : null,
     );
     if (hold) {
       eligible = false;
       reason = hold;
+    }
+  }
+  if (eligible) {
+    const gwRefusal = localGatewayRefusal(localGateway, requestedProfile);
+    if (gwRefusal) {
+      eligible = false;
+      reason = gwRefusal;
     }
   }
   if (eligible) {

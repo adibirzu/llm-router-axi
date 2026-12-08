@@ -146,18 +146,19 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
     }
   }
   const account = canonicalAccount(policy, candidate.provider);
+  const requestedPool = candidatePoolName(policy, candidate);
   const hold = admissionHoldRefusal(
     policy,
     {
       harness: candidate.harness,
       provider: candidate.provider,
-      ...(candidate.pool ? { pool: candidate.pool } : {}),
+      ...(requestedPool ? { pool: requestedPool } : {}),
     },
     account ? account.id : null,
   );
   if (hold) {
     // A hold names its own reason; the code is the reason's prefix.
-    return { ...refuse("admission_hold", hold, false), next: await nextLane(policy, alternatives, quota, now) };
+    return { ...refuse("admission_hold", hold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
   }
 
   const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
@@ -181,14 +182,14 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
   if (!gate.ok) {
     return {
       ...refuse(gate.code, `${gate.code} (${gate.detail})`, QUEUEABLE_CODES.has(gate.code ?? "")),
-      next: await nextLane(policy, alternatives, quota, now),
+      next: await nextLane(policy, alternatives, quota, now, request.project),
       gate,
     };
   }
 
   const localGateway = await prepareLocalGateway(policy);
   const gateway = localGatewayRefusal(localGateway, profile);
-  if (gateway) return refuse(undefined, gateway, false);
+  if (gateway) return { ...refuse(undefined, gateway, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
 
   const capacity = capacityVerdict(policy, quota);
   if (!capacity.ok) {
@@ -213,7 +214,7 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
   });
   if (!selection.ok) {
     const evaluation = selection.evaluations[0];
-    return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now) };
+    return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now, request.project) };
   }
 
   return {
@@ -228,22 +229,52 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
   };
 }
 
-/** Price the override group's remaining candidates and name the best lane. */
+/** Price the override group's remaining candidates and name the best admissible lane. */
 async function nextLane(
   policy: Policy,
   alternatives: ReturnType<typeof overrideChain>,
   quota: QuotaRead,
   now: number,
+  project?: string,
 ): Promise<AdmitCandidate | null> {
   if (alternatives.length === 0) return null;
+  const fence = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
+    ? (policy.projects?.[project]?.excludeHarnesses ?? [])
+    : [];
   const localGateway = await prepareLocalGateway(policy);
-  const profiles: EngineProfile[] = [];
+  const pairs: Array<{ candidate: (typeof alternatives)[number]; profile: EngineProfile }> = [];
   for (const candidate of alternatives) {
+    if ((fence as string[]).includes(candidate.harness)) continue;
+    const pool = candidatePoolName(policy, candidate);
+    const account = canonicalAccount(policy, candidate.provider);
+    if (
+      admissionHoldRefusal(
+        policy,
+        { harness: candidate.harness, provider: candidate.provider, ...(pool ? { pool } : {}) },
+        account ? account.id : null,
+      )
+    ) {
+      continue;
+    }
     const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
     if ("error" in resolved) continue;
-    profiles.push(resolved.profile);
+    if (localGatewayRefusal(localGateway, resolved.profile) !== null) continue;
+    if (
+      !gateDailyAdmission({
+        policy,
+        quota,
+        profile: resolved.profile,
+        now,
+        ...(project !== undefined ? { project } : {}),
+        reserve: false,
+      }).ok
+    ) {
+      continue;
+    }
+    pairs.push({ candidate, profile: resolved.profile });
   }
-  if (profiles.length === 0) return null;
+  if (pairs.length === 0) return null;
+  const profiles = pairs.map((pair) => pair.profile);
   const selection = selectProfiles({
     profiles,
     quota,
@@ -261,10 +292,7 @@ async function nextLane(
   });
   const selected = selection.selected;
   if (!selection.ok || !selected) return null;
-  const match = alternatives.find((candidate) => {
-    const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
-    return !("error" in resolved) && resolved.profile === selected;
-  });
+  const match = pairs.find((pair) => pair.profile === selected)?.candidate;
   if (!match) return null;
   return {
     harness: selected.harness,

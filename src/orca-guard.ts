@@ -11,12 +11,13 @@ import {
   type GateResult,
 } from "./daily-ceiling.js";
 import { NATIVE_PROVIDER } from "./dispatch-profiles.js";
+import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "./local-gateway.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import { resolveLaneCandidates } from "./policy/resolve.js";
 import type { Candidate, Policy } from "./policy/types.js";
 import { toon } from "./render.js";
 import type { QuotaRead } from "./selector.js";
-import { candidateToProfile, loadUsage } from "./usage.js";
+import { candidatePoolName, candidateToProfile, loadUsage } from "./usage.js";
 
 /**
  * The narrow managed-start guard in front of `orca orchestration
@@ -125,10 +126,13 @@ function gateCandidate(
   candidate: Candidate,
   now: number,
   project: string | undefined,
+  localGateway: LocalGatewayVerdict,
   reserve: boolean,
 ): LaneVerdict {
   const resolved = candidateToProfile(policy, candidate, "medium", quota);
   if ("error" in resolved) return { candidate, error: resolved.error };
+  const gw = localGatewayRefusal(localGateway, resolved.profile);
+  if (gw) return { candidate, error: gw };
   const gate = gateDailyAdmission({
     policy,
     quota,
@@ -148,12 +152,28 @@ function nextLane(
   quota: QuotaRead,
   now: number,
   project: string | undefined,
+  localGateway: LocalGatewayVerdict,
   skip?: Candidate,
 ): Record<string, unknown> | null {
+  const fence = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
+    ? (policy.projects?.[project]?.excludeHarnesses ?? [])
+    : [];
   for (const candidate of resolveLaneCandidates(policy, policy.kinds.ship.medium)) {
     if (skip !== undefined && candidate === skip) continue;
-    const verdict = gateCandidate(policy, quota, candidate, now, project, false);
-    if (verdict.gate?.ok) {
+    if ((fence as string[]).includes(candidate.harness)) continue;
+    const pool = candidatePoolName(policy, candidate);
+    const account = canonicalAccount(policy, candidate.provider);
+    if (
+      admissionHoldRefusal(
+        policy,
+        { harness: candidate.harness, provider: candidate.provider, ...(pool ? { pool } : {}) },
+        account ? account.id : null,
+      )
+    ) {
+      continue;
+    }
+    const verdict = gateCandidate(policy, quota, candidate, now, project, localGateway, false);
+    if (verdict.error === undefined && verdict.gate?.ok) {
       return {
         harness: candidate.harness,
         ...(candidate.model ? { model: candidate.model } : {}),
@@ -226,6 +246,7 @@ export async function guardMainWithExit(
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
+  const localGateway = await prepareLocalGateway(policy);
 
   const refuse = (payload: Record<string, unknown>): GuardResult => ({
     output: emit(parsed.json, { allowed: false, agent, harness, ...payload }),
@@ -254,7 +275,7 @@ export async function guardMainWithExit(
     return refuse({
       code: "admission_hold",
       reason: hold,
-      next: nextLane(policy, quota, now, project),
+      next: nextLane(policy, quota, now, project, localGateway),
     });
   }
 
@@ -266,7 +287,7 @@ export async function guardMainWithExit(
   if (primary === undefined) {
     return refuse({ reason: "the worker lane is empty" });
   }
-  const verdict = gateCandidate(policy, quota, primary, now, project, false);
+  const verdict = gateCandidate(policy, quota, primary, now, project, localGateway, false);
   if (verdict.error !== undefined || verdict.gate === undefined || !verdict.gate.ok) {
     return refuse({
       ...(verdict.gate?.code ? { code: verdict.gate.code } : {}),
@@ -274,13 +295,13 @@ export async function guardMainWithExit(
       ...(verdict.gate?.code !== undefined && QUEUEABLE_CODES.has(verdict.gate.code)
         ? { queueRequired: true }
         : {}),
-      next: nextLane(policy, quota, now, project, primary),
+      next: nextLane(policy, quota, now, project, localGateway, primary),
     });
   }
   let admitted: LaneVerdict = verdict;
   if (!parsed.dryRun) {
     // Re-gate atomically with the reservation.
-    const reserved = gateCandidate(policy, quota, primary, now, project, true);
+    const reserved = gateCandidate(policy, quota, primary, now, project, localGateway, true);
     if (reserved.error !== undefined || reserved.gate === undefined || !reserved.gate.ok) {
       return refuse({
         ...(reserved.gate?.code ? { code: reserved.gate.code } : {}),
@@ -288,7 +309,7 @@ export async function guardMainWithExit(
         ...(reserved.gate?.code !== undefined && QUEUEABLE_CODES.has(reserved.gate.code)
           ? { queueRequired: true }
           : {}),
-        next: nextLane(policy, quota, now, project, primary),
+        next: nextLane(policy, quota, now, project, localGateway, primary),
       });
     }
     admitted = reserved;
