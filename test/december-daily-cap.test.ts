@@ -2050,9 +2050,8 @@ describe("orca-worker-guard arg validation (P3-11)", () => {
   it("rejects a bad --now cleanly without a JS stack trace", () => {
     const res = runSubprocess(["--now", "not-an-int", "--", "status"]);
     expect(res.status).toBe(2);
-    const out = JSON.parse(res.stdout);
-    expect(out).toMatchObject({ allowed: false, code: "VALIDATION_ERROR" });
-    expect(out.reason).toContain("--now requires a non-negative epoch second");
+    expect(res.stdout).toContain("VALIDATION_ERROR");
+    expect(res.stdout).toContain("--now requires a non-negative epoch second");
     expect(res.stderr).not.toContain("at parseGuardArgs");
     expect(res.stderr).not.toContain("Error:");
   });

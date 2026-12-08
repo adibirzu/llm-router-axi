@@ -18,4 +18,8 @@ async function run(): Promise<void> {
   process.exitCode = res.exitCode;
 }
 
-run();
+run().catch((err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`orca-worker-guard: ${message}\n`);
+  process.exitCode = 1;
+});

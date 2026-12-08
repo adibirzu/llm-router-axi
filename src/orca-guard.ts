@@ -69,7 +69,11 @@ function realBin(env: Record<string, string | undefined>): string {
 function flagValue(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   if (index < 0) return undefined;
-  return args[index + 1];
+  const next = args[index + 1];
+  if (next === undefined || next.startsWith("--")) {
+    throw new Error(`${name} requires a value`);
+  }
+  return next;
 }
 
 interface ParsedGuardArgs {
@@ -205,12 +209,37 @@ export async function guardMainWithExit(
   args: string[],
   deps: GuardDeps = defaultDeps,
 ): Promise<GuardResult> {
-  const parsed = parseGuardArgs(args);
-  const orcaArgs = parsed.orcaArgs;
-  const isWorkerStart =
-    orcaArgs[0] === "orchestration" &&
-    orcaArgs[1] === "worker-start" &&
-    !orcaArgs.includes("--terminal");
+  const splitIdx = args.indexOf("--");
+  const wantsJson = (splitIdx >= 0 ? args.slice(0, splitIdx) : args).includes("--json");
+
+  let parsed: ParsedGuardArgs;
+  let orcaArgs: string[];
+  let isWorkerStart: boolean;
+  let agent = "";
+  let repo: string | undefined;
+  let model: string | undefined;
+  try {
+    parsed = parseGuardArgs(args);
+    orcaArgs = parsed.orcaArgs;
+    isWorkerStart =
+      orcaArgs[0] === "orchestration" &&
+      orcaArgs[1] === "worker-start" &&
+      !orcaArgs.includes("--terminal");
+    if (isWorkerStart) {
+      agent = flagValue(orcaArgs, "--agent") ?? "";
+      repo = flagValue(orcaArgs, "--repo");
+      model = flagValue(orcaArgs, "--model");
+    }
+  } catch (err) {
+    return {
+      output: emit(wantsJson, {
+        allowed: false,
+        code: "VALIDATION_ERROR",
+        reason: err instanceof Error ? err.message : String(err),
+      }),
+      exitCode: 2,
+    };
+  }
 
   // Every non-worker-start invocation (and --terminal reuse of open jobs)
   // passes through to the real orca untouched.
@@ -222,9 +251,7 @@ export async function guardMainWithExit(
     return { output: "", exitCode };
   }
 
-  const agent = flagValue(orcaArgs, "--agent") ?? "";
   const harness = AGENT_HARNESS[agent] ?? agent;
-  const repo = flagValue(orcaArgs, "--repo");
   const project = repo !== undefined ? basename(repo.replace(/\/+$/, "")) : undefined;
   const now = parsed.now ?? Math.floor(Date.now() / 1000);
 
@@ -263,7 +290,6 @@ export async function guardMainWithExit(
 
   // Manual admission holds are date-independent.
   const provider = NATIVE_PROVIDER.get(harness) ?? harness;
-  const model = flagValue(orcaArgs, "--model");
   const account = canonicalAccount(policy, provider);
   const pool = candidatePoolFromPolicy(policy, harness, provider, model);
   const hold = admissionHoldRefusal(
