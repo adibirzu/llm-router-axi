@@ -1753,6 +1753,15 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
 // ---------------------------------------------------------------------------
 
 describe("filtered next candidate suggestions (P2-6)", () => {
+  function guardDeps(log: SpawnRecord[]): { spawn: GuardSpawn } {
+    return {
+      spawn: (bin, args) => {
+        log.push({ bin, args });
+        return { status: 0 };
+      },
+    };
+  }
+
   const freshAgyRow: Json = {
     provider: "agy",
     state: { status: "fresh", stale: false },
