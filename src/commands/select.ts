@@ -5,6 +5,7 @@ import { AxiError } from "axi-sdk-js";
 import { localSlotRefusal } from "../capacity.js";
 import {
   admissionHoldRefusal,
+  applyAfterExpiry,
   candidatePoolFromPolicy,
   canonicalAccount,
   gateDailyAdmission,
@@ -181,24 +182,25 @@ export async function selectCommand(args: string[]): Promise<string> {
       "Run `llm-router-axi policy validate` for the full issue list",
     ]);
   }
-  const routing = read.policy.routing;
+  const now = parsed.now ?? Math.floor(Date.now() / 1000);
+  const policy = applyAfterExpiry(read.policy, now);
+  const routing = policy.routing;
   const settings = {
     reservePercent: parsed.reservePercent ?? routing.reservePercent,
     telemetryMaxAgeSeconds: parsed.telemetryMaxAgeSeconds ?? routing.telemetryMaxAgeSeconds,
     cooldownSeconds: parsed.cooldownSeconds ?? routing.cooldownSeconds,
   };
-  const now = parsed.now ?? Math.floor(Date.now() / 1000);
   const quota = loadUsage({
     ...(parsed.quotaJson ? { usageJson: parsed.quotaJson } : {}),
   });
-  const localGateway = await prepareLocalGateway(read.policy);
+  const localGateway = await prepareLocalGateway(policy);
 
   // Project fences, manual admission holds, and the daily quota ceiling drop
   // profiles before the selector prices them; the frozen diagnostics of the
   // surviving profiles are unchanged.
   const fence = parsed.project !== undefined
-    ? (Object.hasOwn(read.policy.projects ?? {}, parsed.project)
-        ? read.policy.projects?.[parsed.project]?.excludeHarnesses ?? []
+    ? (Object.hasOwn(policy.projects ?? {}, parsed.project)
+        ? policy.projects?.[parsed.project]?.excludeHarnesses ?? []
         : [])
     : [];
   const open: typeof candidates = [];
@@ -210,10 +212,10 @@ export async function selectCommand(args: string[]): Promise<string> {
       );
       continue;
     }
-    const account = canonicalAccount(read.policy, profile.provider);
-    const pool = candidatePoolFromPolicy(read.policy, profile.harness, profile.provider, profile.model);
+    const account = canonicalAccount(policy, profile.provider);
+    const pool = candidatePoolFromPolicy(policy, profile.harness, profile.provider, profile.model);
     const hold = admissionHoldRefusal(
-      read.policy,
+      policy,
       {
         harness: profile.harness,
         provider: profile.provider,
@@ -226,7 +228,7 @@ export async function selectCommand(args: string[]): Promise<string> {
       continue;
     }
     const gate = gateDailyAdmission({
-      policy: read.policy,
+      policy,
       quota,
       profile,
       now,
@@ -243,7 +245,7 @@ export async function selectCommand(args: string[]): Promise<string> {
   }
 
   const profiles = open.map((candidate) => candidate.profile);
-  const localRefusal = localSlotRefusal(read.policy, quota, profiles);
+  const localRefusal = localSlotRefusal(policy, quota, profiles);
   const report = withStateLock(() => {
     const state = loadState();
     const result = selectProfiles({

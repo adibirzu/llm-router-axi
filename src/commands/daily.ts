@@ -3,6 +3,7 @@ import { AxiError } from "axi-sdk-js";
 import { admitLaunch } from "../admission.js";
 import { parseArgs, requireEnum, requireInteger, type FlagSpec } from "../args.js";
 import {
+  applyAfterExpiry,
   dailyStatus,
   reconcileReservation,
 } from "../daily-ceiling.js";
@@ -167,12 +168,13 @@ export async function dailyStatusCommand(args: string[]): Promise<string> {
       "Run `llm-router-axi policy validate` for the full issue list",
     ]);
   }
+  const policy = applyAfterExpiry(read.policy, now);
   const quota = loadUsage({
     ...(values.get("--usage-json") !== undefined ? { usageJson: values.get("--usage-json") } : {}),
-    maxAgeSeconds: read.policy.routing.telemetryMaxAgeSeconds,
+    maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
-  const report = dailyStatus({ policy: read.policy, quota, now });
+  const report = dailyStatus({ policy, quota, now });
   if (booleans.has("--json")) return JSON.stringify(report, null, 2);
   return toon({ ...report });
 }

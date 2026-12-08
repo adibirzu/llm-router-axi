@@ -3,6 +3,7 @@ import { basename } from "node:path";
 
 import {
   admissionHoldRefusal,
+  applyAfterExpiry,
   candidatePoolFromPolicy,
   canonicalAccount,
   gateDailyAdmission,
@@ -220,7 +221,7 @@ export async function guardMainWithExit(
       exitCode: 1,
     };
   }
-  const policy = read.policy;
+  const policy = applyAfterExpiry(read.policy, now);
   const quota = loadUsage({
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,

@@ -3,6 +3,7 @@ import { AxiError } from "axi-sdk-js";
 import { capacityVerdict, localSlotRefusal, type CapacityVerdict } from "./capacity.js";
 import {
   admissionHoldRefusal,
+  applyAfterExpiry,
   canonicalAccount,
   gateDailyAdmission,
   type GateResult,
@@ -88,7 +89,8 @@ function notRepresented(harness: string, model: string | undefined): AdmitOutcom
 }
 
 export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> {
-  const policy = request.policy ?? (() => {
+  const now = request.now ?? Math.floor(Date.now() / 1000);
+  const rawPolicy = request.policy ?? (() => {
     const read = loadEffectivePolicy();
     if (!read.ok) {
       throw new AxiError(read.message, "VALIDATION_ERROR", [
@@ -98,7 +100,7 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
     }
     return read.policy;
   })();
-  const now = request.now ?? Math.floor(Date.now() / 1000);
+  const policy = applyAfterExpiry(rawPolicy, now);
 
   let chain;
   try {

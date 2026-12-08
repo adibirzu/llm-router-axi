@@ -937,8 +937,8 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
     // The canonical account mapping is re-derived from the current policy so
     // alias rows (e.g. provider@account) aggregate into the same bucket.
     const policyRead = loadEffectivePolicy();
-    const policyAccount =
-      policyRead.ok ? canonicalAccount(policyRead.policy, reservation.provider) : null;
+    const policy = policyRead.ok ? applyAfterExpiry(policyRead.policy, request.now) : undefined;
+    const policyAccount = policy ? canonicalAccount(policy, reservation.provider) : null;
     const canonical: CanonicalAccount = policyAccount ?? {
       id: reservation.accountId,
       settings: { provider: reservation.provider },

@@ -7,6 +7,7 @@ import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { capacityVerdict, localSlotRefusal, mergeGauges } from "../capacity.js";
 import {
   admissionHoldRefusal,
+  applyAfterExpiry,
   canonicalAccount,
   gateDailyAdmission,
   type LedgerReservation,
@@ -113,7 +114,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       "Run `llm-router-axi policy validate` for the full issue list",
     ]);
   }
-  const policy = read.policy;
+  const policy = applyAfterExpiry(read.policy, now);
   const fence = project !== undefined
     ? (Object.hasOwn(policy.projects ?? {}, project) ? policy.projects?.[project]?.excludeHarnesses ?? [] : [])
     : [];
