@@ -25,6 +25,41 @@ export const LOCAL_GATEWAY_UNAVAILABLE = "local_gateway_unavailable";
 export const LOCAL_MODEL_UNAVAILABLE = "local_model_unavailable";
 
 const DEFAULT_TIMEOUT_MS = 3000;
+const MAX_RESPONSE_BYTES = 65_536;
+
+function sanitizeUrlString(raw: string): string {
+  return raw.replace(/\/\/[^/@]+@/g, "//***@");
+}
+
+interface GatewayUrlCheck {
+  ok: boolean;
+  detail: string;
+  safeLabel: string;
+}
+
+/**
+ * Validate a gateway URL before any network access: only http(s) loopback
+ * hosts are legitimate targets, and the failure message must carry a masked
+ * label rather than the raw URL (which may carry user:pass credentials).
+ */
+function validateGatewayUrl(raw: string): GatewayUrlCheck {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, detail: "invalid URL", safeLabel: sanitizeUrlString(raw) };
+  }
+  const safeLabel = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, detail: "disallowed scheme", safeLabel };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]") {
+    return { ok: false, detail: "non-loopback gateway host refused", safeLabel };
+  }
+  return { ok: true, detail: "", safeLabel };
+}
+
 
 function resolve(
   envValue: string | undefined,
@@ -36,15 +71,19 @@ function resolve(
 }
 
 async function fetchOk(url: string, timeoutMs: number): Promise<string | null> {
+  const check = validateGatewayUrl(url);
+  if (!check.ok) {
+    return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} (${check.detail})`;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { signal: controller.signal });
-    if (!response.ok) return `${LOCAL_GATEWAY_UNAVAILABLE}: ${url} answered ${response.status}`;
+    const response = await fetch(url, { signal: controller.signal, redirect: "error" });
+    if (!response.ok) return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} answered ${response.status}`;
     return null;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return `${LOCAL_GATEWAY_UNAVAILABLE}: ${url} (${detail})`;
+    const detail = sanitizeUrlString(error instanceof Error ? error.message : String(error));
+    return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} (${detail})`;
   } finally {
     clearTimeout(timer);
   }
@@ -57,14 +96,26 @@ interface ModelList {
 }
 
 async function fetchModels(url: string, timeoutMs: number): Promise<ModelList> {
+  const check = validateGatewayUrl(url);
+  if (!check.ok) {
+    return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (${check.detail})`, ids: new Set() };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetch(url, { signal: controller.signal, redirect: "error" });
     if (!response.ok) {
-      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${url} answered ${response.status}`, ids: new Set() };
+      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} answered ${response.status}`, ids: new Set() };
     }
-    const parsed = (await response.json()) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> };
+    const contentLength = response.headers.get("content-length");
+    if (contentLength !== null && Number(contentLength) > MAX_RESPONSE_BYTES) {
+      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds 65536 bytes)`, ids: new Set() };
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
+      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds 65536 bytes)`, ids: new Set() };
+    }
+    const parsed = JSON.parse(text) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> };
     const ids = new Set<string>();
     for (const entry of parsed.data ?? []) {
       if (typeof entry?.id === "string") ids.add(entry.id);
@@ -75,8 +126,8 @@ async function fetchModels(url: string, timeoutMs: number): Promise<ModelList> {
     }
     return { refusal: null, ids };
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${url} (${detail})`, ids: new Set() };
+    const detail = sanitizeUrlString(error instanceof Error ? error.message : String(error));
+    return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (${detail})`, ids: new Set() };
   } finally {
     clearTimeout(timer);
   }
@@ -98,6 +149,7 @@ export async function prepareLocalGateway(
   const timeoutMs = configured?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const healthUrl = resolve(env["LLM_ROUTER_LOCAL_HEALTH_URL"], configured?.healthUrl);
   const modelsUrl = resolve(env["LLM_ROUTER_LOCAL_MODELS_URL"], configured?.modelsUrl);
+  const modelsSafeLabel = modelsUrl ? sanitizeUrlString(modelsUrl) : "";
 
   const gatewayRefusal = healthUrl ? await fetchOk(healthUrl, timeoutMs) : null;
   let models: ModelList | null = null;
@@ -110,7 +162,7 @@ export async function prepareLocalGateway(
       if (!models) return null;
       if (models.refusal) return models.refusal;
       if (model === undefined) return null;
-      return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsUrl}`;
+      return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsSafeLabel}`;
     },
   };
 }

@@ -678,6 +678,32 @@ function pruneLedger(ledger: DailyLedger, now: number, timezone: string): void {
 }
 
 /**
+ * Expire stale active reservations to reconcile_pending: an active reservation
+ * past its TTL can no longer be trusted to close cleanly, so it keeps holding
+ * the conservative budget instead of silently vanishing.
+ */
+function expireStaleReservations(
+  ledger: DailyLedger,
+  accountId: string,
+  dayKey: string,
+  now: number,
+): number {
+  let expired = 0;
+  for (const reservation of Object.values(ledger.reservations)) {
+    if (
+      reservation.accountId === accountId &&
+      reservation.dayKey === dayKey &&
+      reservation.status === "active" &&
+      reservation.expiresAt <= now
+    ) {
+      reservation.status = "reconcile_pending";
+      expired++;
+    }
+  }
+  return expired;
+}
+
+/**
  * The atomic daily-ceiling admission gate. When the ceiling is enabled, the
  * day is inside the effective window, and the candidate's provider maps to a
  * managed account, admission requires
@@ -729,6 +755,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     const effectiveMax = account.settings.maxDailyPercent ?? ceiling.maxDailyPercent;
     // Measure on a working copy: a refused gate never persists the observed
     // baselines, so a later, lower reading is measured fresh.
+    expireStaleReservations(ledger, account.id, dayKey, request.now);
     const work = structuredClone(ledger);
     const measurement = measureAccountDaily({
       account,
@@ -957,6 +984,7 @@ export interface DailyStatusAccount {
   reconciledFloor: number;
   activeReservations: number;
   activeReservedPercent: number;
+  expiredReservations: number;
   remainingDailyPercent: number;
   denominatorWindowId: string | null;
   limitations: string[];
@@ -1039,6 +1067,7 @@ export function dailyStatus(params: {
       reconciledFloor: floor,
       activeReservations: holds.length,
       activeReservedPercent: activeReserved,
+      expiredReservations: holds.filter((r) => r.status === "reconcile_pending" || (r.status === "active" && r.expiresAt <= params.now)).length,
       remainingDailyPercent: Math.max(0, Math.round((effectiveMax - effectiveUsed) * 100) / 100),
       denominatorWindowId: denominator,
       limitations,
