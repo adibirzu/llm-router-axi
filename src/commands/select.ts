@@ -234,6 +234,7 @@ export async function selectCommand(args: string[]): Promise<string> {
       now,
       ...(parsed.project !== undefined ? { project: parsed.project } : {}),
       reserve: false,
+      reservePercent: settings.reservePercent,
     });
     if (!gate.ok) {
       process.stderr.write(

@@ -190,13 +190,21 @@ export function withLedgerLock<T>(fn: () => T): T {
       sleep(25);
     }
   }
+  const ownerToken = randomBytes(12).toString("hex");
   try {
-    const owner = `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`;
+    const owner = `${JSON.stringify({ pid: process.pid, token: ownerToken, at: Date.now() })}\n`;
     writeSync(fd as number, owner);
     return fn();
   } finally {
     closeSync(fd as number);
-    rmSync(path, { force: true });
+    try {
+      const current = JSON.parse(readFileSync(path, "utf8")) as { token?: unknown };
+      if (current?.token === ownerToken) {
+        rmSync(path, { force: true });
+      }
+    } catch {
+      // Lockfile already absent or replaced cleanly; never unlink blindly.
+    }
   }
 }
 
@@ -599,6 +607,8 @@ export interface GateRequest {
   /** Persist a reservation when admitted (atomic with the gate). */
   reserve?: boolean;
   taskId?: string;
+  /** Override for the rolling-reserve threshold (defaults to routing.reservePercent). */
+  reservePercent?: number;
 }
 
 export interface GateResult {
@@ -777,7 +787,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
       };
     }
     if (measurement.rollingRemaining !== null) {
-      const reservePercent = request.policy.routing.reservePercent;
+      const reservePercent = request.reservePercent ?? request.policy.routing.reservePercent;
       if (measurement.rollingRemaining <= reservePercent) {
         saveLedger(ledger);
         return {
@@ -896,6 +906,14 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
     if (!reservation) {
       return { ok: false, reservationId: request.reservationId, status: "unknown", detail: "unknown reservation id" };
     }
+    if (reservation.status === "cancelled" && request.outcome !== "cancelled") {
+      return {
+        ok: false,
+        reservationId: reservation.reservationId,
+        status: "cancelled",
+        detail: "cancelled reservation cannot be reconciled",
+      };
+    }
     if (request.outcome === "cancelled") {
       reservation.status = "cancelled";
       reservation.finishedAt = request.now;
@@ -959,7 +977,8 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
         newFloor = Math.max(newFloor, nowUsed);
       }
     }
-    day.floor = Math.max(day.floor ?? 0, newFloor);
+    const prevFloor = day.floor ?? 0;
+    day.floor = Math.max(prevFloor, newFloor);
     reservation.status = "reconciled";
     saveLedger(ledger);
     return {
@@ -967,7 +986,7 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
       reservationId: reservation.reservationId,
       status: "reconciled",
       foldedFloor: day.floor,
-      deltaPercent: Math.max(0, day.floor - (Object.values(reservation.windowSnapshotsAtStart)[0] ?? 0)),
+      deltaPercent: Math.max(0, day.floor - prevFloor),
     };
   });
 }
