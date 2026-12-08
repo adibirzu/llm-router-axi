@@ -1637,3 +1637,113 @@ describe("reservation TTL expiry and local gateway hardening (P2-4, P2-7)", () =
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// P2-5. applyAfterExpiry parity across commands
+// ---------------------------------------------------------------------------
+
+describe("applyAfterExpiry parity across commands (P2-5)", () => {
+  it("check, select, and reserve apply afterExpiry.routing.reservePercent after CAP_ROLLED", async () => {
+    const policy = basePolicy([CLAUDE_CAND]);
+    (policy.candidateGroups as Json)["exp"] = [CLAUDE_CAND];
+    (policy.routing as Json).reservePercent = 99;
+    withCeiling(policy, { ...CEILING, onExpiry: "revert-policy", afterExpiry: { routing: { reservePercent: 20 } } });
+    writePolicy(policy);
+    // Stamped at the rollover second so the post-expiry read is fresh; the
+    // pre-expiry refusal comes from the 99% reserve, not from staleness.
+    const hot = sandbox.writeJson("usage-hot.json", {
+      schemaVersion: 5,
+      generatedAt: new Date(CAP_ROLLED * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+
+    const checkRefused = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--now", String(CAP_LAST), "--usage-json", hot, "--json",
+    ]);
+    expect(JSON.parse(checkRefused.output)["allowed"]).toBe(false);
+    const checkOk = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--now", String(CAP_ROLLED), "--usage-json", hot, "--json",
+    ]);
+    expect(checkOk.exitCode).toBe(0);
+    expect(JSON.parse(checkOk.output)["allowed"]).toBe(true);
+
+    const selectJson = JSON.stringify({ use: [{ harness: "claude", provider: "claude", model: "claude-opus-5-5" }] });
+    const selectRefused = await run(["select", selectJson, "--now", String(CAP_LAST), "--quota-json", hot]);
+    expect(selectRefused.exitCode).toBe(3);
+    const selectOk = await run(["select", selectJson, "--now", String(CAP_ROLLED), "--quota-json", hot, "--json"]);
+    expect(selectOk.exitCode).toBe(0);
+    expect((JSON.parse(selectOk.output) as Json)["harness"]).toBe("claude");
+
+    const reserveRefused = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--now", String(CAP_LAST), "--usage-json", hot, "--json",
+    ]);
+    expect(JSON.parse(reserveRefused.output)["reserved"]).toBe(false);
+    const reserveOk = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--now", String(CAP_ROLLED), "--usage-json", hot, "--json",
+    ]);
+    expect(reserveOk.exitCode).toBe(0);
+    expect(JSON.parse(reserveOk.output)["reserved"]).toBe(true);
+  });
+
+  it("daily-status applies afterExpiry.routing.telemetryMaxAgeSeconds after CAP_ROLLED", async () => {
+    const policy = basePolicy();
+    (policy.routing as Json).telemetryMaxAgeSeconds = 60;
+    withCeiling(policy, { ...CEILING, onExpiry: "revert-policy", afterExpiry: { routing: { telemetryMaxAgeSeconds: 3600 } } });
+    writePolicy(policy);
+    // 600s old: stale at the pre-expiry 60s limit, fresh at the post-expiry limit.
+    // The freshness gate lives on the usage cache path (--usage-json bypasses it).
+    process.env.LLM_ROUTER_USAGE_CACHE = sandbox.writeJson("usage-stale.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((CAP_ROLLED - 600) * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    try {
+      const status = await run(["daily-status", "--now", String(CAP_ROLLED), "--json"]);
+      const report = JSON.parse(status.output) as Json;
+      const account = (report["accounts"] as Array<Json>)[0] as Json;
+      expect(account["measuredDailyUsed"]).toBe(3);
+      expect(account["limitations"]).toEqual([]);
+    } finally {
+      delete process.env.LLM_ROUTER_USAGE_CACHE;
+    }
+  });
+
+  it("orca-guard applies afterExpiry.projects fence override after CAP_ROLLED", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    function guardDeps(log: SpawnRecord[], status: number | null = 0): { spawn: GuardSpawn } {
+      return {
+        spawn: (bin, args) => {
+          log.push({ bin, args });
+          return { status };
+        },
+      };
+    }
+    const policy = guardPolicy();
+    (policy.projects as Json)["cyb-sec"] = { excludeHarnesses: ["codex"] };
+    withCeiling(policy, { ...CEILING, onExpiry: "revert-policy", afterExpiry: { projects: { "cyb-sec": {} } } });
+    writePolicy(policy);
+    process.env.LLM_ROUTER_USAGE_CACHE = sandbox.writeJson("guard-rolled.json", {
+      schemaVersion: 5,
+      generatedAt: new Date(CAP_ROLLED * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const refused = await guardMainWithExit(["--json", "--now", String(CAP_LAST), "--", ...WORKER_START], guardDeps(log));
+      expect(refused.exitCode).toBe(1);
+      expect(refused.output).toContain("codex is excluded");
+      expect(log).toHaveLength(0);
+      const ok = await guardMainWithExit(["--json", "--now", String(CAP_ROLLED), "--", ...WORKER_START], guardDeps(log));
+      expect(ok.exitCode).toBe(0);
+      expect(JSON.parse(ok.output)["allowed"]).toBe(true);
+      expect(log).toHaveLength(1);
+    });
+  });
+});
