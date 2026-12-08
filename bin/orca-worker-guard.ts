@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 
-import { guardMain } from "../src/orca-guard.js";
+import { guardMainWithExit } from "../src/orca-guard.js";
 
 /**
  * `orca-worker-guard` — drop-in wrapper in front of the real orca binary
@@ -9,20 +9,13 @@ import { guardMain } from "../src/orca-guard.js";
  * project fences, manual admission holds, and the daily quota ceiling.
  */
 async function run(): Promise<void> {
-  const output = await guardMain(process.argv.slice(2), {
+  const res = await guardMainWithExit(process.argv.slice(2), {
     spawn: (bin, args) => spawnSync(bin, args, { stdio: ["ignore", "inherit", "inherit"] }),
   });
-  if (output.length > 0) {
-    process.stdout.write(`${output}\n`);
+  if (res.output.length > 0) {
+    process.stdout.write(`${res.output}\n`);
   }
-  if (output.length > 0) {
-    try {
-      const parsed = JSON.parse(output) as { allowed?: boolean };
-      if (parsed.allowed === false) process.exitCode = 1;
-    } catch {
-      // TOON output: leave the exit code alone.
-    }
-  }
+  process.exitCode = res.exitCode;
 }
 
 run();

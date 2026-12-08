@@ -161,10 +161,27 @@ function nextLane(
   return null;
 }
 
+export interface GuardResult {
+  output: string;
+  exitCode: number;
+}
+
+/**
+ * Backward-compatible wrapper: `guardMain` returns the guard's output text
+ * (TOON or JSON). New code should use `guardMainWithExit` to get the
+ * normalized exit code alongside it.
+ */
 export async function guardMain(
   args: string[],
   deps: GuardDeps = defaultDeps,
 ): Promise<string> {
+  return (await guardMainWithExit(args, deps)).output;
+}
+
+export async function guardMainWithExit(
+  args: string[],
+  deps: GuardDeps = defaultDeps,
+): Promise<GuardResult> {
   const parsed = parseGuardArgs(args);
   const orcaArgs = parsed.orcaArgs;
   const isWorkerStart =
@@ -175,8 +192,11 @@ export async function guardMain(
   // Every non-worker-start invocation (and --terminal reuse of open jobs)
   // passes through to the real orca untouched.
   if (!isWorkerStart) {
-    deps.spawn(realBin(process.env), orcaArgs);
-    return "";
+    const spawned = deps.spawn(realBin(process.env), orcaArgs);
+    // The real orca's exit code is authoritative: a failure (or an unspawnable
+    // binary, reported as status null) must propagate instead of exiting 0.
+    const exitCode = spawned.status === 0 ? 0 : (spawned.status ?? 1);
+    return { output: "", exitCode };
   }
 
   const agent = flagValue(orcaArgs, "--agent") ?? "";
@@ -187,13 +207,16 @@ export async function guardMain(
 
   const read = loadEffectivePolicy();
   if (!read.ok) {
-    return emit(parsed.json, {
-      allowed: false,
-      code: "VALIDATION_ERROR",
-      reason: read.message,
-      agent,
-      harness,
-    });
+    return {
+      output: emit(parsed.json, {
+        allowed: false,
+        code: "VALIDATION_ERROR",
+        reason: read.message,
+        agent,
+        harness,
+      }),
+      exitCode: 1,
+    };
   }
   const policy = read.policy;
   const quota = loadUsage({
@@ -201,8 +224,10 @@ export async function guardMain(
     now,
   });
 
-  const refuse = (payload: Record<string, unknown>): string =>
-    emit(parsed.json, { allowed: false, agent, harness, ...payload });
+  const refuse = (payload: Record<string, unknown>): GuardResult => ({
+    output: emit(parsed.json, { allowed: false, agent, harness, ...payload }),
+    exitCode: 1,
+  });
 
   // The project fence comes first: a fenced agent is refused as such.
   if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
@@ -266,18 +291,39 @@ export async function guardMain(
   const reservation = parsed.dryRun ? undefined : admitted.gate?.reservation;
   if (!parsed.dryRun) {
     const spawned = deps.spawn(realBin(process.env), orcaArgs);
-    if (spawned.status !== 0 && reservation) {
-      // The child failed: roll the reservation back so the budget is freed.
-      reconcileReservation({ reservationId: reservation.reservationId, outcome: "cancelled", now });
+    // A failed child (non-zero exit, or null status when it could not be
+    // spawned) must not be reported as an admitted start.
+    const exitCode = spawned.status === 0 ? 0 : (spawned.status ?? 1);
+    if (exitCode !== 0) {
+      if (reservation) {
+        // The child failed: roll the reservation back so the budget is freed.
+        reconcileReservation({ reservationId: reservation.reservationId, outcome: "cancelled", now });
+      }
+      return {
+        output: emit(parsed.json, {
+          allowed: false,
+          agent,
+          harness,
+          childExitCode: exitCode,
+          reason: `orca worker-start failed with exit ${exitCode}`,
+        }),
+        exitCode,
+      };
     }
+    return {
+      output: emit(parsed.json, {
+        allowed: true,
+        agent,
+        harness,
+        ...(reservation
+          ? { reservationId: reservation.reservationId, reservedPercent: reservation.reservedPercent }
+          : {}),
+      }),
+      exitCode: 0,
+    };
   }
-  return emit(parsed.json, {
-    allowed: true,
-    agent,
-    harness,
-    ...(parsed.dryRun ? { dryRun: true } : {}),
-    ...(reservation
-      ? { reservationId: reservation.reservationId, reservedPercent: reservation.reservedPercent }
-      : {}),
-  });
+  return {
+    output: emit(parsed.json, { allowed: true, agent, harness, dryRun: true }),
+    exitCode: 0,
+  };
 }
