@@ -1747,3 +1747,176 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// P2-6. Filter refused candidates from `next` suggestions
+// ---------------------------------------------------------------------------
+
+describe("filtered next candidate suggestions (P2-6)", () => {
+  const freshAgyRow: Json = {
+    provider: "agy",
+    state: { status: "fresh", stale: false },
+    windows: [
+      { id: "gemini_5h", windowSeconds: 18000, resetsAt: "2026-12-15T15:00:00Z", percentUsed: 3, percentRemaining: 97 },
+      { id: "gemini_weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 3, percentRemaining: 97 },
+    ],
+  };
+
+  const CODEX_CAND = { harness: "codex", provider: "codex", model: "gpt-5.6" };
+
+  const codexCappedRow: Json = {
+    provider: "codex@acct0001",
+    state: { status: "fresh", stale: false },
+    windows: [
+      { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 12, percentRemaining: 88 },
+    ],
+  };
+
+  function lanePolicy(candidates: Json[], lane = "lane-3"): Json {
+    const policy = basePolicy();
+    (policy.candidateGroups as Json)[lane] = candidates;
+    ((policy.kinds as Json).ship as Json).medium = { effort: "medium", candidates: [lane] };
+    return policy;
+  }
+
+  it("skips a held agy from next across check, reserve, and orca-guard", async () => {
+    const policy = lanePolicy([CLAUDE_CAND, AGY_CAND, LOCAL_CAND]);
+    withCeiling(policy);
+    policy.admissionHolds = {
+      holds: { agyHold: { active: true, target: { harness: "agy" }, reason: "paused", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    const path = fixture([cappedRow(12), freshAgyRow]);
+
+    const checked = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const checkPayload = JSON.parse(checked.output) as Json;
+    expect(checkPayload["allowed"]).toBe(false);
+    expect((checkPayload["next"] as Json)["harness"]).toBe("opencode");
+
+    const reserved = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const reservePayload = JSON.parse(reserved.output) as Json;
+    expect(reservePayload["reserved"]).toBe(false);
+    expect((reservePayload["next"] as Json)["harness"]).toBe("opencode");
+
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(12), freshAgyRow]);
+      const res = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const guardPayload = JSON.parse(res.output) as Json;
+      expect(guardPayload["allowed"]).toBe(false);
+      expect((guardPayload["next"] as Json)["harness"]).toBe("opencode");
+    });
+  });
+
+  it("skips a fenced agy from next across reserve (--project) and orca-guard (--repo)", async () => {
+    const policy = lanePolicy([CLAUDE_CAND, AGY_CAND, LOCAL_CAND]);
+    (policy.projects as Json)["cyb-sec"] = { excludeHarnesses: ["agy"] };
+    withCeiling(policy);
+    writePolicy(policy);
+    const path = fixture([cappedRow(12), freshAgyRow]);
+
+    const reserved = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--project", "cyb-sec",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const reservePayload = JSON.parse(reserved.output) as Json;
+    expect(reservePayload["reserved"]).toBe(false);
+    expect((reservePayload["next"] as Json)["harness"]).toBe("opencode");
+
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(12), freshAgyRow]);
+      const res = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const guardPayload = JSON.parse(res.output) as Json;
+      expect(guardPayload["allowed"]).toBe(false);
+      expect((guardPayload["next"] as Json)["harness"]).toBe("opencode");
+    });
+  });
+
+  it("skips a ceiling-capped codex from next across check and reserve", async () => {
+    const policy = lanePolicy([CLAUDE_CAND, CODEX_CAND, LOCAL_CAND]);
+    withCeiling(policy, {
+      ...CEILING,
+      accounts: {
+        ...CEILING.accounts,
+        "codex-primary": { provider: "codex", aliases: ["codex@acct0001"] },
+      },
+    });
+    policy.admissionHolds = {
+      holds: { claudeHold: { active: true, target: { harness: "claude" }, reason: "paused", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    const path = fixture([cappedRow(12), codexCappedRow]);
+
+    const checked = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const checkPayload = JSON.parse(checked.output) as Json;
+    expect(checkPayload["allowed"]).toBe(false);
+    expect((checkPayload["next"] as Json)["harness"]).toBe("opencode");
+
+    const reserved = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const reservePayload = JSON.parse(reserved.output) as Json;
+    expect(reservePayload["reserved"]).toBe(false);
+    expect((reservePayload["next"] as Json)["harness"]).toBe("opencode");
+  });
+
+  it("suppresses a local next suggestion when the local gateway is down, across check, reserve, and orca-guard", async () => {
+    // Instant closed port: 127.0.0.1 refuses connections with no network.
+    const srv = createServer();
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const closedPort = (srv.address() as AddressInfo).port;
+    await new Promise<void>((r) => srv.close(() => r()));
+
+    const policy = lanePolicy([CLAUDE_CAND, AGY_CAND, LOCAL_CAND]);
+    withCeiling(policy);
+    policy.admissionHolds = {
+      holds: { agyHold: { active: true, target: { harness: "agy" }, reason: "paused", noAutoExpiry: true } },
+    };
+    policy.localGateway = { healthUrl: `http://127.0.0.1:${closedPort}/health`, timeoutMs: 300 };
+    writePolicy(policy);
+    const path = fixture([cappedRow(12), freshAgyRow]);
+
+    const checked = await run([
+      "check", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const checkPayload = JSON.parse(checked.output) as Json;
+    expect(checkPayload["allowed"]).toBe(false);
+    expect(checkPayload["next"] == null).toBe(true);
+
+    const reserved = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    const reservePayload = JSON.parse(reserved.output) as Json;
+    expect(reservePayload["reserved"]).toBe(false);
+    expect(reservePayload["next"] == null).toBe(true);
+
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(12), freshAgyRow]);
+      const res = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(log).toHaveLength(0);
+      const guardPayload = JSON.parse(res.output) as Json;
+      expect(guardPayload["allowed"]).toBe(false);
+      expect(guardPayload["next"] == null).toBe(true);
+    });
+  });
+});
