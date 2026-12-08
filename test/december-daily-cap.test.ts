@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +10,11 @@ import {
   admissionHoldRefusal,
   dayKeyFor,
   dayStartUtc,
+  loadLedger,
+  ledgerPath,
+  reconcileReservation,
+  saveLedger,
+  withLedgerLock,
 } from "../src/daily-ceiling.js";
 import type { Policy } from "../src/policy/types.js";
 import { validatePolicy } from "../src/policy/index.js";
@@ -1927,5 +1932,85 @@ describe("filtered next candidate suggestions (P2-6)", () => {
       expect(guardPayload["allowed"]).toBe(false);
       expect(guardPayload["next"] == null).toBe(true);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P3-8..10. Lock owner-token, reconcile guards, and select reserve-percent
+// ---------------------------------------------------------------------------
+
+describe("lock token, reconcile guards, and select reserve-percent (P3-8..10)", () => {
+  it("P3-8: leaves a lockfile held by a newer owner alone", () => {
+    const lock = join(dirname(ledgerPath()), "daily-quota.lock");
+    try {
+      withLedgerLock(() => {
+        writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "newer-holder", at: Date.now() }));
+      });
+      expect(existsSync(lock)).toBe(true);
+      expect(readFileSync(lock, "utf8")).toContain("newer-holder");
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  });
+
+  it("P3-9: refuses to reconcile a cancelled reservation", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id = await reserveOne(path);
+    const cancelled = reconcileReservation({ reservationId: id, outcome: "cancelled", now: NOW });
+    expect(cancelled).toMatchObject({ ok: true, status: "cancelled" });
+    const done = reconcileReservation({ reservationId: id, outcome: "ok", usageJson: path, now: NOW + 10 });
+    expect(done).toMatchObject({ ok: false, status: "cancelled" });
+    expect(loadLedger().reservations[id]?.status).toBe("cancelled");
+  });
+
+  it("P3-9: reports deltaPercent from the pre-reconcile floor", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(2)]);
+    const id = await reserveOne(path);
+    const ledger = loadLedger();
+    const reservation = ledger.reservations[id];
+    if (!reservation) throw new Error("expected reservation to exist");
+    const day = ledger.days[reservation.accountId]?.[reservation.dayKey];
+    if (!day) throw new Error("expected day to exist");
+    day.floor = 4;
+    saveLedger(ledger);
+    const after = sandbox.writeJson("usage-after.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(9)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = reconcileReservation({ reservationId: id, outcome: "ok", usageJson: after, now: NOW + 10 });
+    expect(done).toMatchObject({ ok: true, status: "reconciled" });
+    expect(done.deltaPercent).toBe(5);
+  });
+
+  it("P3-10: --reserve-percent reaches the admission gate", async () => {
+    const policy = withCeiling(basePolicy([CLAUDE_CAND]));
+    (policy.routing as Json).reservePercent = 5;
+    writePolicy(policy);
+    const row = cappedRow(3);
+    (row.windows as Json[]).push({ id: "5h", windowSeconds: 18000, percentRemaining: 15 });
+    const path = fixture([row]);
+    const selectJson = JSON.stringify({ use: [CLAUDE_CAND] });
+
+    let stderr = "";
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+    let refused: { output: string; exitCode: number };
+    try {
+      refused = await run(["select", selectJson, "--reserve-percent", "20", "--quota-json", path, "--now", String(NOW)]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(refused.exitCode).toBe(3);
+    expect(stderr).toContain("rolling_reserve_exhausted");
+
+    const ok = await run(["select", selectJson, "--quota-json", path, "--now", String(NOW)]);
+    expect(ok.exitCode).toBe(0);
+    expect(JSON.parse(ok.output)).toMatchObject({ harness: "claude" });
   });
 });
