@@ -1451,3 +1451,189 @@ describe("route --reserve leak prevention (P1-3)", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// P2-4 / P2-7. Reservation TTL expiry & local gateway hardening
+// ---------------------------------------------------------------------------
+
+describe("reservation TTL expiry and local gateway hardening (P2-4, P2-7)", () => {
+  function ledgerFile(): string {
+    return join(sandbox.dir(), "state", "llm-router-axi", "daily-quota-ledger.json");
+  }
+
+  function readLedger(): { reservations: Record<string, { status: string }> } {
+    return JSON.parse(readFileSync(ledgerFile(), "utf8")) as { reservations: Record<string, { status: string }> };
+  }
+
+  async function reserveAt(path: string, now: number): Promise<Json> {
+    const result = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(now), "--json",
+    ]);
+    return JSON.parse(result.output) as Json;
+  }
+
+  it("flips a stale active reservation to reconcile_pending on the next gate and keeps its conservative hold (P2-4)", async () => {
+    const ceiling = JSON.parse(JSON.stringify(CEILING)) as Json;
+    ceiling.reservationTtlSeconds = 60;
+    writePolicy(withCeiling(basePolicy(), ceiling));
+    const path = fixture([cappedRow(3)]);
+
+    const first = await reserveAt(path, NOW);
+    expect(first["reserved"]).toBe(true);
+    const firstId = first["reservationId"] as string;
+
+    // daily-status is read-only: it reports the expiry but never rewrites the ledger.
+    const status = await run(["daily-status", "--usage-json", path, "--now", String(NOW + 61), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    expect(account["expiredReservations"]).toBe(1);
+    expect(account["activeReservations"]).toBe(1);
+    expect(account["activeReservedPercent"]).toBe(5);
+    expect(readLedger().reservations[firstId]?.status).toBe("active");
+
+    // The next gate expires the stale active reservation to reconcile_pending on disk.
+    const second = await reserveAt(path, NOW + 61);
+    expect(second["reserved"]).toBe(true);
+    expect(readLedger().reservations[firstId]?.status).toBe("reconcile_pending");
+
+    // The expired hold still counts against the cap: measured 3% + 5% + 5% held,
+    // so a further 5% reserve is refused 3 + 5 + 5 + 5 > 15.
+    const third = await reserveAt(path, NOW + 61);
+    expect(third["reserved"]).toBe(false);
+    expect(third["code"]).toBe("daily_ceiling_exceeded");
+  });
+
+  describe("local gateway hardening (P2-7)", () => {
+    let server: Server | undefined;
+    let served: { redirect?: string; modelsBody?: string } = {};
+    let hits = { health: 0, models: 0 };
+    let base = "";
+
+    async function start(opts: { redirect?: string; modelsBody?: string } = {}): Promise<void> {
+      served = opts;
+      hits = { health: 0, models: 0 };
+      server = createServer((req, res) => {
+        if (req.url === "/health") {
+          hits.health += 1;
+          if (served.redirect) {
+            res.writeHead(302, { location: served.redirect });
+            res.end();
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok" }));
+          return;
+        }
+        if (req.url === "/v1/models") {
+          hits.models += 1;
+          if (served.redirect) {
+            res.writeHead(302, { location: served.redirect });
+            res.end();
+            return;
+          }
+          if (served.modelsBody !== undefined) {
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "content-length": Buffer.byteLength(served.modelsBody, "utf8"),
+            });
+            res.end(served.modelsBody);
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ object: "list", data: [{ id: "vllm/local-glm53" }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+      base = `http://127.0.0.1:${(server?.address() as AddressInfo).port}`;
+    }
+
+    function stop(): void {
+      server?.close();
+      server = undefined;
+    }
+
+    it("refuses a file:// health URL without touching the network", async () => {
+      await start();
+      try {
+        const policy = basePolicy();
+        policy.localGateway = { healthUrl: "file:///etc/passwd", timeoutMs: 500 };
+        writePolicy(policy);
+        const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+        expect(result.output).toContain("local_gateway_unavailable");
+        expect(hits.health).toBe(0);
+        expect(hits.models).toBe(0);
+      } finally {
+        stop();
+      }
+    });
+
+    it("refuses a non-loopback gateway host before any network access", async () => {
+      await start();
+      try {
+        const policy = basePolicy();
+        policy.localGateway = {
+          healthUrl: "http://169.254.169.254/latest",
+          modelsUrl: `${base}/v1/models`,
+          timeoutMs: 500,
+        };
+        writePolicy(policy);
+        const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+        expect(result.output).toContain("non-loopback gateway host refused");
+        expect(hits.health).toBe(0);
+        expect(hits.models).toBe(0);
+      } finally {
+        stop();
+      }
+    });
+
+    it("refuses an HTTP 302 redirect", async () => {
+      await start();
+      try {
+        served.redirect = `${base}/v1/models`;
+        const policy = basePolicy();
+        policy.localGateway = { healthUrl: `${base}/health`, modelsUrl: `${base}/v1/models`, timeoutMs: 3000 };
+        writePolicy(policy);
+        const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+        expect(result.output).toContain("local_gateway_unavailable");
+        // The 302 must never be followed: the redirect target on the loopback server is never fetched.
+        expect(hits.health).toBe(1);
+        expect(hits.models).toBe(0);
+      } finally {
+        stop();
+      }
+    });
+
+    it("refuses a /v1/models response over 65536 bytes", async () => {
+      const bigBody = JSON.stringify({
+        object: "list",
+        data: [{ id: "vllm/local-glm53" }],
+        pad: "x".repeat(70_000),
+      });
+      await start({ modelsBody: bigBody });
+      try {
+        const policy = basePolicy();
+        policy.localGateway = { healthUrl: `${base}/health`, modelsUrl: `${base}/v1/models`, timeoutMs: 3000 };
+        writePolicy(policy);
+        const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+        expect(result.output).toContain("local_model_unavailable");
+        expect(result.output).toContain("65536");
+      } finally {
+        stop();
+      }
+    });
+
+    it("never echoes gateway credentials into the refusal", async () => {
+      const policy = basePolicy();
+      policy.localGateway = { healthUrl: "http://secretuser:secretpass@127.0.0.1:1/health", timeoutMs: 500 };
+      writePolicy(policy);
+      const result = await routeShip(fixture([cappedRow(90)]), ["--json"]);
+      expect(result.output).toContain("local_gateway_unavailable");
+      expect(result.output).not.toContain("secretuser");
+      expect(result.output).not.toContain("secretpass");
+    });
+  });
+});
