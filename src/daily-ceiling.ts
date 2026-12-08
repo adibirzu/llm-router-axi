@@ -3,12 +3,15 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
 import { loadEffectivePolicy, stateDir } from "./policy/index.js";
+import { resolveLaneCandidates } from "./policy/resolve.js";
 import type {
   AdmissionHold,
   AfterExpiryOverrides,
+  Candidate,
   DailyAccountSettings,
   DailyQuotaCeilingSettings,
   Difficulty,
+  DifficultyLane,
   Kind,
   Policy,
   ProjectRouting,
@@ -16,7 +19,7 @@ import type {
   Seat,
 } from "./policy/types.js";
 import type { QuotaRead, QuotaWindow } from "./selector.js";
-import { loadUsage } from "./usage.js";
+import { candidatePoolName, loadUsage } from "./usage.js";
 
 /**
  * The December subscription daily quota ceiling: at most `maxDailyPercent`
@@ -1054,6 +1057,44 @@ export function dailyStatus(params: {
 // ---------------------------------------------------------------------------
 // Manual admission holds
 // ---------------------------------------------------------------------------
+
+/**
+ * The pool a policy candidate would draw on, resolved from the policy's own
+ * declarations (candidate groups and every kind lane) rather than from a
+ * candidate instance: a hold's pool target must refuse the right lane even
+ * when the candidate arrives as a plain profile. Exact (harness, provider,
+ * model) match wins; otherwise the (harness, provider) match's pool is used
+ * when it is unambiguous, falling back to the pool a raw candidate would
+ * derive.
+ */
+export function candidatePoolFromPolicy(
+  policy: Policy,
+  harness: string,
+  provider: string,
+  model?: string,
+): string | undefined {
+  const allCandidates: Candidate[] = [...Object.values(policy.candidateGroups).flat()];
+  for (const kind of Object.values(policy.kinds)) {
+    for (const lane of Object.values(kind)) {
+      if (lane && typeof lane === "object" && "candidates" in lane) {
+        allCandidates.push(...resolveLaneCandidates(policy, lane as DifficultyLane));
+      }
+    }
+  }
+  // 1) exact match including model (when model provided)
+  if (model !== undefined) {
+    const exact = allCandidates.find(
+      (c) => c.harness === harness && c.provider === provider && c.model === model,
+    );
+    if (exact) return candidatePoolName(policy, exact);
+  }
+  // 2) match by (harness, provider) -> return pool if any non-empty match has unique pool
+  const matching = allCandidates.filter((c) => c.harness === harness && c.provider === provider);
+  const pools = [...new Set(matching.map((c) => candidatePoolName(policy, c)).filter((p): p is string => Boolean(p)))];
+  return pools.length >= 1
+    ? pools[0]
+    : candidatePoolName(policy, { harness, provider, ...(model !== undefined ? { model } : {}) } as Candidate);
+}
 
 export interface HoldCandidate {
   harness: string;

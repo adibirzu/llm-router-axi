@@ -308,9 +308,14 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       // Manual admission holds are date-independent: they refuse regardless of
       // cap rollover or effectiveThrough.
       const account = canonicalAccount(policy, route.profile.provider);
+      const pool = candidatePoolName(policy, route.candidate);
       const hold = admissionHoldRefusal(
         policy,
-        route.profile,
+        {
+          harness: route.profile.harness,
+          provider: route.profile.provider,
+          ...(pool ? { pool } : {}),
+        },
         account ? account.id : null,
       );
       if (hold) {

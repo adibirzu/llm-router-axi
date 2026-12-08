@@ -3,11 +3,13 @@ import { basename } from "node:path";
 
 import {
   admissionHoldRefusal,
+  candidatePoolFromPolicy,
   canonicalAccount,
   gateDailyAdmission,
   reconcileReservation,
   type GateResult,
 } from "./daily-ceiling.js";
+import { NATIVE_PROVIDER } from "./dispatch-profiles.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import { resolveLaneCandidates } from "./policy/resolve.js";
 import type { Candidate, Policy } from "./policy/types.js";
@@ -238,10 +240,13 @@ export async function guardMainWithExit(
   }
 
   // Manual admission holds are date-independent.
-  const account = canonicalAccount(policy, harness);
+  const provider = NATIVE_PROVIDER.get(harness) ?? harness;
+  const model = flagValue(orcaArgs, "--model");
+  const account = canonicalAccount(policy, provider);
+  const pool = candidatePoolFromPolicy(policy, harness, provider, model);
   const hold = admissionHoldRefusal(
     policy,
-    { harness, provider: harness },
+    { harness, provider, ...(pool ? { pool } : {}) },
     account ? account.id : null,
   );
   if (hold) {

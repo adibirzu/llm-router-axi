@@ -5,6 +5,7 @@ import { AxiError } from "axi-sdk-js";
 import { localSlotRefusal } from "../capacity.js";
 import {
   admissionHoldRefusal,
+  candidatePoolFromPolicy,
   canonicalAccount,
   gateDailyAdmission,
 } from "../daily-ceiling.js";
@@ -210,9 +211,14 @@ export async function selectCommand(args: string[]): Promise<string> {
       continue;
     }
     const account = canonicalAccount(read.policy, profile.provider);
+    const pool = candidatePoolFromPolicy(read.policy, profile.harness, profile.provider, profile.model);
     const hold = admissionHoldRefusal(
       read.policy,
-      { harness: profile.harness, provider: profile.provider },
+      {
+        harness: profile.harness,
+        provider: profile.provider,
+        ...(pool ? { pool } : {}),
+      },
       account ? account.id : null,
     );
     if (hold) {
