@@ -1,6 +1,7 @@
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireEnum, type FlagSpec } from "../args.js";
+import { reconcileReservation } from "../daily-ceiling.js";
 import {
   DECISION_FIELDS,
   DESCRIPTOR_FLAGS,
@@ -84,6 +85,11 @@ examples:
   llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
+function cancelReservation(reservationId: string | undefined, now: number): void {
+  if (!reservationId) return;
+  reconcileReservation({ reservationId, outcome: "cancelled", now });
+}
+
 /** Refusal details emitted by the december gates (holds, gateway, ceiling). */
 const GATE_REFUSAL_RE = /^(daily_|telemetry_|quota_|rolling_|admission_hold|local_gateway|local_model)/;
 
@@ -134,45 +140,63 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     },
     (routed) => {
       if (mcpMode && routed.decision) {
-        mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
+        try {
+          mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
+        } catch (err) {
+          cancelReservation(routed.reservation?.reservationId, descriptor.now ?? Math.floor(Date.now() / 1000));
+          throw err;
+        }
       }
     },
   );
   const { result } = evaluation;
 
-  // Slice 3 shadow hook: bounded, silent, and read-only. It records the
-  // Jev-derived descriptor next to the supplied one and never changes the
-  // decision, the output, or the exit code computed below. Jev classifies a
-  // kind and difficulty, so a seat route has nothing to compare and skips it.
-  if (target.seat === undefined) {
-    await runRouteShadow(
-      {
-        policy: evaluation.policy,
-        kind: target.kind,
-        difficulty: target.difficulty,
-        ...(surface ? { surface } : {}),
-        ...(taskRaw !== undefined ? { taskRaw } : {}),
-        ...(usageJson ? { usageJson } : {}),
-        now: evaluation.now,
-        decision: toShadowDecision(result.decision),
-      },
-      {
-        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-        ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
-      },
-    );
-  }
+  try {
+    // Slice 3 shadow hook: bounded, silent, and read-only. It records the
+    // Jev-derived descriptor next to the supplied one and never changes the
+    // decision, the output, or the exit code computed below. Jev classifies a
+    // kind and difficulty, so a seat route has nothing to compare and skips it.
+    if (target.seat === undefined) {
+      await runRouteShadow(
+        {
+          policy: evaluation.policy,
+          kind: target.kind,
+          difficulty: target.difficulty,
+          ...(surface ? { surface } : {}),
+          ...(taskRaw !== undefined ? { taskRaw } : {}),
+          ...(usageJson ? { usageJson } : {}),
+          now: evaluation.now,
+          decision: toShadowDecision(result.decision),
+        },
+        {
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
+        },
+      );
+    }
 
-  if (!result.report.ok || !result.decision) {
-    return renderRefusal(result);
-  }
+    if (!result.report.ok || !result.decision) {
+      cancelReservation(result.reservation?.reservationId, evaluation.now);
+      return renderRefusal(result);
+    }
 
-  if (!result.capacity.ok) {
-    return renderCapacityRefusal(result);
-  }
+    if (!result.capacity.ok) {
+      cancelReservation(result.reservation?.reservationId, evaluation.now);
+      return renderCapacityRefusal(result);
+    }
 
-  if (booleans.has("--flags")) {
-    return spawnFlags(result, mcp);
+    if (booleans.has("--flags")) {
+      const flags = spawnFlags(result, mcp);
+      if (result.reservation) {
+        process.stderr.write(
+          `llm-router-axi: reservationId=${result.reservation.reservationId} reservedPercent=${result.reservation.reservedPercent}\n`,
+        );
+      }
+      return flags;
+    }
+  } catch (err) {
+    cancelReservation(result.reservation?.reservationId, evaluation.now);
+    throw err;
   }
   const withReservation = result.reservation
     ? {
