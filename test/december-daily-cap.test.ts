@@ -1177,3 +1177,116 @@ describe("select with project fences", () => {
     expect(result.exitCode).toBe(3);
   });
 });
+
+// ---------------------------------------------------------------------------
+// D. orca-worker-guard exit codes (P1-1)
+// ---------------------------------------------------------------------------
+
+describe("orca-worker-guard exit codes (P1-1)", () => {
+  function mockOrca(): string {
+    const path = join(sandbox.dir(), "mock-orca.sh");
+    writeFileSync(path, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$GUARD_SPAWN_LOG"\nexit ${GUARD_ORCA_EXIT:-0}\n');
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  function guardDeps(log: SpawnRecord[], status: number | null = 0): { spawn: GuardSpawn } {
+    return {
+      spawn: (bin, args) => {
+        log.push({ bin, args });
+        return { status };
+      },
+    };
+  }
+
+  function runSubprocess(
+    orca: string,
+    argv: string[],
+    env: Record<string, string | undefined> = {},
+  ) {
+    return spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(ROOT, "bin", "orca-worker-guard.ts"), ...argv],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 180_000,
+        env: {
+          ...process.env,
+          ORCA_REAL_BIN: orca,
+          XDG_CONFIG_HOME: join(sandbox.dir(), "config"),
+          XDG_STATE_HOME: join(sandbox.dir(), "state"),
+          LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
+          LLM_ROUTER_MACHINE_JSON: "",
+          ...env,
+        },
+      },
+    );
+  }
+
+  it("propagates the child's non-zero exit code on passthrough", () => {
+    const orca = mockOrca();
+    const result = runSubprocess(orca, ["--", "status"], {
+      GUARD_SPAWN_LOG: join(sandbox.dir(), "spawn-log"),
+      GUARD_ORCA_EXIT: "7",
+    });
+    expect(result.status, `${result.stderr}`).toBe(7);
+  });
+
+  it("propagates the child's exit code and rolls the reservation back", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(8)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const res = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log, 5));
+      expect(res.exitCode).toBe(5);
+      expect(log).toHaveLength(1);
+      const parsed = JSON.parse(res.output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(parsed["childExitCode"]).toBe(5);
+      // The rollback freed the budget: a fresh start is admitted again.
+      const second = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps([]));
+      expect(second.exitCode).toBe(0);
+      expect((JSON.parse(second.output) as Json)["allowed"]).toBe(true);
+    });
+  });
+
+  it("sets exit code 1 on a TOON refusal (via guardMainWithExit AND the subprocess)", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    const cachePath = guardCache([cappedRow(12)]);
+    await withGuardEnv(async () => {
+      process.env.LLM_ROUTER_USAGE_CACHE = cachePath;
+      const log: SpawnRecord[] = [];
+      const res = await guardMainWithExit(["--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      expect(res.exitCode).toBe(1);
+      expect(log).toHaveLength(0);
+      expect(() => JSON.parse(res.output)).toThrow();
+    });
+    const orca = mockOrca();
+    const result = runSubprocess(orca, ["--now", String(NOW), "--", ...WORKER_START], {
+      GUARD_SPAWN_LOG: join(sandbox.dir(), "spawn-log"),
+      LLM_ROUTER_USAGE_CACHE: cachePath,
+    });
+    expect(result.status, `${result.stderr}`).toBe(1);
+  });
+
+  it("exits non-zero when the child cannot be spawned (status null)", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const res = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log, null));
+      expect(res.exitCode).toBe(1);
+      expect(log).toHaveLength(1);
+      expect((JSON.parse(res.output) as Json)["allowed"]).toBe(false);
+    });
+    // Real spawnSync against a missing binary: status null → exit 1.
+    const result = runSubprocess("/nonexistent/orca-binary-xyz", ["--", "status"], {
+      GUARD_SPAWN_LOG: join(sandbox.dir(), "spawn-log"),
+    });
+    expect(result.status, `${result.stderr}`).toBe(1);
+  });
+});
