@@ -13,7 +13,7 @@ import {
 } from "../src/daily-ceiling.js";
 import type { Policy } from "../src/policy/types.js";
 import { validatePolicy } from "../src/policy/index.js";
-import { cloneDefault, fresh, run, useSandbox } from "./helpers.js";
+import { cloneDefault, fresh, freshAgy, run, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("december");
 
@@ -1288,5 +1288,95 @@ describe("orca-worker-guard exit codes (P1-1)", () => {
       GUARD_SPAWN_LOG: join(sandbox.dir(), "spawn-log"),
     });
     expect(result.status, `${result.stderr}`).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E. pool-targeted admission holds (P1-2)
+// ---------------------------------------------------------------------------
+
+describe("pool-targeted admission holds (P1-2)", () => {
+  function poolHoldPolicy(): Json {
+    const policy = withCeiling(basePolicy([AGY_CAND, LOCAL_CAND]));
+    policy.admissionHolds = {
+      holds: {
+        "gemini-pool": {
+          active: true,
+          target: { pool: "gemini" },
+          reason: "gemini pool held",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    return policy;
+  }
+
+  it("route skips the pool-held candidate and reports admission_hold", async () => {
+    writePolicy(poolHoldPolicy());
+    const result = await routeShip(fixture([freshAgy(90)]), ["--json"]);
+    const decision = JSON.parse(result.output) as Json;
+    expect(decision.harness).toBe("opencode");
+    expect(decision.model).toBe("vllm/local-glm53");
+    const refused = decision.refused as Array<Json>;
+    expect(
+      refused.some(
+        (row) => row.harness === "agy" && String(row.reason).includes("admission_hold"),
+      ),
+    ).toBe(true);
+  });
+
+  it("explain marks the pool-held candidate refused with admission_hold", async () => {
+    writePolicy(poolHoldPolicy());
+    const explain = await run([
+      "explain", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW),
+      "--usage-json", fixture([freshAgy(90)]), "--json",
+    ]);
+    const rows = (JSON.parse(explain.output) as Json).candidates as Array<Json>;
+    const agy = rows.find((row) => row.harness === "agy") as Json;
+    expect(String(agy.reason)).toContain("admission_hold");
+  });
+
+  it("select drops the pool-held harness and selects opencode/local", async () => {
+    writePolicy(poolHoldPolicy());
+    const result = await run([
+      "select",
+      JSON.stringify({ use: [{ harness: "agy", provider: "agy" }, LOCAL_CAND] }),
+      "--quota-json", fixture([freshAgy(90)]),
+      "--now", String(NOW),
+      "--json",
+    ]);
+    expect(JSON.parse(result.output)).toMatchObject({ harness: "opencode", provider: "local" });
+  });
+
+  it("orca-guard refuses the pool-held agent with admission_hold", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    const policy = guardPolicy();
+    (policy.candidateGroups as Json)["guard-lane"] = [AGY_CAND, LOCAL_CAND];
+    policy.admissionHolds = {
+      holds: {
+        "gemini-pool": {
+          active: true,
+          target: { pool: "gemini" },
+          reason: "gemini pool held",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    writePolicy(policy);
+    await withGuardEnv(async () => {
+      const log: SpawnRecord[] = [];
+      const res = await guardMainWithExit(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "antigravity", "--repo", "/tmp/proj/other"],
+        {
+          spawn: (bin, args) => {
+            log.push({ bin, args });
+            return { status: 0 };
+          },
+        },
+      );
+      expect(log).toHaveLength(0);
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.output)).toMatchObject({ allowed: false, code: "admission_hold" });
+    });
   });
 });
