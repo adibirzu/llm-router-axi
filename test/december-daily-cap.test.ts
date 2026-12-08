@@ -2014,3 +2014,46 @@ describe("lock token, reconcile guards, and select reserve-percent (P3-8..10)", 
     expect(JSON.parse(ok.output)).toMatchObject({ harness: "claude" });
   });
 });
+
+describe("orca-worker-guard arg validation (P3-11)", () => {
+  function runSubprocess(argv: string[], extraEnv: Record<string, string | undefined> = {}) {
+    const tsxBin = join(ROOT, "node_modules", ".bin", "tsx");
+    const entry = join(ROOT, "bin", "orca-worker-guard.ts");
+    return spawnSync(tsxBin, [entry, ...argv], {
+      cwd: sandbox.dir(),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ORCA_REAL_BIN: "/mock/orca",
+        LLM_ROUTER_MACHINE_JSON: "",
+        ...extraEnv,
+      },
+    });
+  }
+
+  it("rejects a trailing --agent with no value", () => {
+    const res = runSubprocess(["--json", "--", "orchestration", "worker-start", "--agent"]);
+    expect(res.status).toBe(2);
+    const out = JSON.parse(res.stdout);
+    expect(out).toMatchObject({ allowed: false, code: "VALIDATION_ERROR" });
+    expect(out.reason).toContain("--agent");
+  });
+
+  it("rejects a trailing --repo with no value", () => {
+    const res = runSubprocess(["--json", "--", "orchestration", "worker-start", "--agent", "codex", "--repo"]);
+    expect(res.status).toBe(2);
+    const out = JSON.parse(res.stdout);
+    expect(out).toMatchObject({ allowed: false, code: "VALIDATION_ERROR" });
+    expect(out.reason).toContain("--repo");
+  });
+
+  it("rejects a bad --now cleanly without a JS stack trace", () => {
+    const res = runSubprocess(["--now", "not-an-int", "--", "status"]);
+    expect(res.status).toBe(2);
+    const out = JSON.parse(res.stdout);
+    expect(out).toMatchObject({ allowed: false, code: "VALIDATION_ERROR" });
+    expect(out.reason).toContain("--now requires a non-negative epoch second");
+    expect(res.stderr).not.toContain("at parseGuardArgs");
+    expect(res.stderr).not.toContain("Error:");
+  });
+});
