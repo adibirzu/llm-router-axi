@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, constants as fsConstants, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -11,6 +12,7 @@ import {
   acquirePrivateGatewaySlot,
   activePrivateGatewaySlots,
   buildPrivateGatewayLaunchSpec,
+  canonicalPrivateGatewayBackend,
   loadPrivateGatewayCredentials,
   pruneStaleSlots,
   releasePrivateGatewaySlot,
@@ -1162,6 +1164,95 @@ describe("credential loader hardening, single snapshot, authoritative backend id
 
     if (second.ok) releasePrivateGatewaySlot(second.leaseId);
     releasePrivateGatewaySlot("legacy-live-1");
+  });
+
+  it("counts previous-format URL-keyed live leases in advisory counting and cap acquisition when introducing explicit backendId", async () => {
+    const urlA = "http://127.0.0.1:4411/v1";
+    const urlB = "http://127.0.0.1:4412/v1";
+    const urlOther = "http://127.0.0.1:4499/v1";
+    const envA = join(sandbox.dir(), "mig-a.env");
+    const envB = join(sandbox.dir(), "mig-b.env");
+    const envOther = join(sandbox.dir(), "mig-other.env");
+    for (const [envPath, url] of [[envA, urlA], [envB, urlB], [envOther, urlOther]] as const) {
+      writeFileSync(envPath, `${BASE_VAR}=${url}\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+      chmodSync(envPath, 0o600);
+    }
+
+    const legacyUrlKey = (url: string) =>
+      `backend:${createHash("sha256").update(canonicalPrivateGatewayBackend(url)).digest("hex").slice(0, 32)}`;
+
+    const cfgA = config(envA, { backendId: "shared-physical-box" });
+    const cfgB = config(envB, { backendId: "shared-physical-box" });
+    const cfgOther = config(envOther, { backendId: "other-physical-box" });
+    const policy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "alias-b" }],
+      { "alias-a": cfgA, "alias-b": cfgB, "other-box": cfgOther },
+    );
+
+    const slotsPath = join(stateDir(), "private-gateway-slots.json");
+    mkdirSync(dirname(slotsPath), { recursive: true });
+
+    // Exact previous-writer (50ee1f50) row format: URL-derived `backend:<hash>` without `backendId`.
+    // Include an unrelated configured backend row to prove distinct configured backends are not overcounted.
+    writeFileSync(slotsPath, JSON.stringify({
+      version: 1,
+      leases: [
+        { leaseId: "prev-url-a", gateway: "alias-a", backend: legacyUrlKey(urlA), pid: process.pid, acquiredAt: 1000 },
+        { leaseId: "prev-url-other", gateway: "other-box", backend: legacyUrlKey(urlOther), pid: process.pid, acquiredAt: 1000 },
+      ],
+    }, null, 2));
+
+    // 1. Same gateway name (`alias-a`) now configured with explicit backendId must see active=1 (not 0).
+    expect(activePrivateGatewaySlots("alias-a", { config: cfgA, policy })).toBe(1);
+
+    // 2. Sibling gateway (`alias-b`, different URL, same backendId) must see active=1, allow 2nd, and refuse 3rd.
+    expect(activePrivateGatewaySlots("alias-b", { config: cfgB, policy })).toBe(1);
+    const second = acquirePrivateGatewaySlot("alias-b", cfgB, { policy });
+    expect(second.ok).toBe(true);
+    if (second.ok) expect(second.active).toBe(2);
+
+    const third = acquirePrivateGatewaySlot("alias-b", cfgB, { policy });
+    expect(third).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", active: 2, maxConcurrent: 2 });
+
+    // preparePrivateGateways must also observe the saturated shared backend.
+    const verdicts = await preparePrivateGateways(
+      policy,
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "alias-b" } as Json],
+      { fetchImpl: stubFetch() as typeof fetch },
+    );
+    expect(verdicts.get("alias-b")).toBe("private_gateway_concurrency_full");
+
+    if (second.ok) releasePrivateGatewaySlot(second.leaseId);
+    releasePrivateGatewaySlot("prev-url-a");
+    releasePrivateGatewaySlot("prev-url-other");
+
+    // 3. Renamed / unresolved gateway aliases with previous-format URL-keyed rows must still be counted
+    //    conservatively in both advisory counting and acquisition cap enforcement (same URL and distinct URL).
+    const renamedPolicy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "renamed-a" }],
+      { "renamed-a": cfgA, "alias-b": cfgB },
+    );
+    writeFileSync(slotsPath, JSON.stringify({
+      version: 1,
+      leases: [
+        { leaseId: "prev-retired-1", gateway: "retired-alias", backend: legacyUrlKey(urlA), pid: process.pid, acquiredAt: 1000 },
+      ],
+    }, null, 2));
+
+    // Same URL under renamed gateway name.
+    expect(activePrivateGatewaySlots("renamed-a", { config: cfgA, policy: renamedPolicy })).toBe(1);
+    // Distinct URL under alias-b when retired-alias is unresolved in policy -> conservatively counted.
+    expect(activePrivateGatewaySlots("alias-b", { config: cfgB, policy: renamedPolicy })).toBe(1);
+
+    const capSecond = acquirePrivateGatewaySlot("alias-b", cfgB, { policy: renamedPolicy });
+    expect(capSecond.ok).toBe(true);
+    if (capSecond.ok) expect(capSecond.active).toBe(2);
+
+    const capThird = acquirePrivateGatewaySlot("alias-b", cfgB, { policy: renamedPolicy });
+    expect(capThird).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", active: 2, maxConcurrent: 2 });
+
+    if (capSecond.ok) releasePrivateGatewaySlot(capSecond.leaseId);
+    releasePrivateGatewaySlot("prev-retired-1");
   });
 
   it("preserves cooldown updates while restoring input LRU/rotation state on noFallback route refusal", async () => {

@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:http";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dirname, join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { loadLedger } from "../src/daily-ceiling.js";
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
@@ -15,6 +15,7 @@ import {
   defaultLaunchRunner,
   launchPrivateGateway,
   PrivateGatewayLaunchError,
+  type LaunchPrivateGatewayResult,
   type LaunchRunner,
 } from "../src/private-gateway-launcher.js";
 
@@ -1299,6 +1300,280 @@ describe("launch CLI", () => {
     expect(existsSync(markerPath)).toBe(true);
   });
 
+  it("ignores inherited Git discovery env overrides and binds worktreeOnly admission to the effective child directory", async () => {
+    const markerPath = join(dir, "wt-env-marker.txt");
+    const stubPath = join(dir, "stub-wt-env.mjs");
+    writeFileSync(
+      stubPath,
+      `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "ran");\nconsole.log("ok");\n`,
+      { mode: 0o700 },
+    );
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.candidateGroups.workers = [
+      { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling", worktreeOnly: true },
+      { harness: "codex", provider: "codex", model: "gpt-5.6", worktreeOnly: true },
+    ];
+    policy.kinds.ship.medium.candidates = ["workers"];
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const nonGitDir = join(dir, "env-non-git");
+    const repoDir = join(dir, "env-main-repo");
+    const linkedWtDir = join(dir, "env-linked-wt");
+    const linkedWtSubdir = join(linkedWtDir, "nested", "subdir");
+    mkdirSync(nonGitDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    expect(spawnSync("git", ["init", "-q", repoDir]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "config", "user.email", "test@example.invalid"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "config", "user.name", "Test"]).status).toBe(0);
+    writeFileSync(join(repoDir, "README.md"), "hi\n");
+    expect(spawnSync("git", ["-C", repoDir, "add", "README.md"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt-env-branch", linkedWtDir]).status).toBe(0);
+    mkdirSync(linkedWtSubdir, { recursive: true });
+
+    const wtMeta = spawnSync("git", ["-C", linkedWtDir, "rev-parse", "--absolute-git-dir", "--git-common-dir"], { encoding: "utf8" });
+    expect(wtMeta.status).toBe(0);
+    const [rawLinkedGitDir, rawLinkedCommonDir] = wtMeta.stdout.trim().split(/\r?\n/);
+    expect(rawLinkedGitDir && rawLinkedCommonDir).toBeTruthy();
+    const linkedGitDir = realpathSync(rawLinkedGitDir as string);
+    const linkedCommonDir = realpathSync(resolve(linkedWtDir, rawLinkedCommonDir as string));
+
+    const gitEnvKeys = [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_COMMON_DIR",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "GIT_CEILING_DIRECTORIES",
+      "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ] as const;
+    const savedGitEnv: Record<string, string | undefined> = {};
+    for (const key of gitEnvKeys) savedGitEnv[key] = process.env[key];
+
+    try {
+      // 1. Spoofing GIT_DIR to a valid linked worktree with GIT_WORK_TREE=nonGitDir must STILL be rejected
+      //    on both ordinary and private launch paths.
+      process.env.GIT_DIR = linkedGitDir;
+      process.env.GIT_WORK_TREE = nonGitDir;
+      process.env.GIT_COMMON_DIR = linkedCommonDir;
+
+      const ordNonGit = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--cwd", nonGitDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(ordNonGit.exitCode).toBe(1);
+      expect(ordNonGit.output).toContain("WORKTREE_REQUIRED");
+      expect(existsSync(markerPath)).toBe(false);
+
+      const privNonGit = await run([
+        "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+        "--cwd", nonGitDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(privNonGit.exitCode).toBe(1);
+      expect(privNonGit.output).toContain("WORKTREE_REQUIRED");
+
+      // 2. Spoofing GIT_DIR to a valid linked worktree with GIT_WORK_TREE=repoDir (primary checkout)
+      //    must STILL be rejected on both ordinary and private launch paths.
+      process.env.GIT_DIR = linkedGitDir;
+      process.env.GIT_WORK_TREE = repoDir;
+      process.env.GIT_COMMON_DIR = linkedCommonDir;
+
+      const ordMainRepo = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--cwd", repoDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(ordMainRepo.exitCode).toBe(1);
+      expect(ordMainRepo.output).toContain("WORKTREE_REQUIRED");
+      expect(existsSync(markerPath)).toBe(false);
+
+      const privMainRepo = await run([
+        "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+        "--cwd", repoDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(privMainRepo.exitCode).toBe(1);
+      expect(privMainRepo.output).toContain("WORKTREE_REQUIRED");
+
+      // 3. Genuine linked worktree and a subdirectory inside it pass (even when env points elsewhere).
+      process.env.GIT_DIR = join(repoDir, ".git");
+      process.env.GIT_WORK_TREE = repoDir;
+      delete process.env.GIT_COMMON_DIR;
+
+      const ordLinkedWt = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--cwd", linkedWtDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(ordLinkedWt.exitCode).toBe(0);
+      expect(existsSync(markerPath)).toBe(true);
+
+      rmSync(markerPath, { force: true });
+      const ordLinkedSubdir = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--cwd", linkedWtSubdir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(ordLinkedSubdir.exitCode).toBe(0);
+      expect(existsSync(markerPath)).toBe(true);
+
+      // Private launch from linked worktree and subdirectory passes worktreeOnly admission
+      // (reaches credential validation cleanly on both macOS and Linux without WORKTREE_REQUIRED).
+      chmodSync(envFile(), 0o644);
+      try {
+        for (const validDir of [linkedWtDir, linkedWtSubdir]) {
+          const privValid = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--cwd", validDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+          ]);
+          expect(privValid.output).not.toContain("WORKTREE_REQUIRED");
+          expect(privValid.output).toContain("private_gateway_credential_invalid");
+        }
+      } finally {
+        chmodSync(envFile(), 0o600);
+      }
+    } finally {
+      for (const key of gitEnvKeys) {
+        if (savedGitEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedGitEnv[key];
+      }
+    }
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "releases private reservation on runner spawn failure and retains reservation + child exit code on post-run slot/cleanup failure",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 15,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-res-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-priv-res-")));
+      const missingBin = join(allowedCwd, "nonexistent-opencode-bin");
+      const slotsPath = join(allowedCwd, "internal-postrun-slots", "slots.json");
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        // Direct runner checks: missing executable and spawn error (bad cwd) both report spawned: false.
+        const sbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: missingBin,
+        });
+        const missingRes = await defaultLaunchRunner(
+          { bin: missingBin, args: [], cwd: allowedCwd, env: { PATH: process.env.PATH ?? "" }, seatbeltProfile: sbpl },
+          () => undefined,
+        ) as { exitCode: number; stdout: string; stderr: string; spawned?: boolean };
+        expect(missingRes.spawned).toBe(false);
+
+        const badCwdRes = await defaultLaunchRunner(
+          {
+            bin: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            cwd: join(allowedCwd, "missing-cwd"),
+            env: { PATH: process.env.PATH ?? "" },
+            seatbeltProfile: sbpl,
+          },
+          () => undefined,
+        ) as { exitCode: number; stdout: string; stderr: string; spawned?: boolean };
+        expect(badCwdRes.spawned).toBe(false);
+
+        // (a) CLI private launch with active reservation + missing opencode binary releases the reservation cleanly.
+        process.env.LLM_ROUTER_OPENCODE_BIN = missingBin;
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+        const spawnFail = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--reserve", "--task", "t-priv-spawn-fail",
+          "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+        ]);
+        expect(spawnFail.exitCode).toBe(1);
+        expect(spawnFail.output).toContain("LAUNCH_SPAWN_FAILED");
+        const activeAfterSpawnFail = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterSpawnFail).toHaveLength(0);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+
+        // (b) CLI private launch where child runs, corrupts slot state, and exits 7:
+        //     must RETAIN the reservation, preserve exit 7 and stdout, and emit bounded public warning on stderr.
+        const corruptScript = join(allowedCwd, "corrupt-slots-exit7.mjs");
+        writeFileSync(
+          corruptScript,
+          [
+            `#!${process.execPath}`,
+            `import { writeFileSync } from "node:fs";`,
+            `writeFileSync(${JSON.stringify(slotsPath)}, JSON.stringify({ version: 1, leases: "corrupted-post-run" }));`,
+            `process.stdout.write("private-child-ran");`,
+            `process.exit(7);`,
+          ].join("\n"),
+          { mode: 0o700 },
+        );
+        chmodSync(corruptScript, 0o700);
+        process.env.LLM_ROUTER_OPENCODE_BIN = corruptScript;
+
+        let capturedStderr = "";
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+          capturedStderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+          return true;
+        }) as typeof process.stderr.write);
+        try {
+          const postRunErr = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", "t-priv-postrun-err",
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(postRunErr.exitCode).toBe(7);
+          expect(postRunErr.output.trim()).toBe("private-child-ran");
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        const activeAfterPostRun = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterPostRun).toHaveLength(1);
+        expect(activeAfterPostRun[0]?.taskId).toBe("t-priv-postrun-err");
+        expect(capturedStderr).toContain("reservationId=");
+        expect(capturedStderr).toContain("private gateway");
+        expect(capturedStderr).not.toContain("internal-postrun-slots");
+        expect(capturedStderr).not.toContain(slotsPath);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("forwards child-side --help after -- and keeps launch --help and non-zero child exit codes consistent", async () => {
     const stubPath = join(dir, "stub-codex-help.mjs");
     writeFileSync(
@@ -1626,5 +1901,54 @@ describe("hardened workspace bounds, proxy boundaries, and error shaping", () =>
       if (savedState === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
       else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedState;
     }
+  });
+
+  it("keeps private launch spawn failures distinct from child exit and post-run slot/cleanup failures", async () => {
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+
+    // 1. Pre-spawn runner failure (spawned: false) rejects with LAUNCH_SPAWN_FAILED and releases the slot lease.
+    const spawnFailSlots = join(dir, "spawn-fail-slots.json");
+    let spawnErr: unknown;
+    try {
+      await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        stateFile: spawnFailSlots,
+        fetchImpl: modelsOk as typeof fetch,
+        runChild: async () =>
+          ({ spawned: false, exitCode: 1, stdout: "", stderr: "" }) as { exitCode: number; stdout: string; stderr: string },
+      });
+    } catch (error) {
+      spawnErr = error;
+    }
+    expect(spawnErr).toBeInstanceOf(PrivateGatewayLaunchError);
+    expect((spawnErr as PrivateGatewayLaunchError).code).toBe("LAUNCH_SPAWN_FAILED");
+    expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: spawnFailSlots, config: loadGatewayConfig() })).toBe(0);
+
+    // 2. Post-run slot lookup / cleanup failure AFTER the child ran must preserve the child's exit code & output
+    //    and surface a bounded public cleanupWarning without leaking internal filesystem paths.
+    const postRunSlots = join(dir, "secret-postrun-dir", "slots.json");
+    const result = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      stateFile: postRunSlots,
+      fetchImpl: modelsOk as typeof fetch,
+      runChild: async (_req, onSpawn) => {
+        onSpawn(process.pid);
+        writeFileSync(postRunSlots, JSON.stringify({ version: 1, leases: "corrupted-after-spawn" }));
+        return { exitCode: 7, stdout: "child-ran-postrun", stderr: "child-stderr" };
+      },
+    }) as LaunchPrivateGatewayResult & { spawned?: boolean; cleanupWarning?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.spawned).toBe(true);
+    expect(result.exitCode).toBe(7);
+    expect(result.stdout).toBe("child-ran-postrun");
+    expect(result.stderr).toBe("child-stderr");
+    expect(typeof result.cleanupWarning).toBe("string");
+    expect((result.cleanupWarning ?? "").length).toBeGreaterThan(0);
+    expect(result.cleanupWarning).not.toContain("secret-postrun-dir");
+    expect(result.cleanupWarning).not.toContain(postRunSlots);
   });
 });
