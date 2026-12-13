@@ -20,11 +20,15 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readSync,
   realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -93,6 +97,7 @@ export interface LaunchPrivateGatewayOptions {
   allowRw?: string[];
   opencodeBin?: string;
   config: PrivateGatewayConfig;
+  gateways?: Record<string, PrivateGatewayConfig>;
   stateFile?: string;
   fetchImpl?: typeof fetch;
   runChild?: LaunchRunner;
@@ -168,12 +173,193 @@ function resolveDefaultOpencodeBin(): string {
   return join(homedir(), ".opencode", "bin", "opencode");
 }
 
+const SYSTEM_FORBIDDEN_GRANT_ROOTS = new Set([
+  "/",
+  "/Users",
+  "/home",
+  "/private",
+  "/var",
+  "/private/var",
+  "/tmp",
+  "/private/tmp",
+  "/etc",
+  "/private/etc",
+  "/System",
+  "/Library",
+  "/Applications",
+  "/opt",
+  "/usr",
+  "/Volumes",
+  "/bin",
+  "/sbin",
+  "/dev",
+]);
+
+const WORKSPACE_CONTAINER_SUBPATHS: string[][] = [
+  ["orca"],
+  ["orca", "workspaces"],
+  ["dev"],
+];
+
+const SECRET_HOME_SUBPATHS: string[][] = [
+  [".config", "orca", "secrets"],
+  [".config", "opencode"],
+  [".local", "share", "opencode"],
+  [".ssh"],
+  [".aws"],
+  [".orca"],
+  [".config", "llm-router-axi"],
+  [".claude"],
+  [".codex"],
+  [".config", "gh"],
+];
+
+/** Canonicalize a path via realpathSync on the path or its deepest existing ancestor. */
+function canonicalizePath(rawPath: string): string {
+  const resolved = resolve(rawPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    // Walk upward to the deepest existing ancestor so symlinks in parent
+    // directories are still resolved before bounding checks run.
+    const suffix: string[] = [];
+    let current = resolved;
+    for (;;) {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      suffix.unshift(current.slice(parent === "/" ? 1 : parent.length + 1));
+      current = parent;
+      try {
+        const realAncestor = realpathSync(current);
+        return join(realAncestor, ...suffix);
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
+function isSameOrDescendant(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(root === "/" ? "/" : `${root}/`);
+}
+
+function isSameOrAncestor(candidate: string, target: string): boolean {
+  return candidate === target || target.startsWith(candidate === "/" ? "/" : `${candidate}/`);
+}
+
+function validateWorkspaceGrant(
+  rawPath: string,
+  label: string,
+  expandedHomeRoots: string[],
+  explicitSecretDirs: string[],
+  rejectExplicitSecretAncestors: boolean,
+): string {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_invalid_workspace",
+      `${label} must be a non-empty bounded workspace directory`,
+    );
+  }
+  const canonical = canonicalizePath(rawPath);
+  if (SYSTEM_FORBIDDEN_GRANT_ROOTS.has(canonical) || dirname(canonical) === canonical) {
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_invalid_workspace",
+      `${label} must be a bounded workspace directory, not a system root`,
+    );
+  }
+  const tmpRoots = expandPaths(tmpdir());
+  if (tmpRoots.some((tmpRoot) => canonical === tmpRoot)) {
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_invalid_workspace",
+      `${label} must be a dedicated workspace directory, not the shared temp root`,
+    );
+  }
+  for (const homeRoot of expandedHomeRoots) {
+    const canonicalHome = canonicalizePath(homeRoot);
+    if (isSameOrAncestor(canonical, canonicalHome)) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_invalid_workspace",
+        `${label} must not be the home directory or an ancestor of it`,
+      );
+    }
+    for (const parts of WORKSPACE_CONTAINER_SUBPATHS) {
+      const container = canonicalizePath(join(canonicalHome, ...parts));
+      if (isSameOrAncestor(canonical, container)) {
+        throw new PrivateGatewayLaunchError(
+          "private_gateway_invalid_workspace",
+          `${label} must not reopen a sibling workspace container`,
+        );
+      }
+    }
+    for (const parts of SECRET_HOME_SUBPATHS) {
+      const secret = canonicalizePath(join(canonicalHome, ...parts));
+      if (isSameOrDescendant(canonical, secret) || isSameOrAncestor(canonical, secret)) {
+        throw new PrivateGatewayLaunchError(
+          "private_gateway_invalid_workspace",
+          `${label} must not overlap a protected credential directory`,
+        );
+      }
+    }
+  }
+  for (const secretDir of explicitSecretDirs) {
+    const canonicalSecret = canonicalizePath(secretDir);
+    if (
+      isSameOrDescendant(canonical, canonicalSecret) ||
+      (rejectExplicitSecretAncestors && isSameOrAncestor(canonical, canonicalSecret))
+    ) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_invalid_workspace",
+        `${label} must not overlap a protected credential directory`,
+      );
+    }
+  }
+  return canonical;
+}
+
+/** Extract a `#!` interpreter path from a script executable, if present. */
+function readShebangInterpreter(binPath: string): string | null {
+  let fd: number | undefined;
+  try {
+    const st = statSync(binPath);
+    if (!st.isFile()) return null;
+    fd = openSync(binPath, 0);
+    const buf = Buffer.alloc(256);
+    const bytes = readSync(fd, buf, 0, buf.length, 0);
+    if (bytes < 3) return null;
+    const head = buf.subarray(0, bytes).toString("utf8");
+    if (!head.startsWith("#!")) return null;
+    const firstLine = head.slice(2).split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (firstLine.length === 0) return null;
+    const interp = firstLine.split(/\s+/, 1)[0] ?? "";
+    return interp.startsWith("/") ? interp : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 /**
  * Build the Seatbelt profile applied to the child under macOS Seatbelt.
  * Never hardcodes an absolute home path — everything derives from
- * `homedir()` at call time.
+ * `homedir()` at call time. Enforces an explicit deny-by-default read/write
+ * and network baseline with bounded workspace grants.
  */
 export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string {
+  // Home roots that must never leak into the child: homedir() plus the
+  // account home from userInfo(). Each root is expanded with realpath rules.
+  const roots = resolveHomeRoots();
+  const expandedRoots = [...new Set(roots.flatMap((r) => expandPaths(r)))];
+  const explicitSecretDirs = opts.secretDirs ?? [];
+
+  // Validate caller-provided workspace and grant roots against canonical realpaths.
+  validateWorkspaceGrant(opts.cwd, "cwd", expandedRoots, explicitSecretDirs, false);
+  for (const rw of opts.allowRw ?? []) {
+    validateWorkspaceGrant(rw, "--allow-rw", expandedRoots, explicitSecretDirs, false);
+  }
+
   const lines: string[] = [
     "(version 1)",
     "(allow default)",
@@ -196,10 +382,14 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   lines.push("(deny file-write*)");
   lines.push('(allow file-write* (literal "/dev/null"))');
 
-  // Home roots that must never leak into the child: homedir() plus the
-  // account home from userInfo(). Each root is expanded with realpath rules.
-  const roots = resolveHomeRoots();
-  const expandedRoots = roots.flatMap((r) => expandPaths(r));
+  // Deny all filesystem reads globally by default; only minimal OS/runtime
+  // files, the bounded workspace/tmp grants, and the target executable are
+  // explicitly re-opened below.
+  lines.push("(deny file-read*)");
+  lines.push("(allow file-read-metadata)");
+  lines.push(
+    '(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/run") (subpath "/var/run") (subpath "/dev") (subpath "/private/etc/ssl") (subpath "/etc/ssl") (literal "/etc/hosts") (literal "/private/etc/hosts") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf") (subpath "/opt/homebrew") (subpath "/usr/local"))',
+  );
 
   // Deny sibling workspace trees BEFORE allowPaths so only the explicitly
   // requested cwd/allowRw workspace is opened, not sibling repos.
@@ -213,7 +403,7 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     }
   }
 
-  // Allowed paths and their read-metadata ancestor chain.
+  // Allowed paths and their read-metadata ancestor chain (with fixed-parent termination guard).
   const allowPaths = [opts.tmpDir, opts.cwd, ...(opts.allowRw ?? [])];
   const rootPrefixes = expandedRoots.map((r) => (r.endsWith("/") ? r : `${r}/`));
   const metadataAncestors = new Set<string>();
@@ -224,7 +414,9 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
         metadataAncestors.add(current);
         lines.push(`(allow file-read-metadata (literal "${escapeSbplPath(current)}"))`);
       }
-      current = dirname(current);
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
   }
 
@@ -236,34 +428,35 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   }
 
   if (opts.opencodeBin) {
-    for (const path of expandPaths(opts.opencodeBin)) {
+    const expandedBinPaths = expandPaths(opts.opencodeBin);
+    for (const path of expandedBinPaths) {
       lines.push(`(allow file-read* (literal "${escapeSbplPath(path)}"))`);
+    }
+    // If the target executable is a script (e.g. #!/path/to/node), allow only
+    // its interpreter binary literal and sibling lib/ directory.
+    const shebangInterp = readShebangInterpreter(opts.opencodeBin);
+    if (shebangInterp) {
+      for (const interpPath of expandPaths(shebangInterp)) {
+        lines.push(`(allow file-read* (literal "${escapeSbplPath(interpPath)}"))`);
+        const interpLib = join(dirname(dirname(interpPath)), "lib");
+        if (existsSync(interpLib)) {
+          lines.push(`(allow file-read* (subpath "${escapeSbplPath(interpLib)}"))`);
+        }
+      }
     }
   }
 
   // Final hard deny for sensitive home credential dirs AND explicit secret dirs.
   // Emitting these last is load-bearing: Seatbelt uses last-match-wins, so an
   // ancestor tmpDir/cwd/allowRw allow rule can never expose credentials.
-  const secretHomeSubpaths: string[][] = [
-    [".config", "orca", "secrets"],
-    [".config", "opencode"],
-    [".local", "share", "opencode"],
-    [".ssh"],
-    [".aws"],
-    [".orca"],
-    [".config", "llm-router-axi"],
-    [".claude"],
-    [".codex"],
-    [".config", "gh"],
-  ];
   for (const root of expandedRoots) {
-    for (const parts of secretHomeSubpaths) {
+    for (const parts of SECRET_HOME_SUBPATHS) {
       const target = escapeSbplPath(join(root, ...parts));
       lines.push(`(deny file-read* (subpath "${target}"))`);
       lines.push(`(deny file-write* (subpath "${target}"))`);
     }
   }
-  for (const secretDir of opts.secretDirs ?? []) {
+  for (const secretDir of explicitSecretDirs) {
     for (const p of expandPaths(secretDir)) {
       lines.push(`(deny file-read* (subpath "${escapeSbplPath(p)}"))`);
       lines.push(`(deny file-write* (subpath "${escapeSbplPath(p)}"))`);
@@ -352,19 +545,23 @@ export function defaultLaunchRunner(
     let spawnFailed = false;
     let settled = false;
 
+    const stdoutDecoder = new TextDecoder("utf-8");
+    const stderrDecoder = new TextDecoder("utf-8");
     const childStdout = child.stdout;
     const childStderr = child.stderr;
     if (childStdout) {
-      childStdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      childStdout.on("data", (chunk: Buffer) => { stdout += stdoutDecoder.decode(chunk, { stream: true }); });
     }
     if (childStderr) {
-      childStderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      childStderr.on("data", (chunk: Buffer) => { stderr += stderrDecoder.decode(chunk, { stream: true }); });
     }
 
     child.once("error", () => { spawnFailed = true; });
     child.once("close", (code) => {
       if (settled) return;
       settled = true;
+      stdout += stdoutDecoder.decode();
+      stderr += stderrDecoder.decode();
       resolvePromise({ exitCode: spawnFailed ? 1 : (code ?? 1), stdout, stderr });
     });
   });
@@ -723,35 +920,56 @@ async function handleProxyRequest(
     return;
   }
 
+/** Map an upstream Content-Type header to a canonical safe media type without parameters. */
+function canonicalProxyMediaType(rawHeader: string | null): string {
+  const mediaType = (rawHeader ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  switch (mediaType) {
+    case "text/event-stream":
+      return "text/event-stream";
+    case "application/x-ndjson":
+    case "application/ndjson":
+      return "application/x-ndjson";
+    case "text/plain":
+      return "text/plain";
+    case "application/json":
+    case "application/problem+json":
+    default:
+      return "application/json";
+  }
+}
+
   const status = upstream.status;
   if (status < 200 || status >= 300) {
-    res.removeListener("close", onDownstreamClose);
-    // Map non-2xx upstream responses to a generic safe error without relaying
-    // raw upstream error bodies (which can echo credentials or internal URLs).
-    try { await upstream.body?.cancel(); } catch { /* ignore */ }
-    const safeStatus = status >= 400 && status <= 599 ? status : 502;
+    // Keep downstream-close abort propagation active while draining/cancelling
+    // the non-2xx upstream body, then replace it with a generic safe JSON error.
     try {
-      res.writeHead(safeStatus, { "content-type": "application/json" }).end(
-        JSON.stringify({
-          error: {
-            message: `upstream gateway error (status ${safeStatus})`,
-            type: "upstream_error",
-          },
-        }),
-      );
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      if (!res.destroyed && !res.writableEnded) {
+        const safeStatus = status >= 400 && status <= 599 ? status : 502;
+        res.writeHead(safeStatus, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            error: {
+              message: `upstream gateway error (status ${safeStatus})`,
+              type: "upstream_error",
+            },
+          }),
+        );
+      }
     } catch {
       try { res.destroy(); } catch { /* ignore */ }
+    } finally {
+      res.removeListener("close", onDownstreamClose);
     }
     return;
   }
 
-  const contentType = upstream.headers.get("content-type") ?? "application/json";
+  const contentType = canonicalProxyMediaType(upstream.headers.get("content-type"));
   const decoder = new StringDecoder("utf8");
   const redactor = createSecretRedactor(ctx.secretNeedles);
   try {
     res.writeHead(status, {
       "content-type": contentType,
-      ...(contentType.includes("text/event-stream") ? { "cache-control": "no-cache" } : {}),
+      ...(contentType === "text/event-stream" ? { "cache-control": "no-cache" } : {}),
     });
     if (upstream.body) {
       type UpstreamWebStream = Parameters<typeof Readable.fromWeb>[0];
@@ -819,12 +1037,29 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     );
   }
 
-  // Step B — concurrency lease (keyed by canonical backend identity, hard max 2).
+  // Step A.6 — validate workspace and --allow-rw grant bounds before leasing.
+  const rawEnvFile = config.envFile;
+  const expandedEnvFile = rawEnvFile.startsWith("~/") ? join(homedir(), rawEnvFile.slice(2)) : rawEnvFile;
+  const secretDir = dirname(resolve(expandedEnvFile));
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const homeRoots = [...new Set(resolveHomeRoots().flatMap((r) => expandPaths(r)))];
+  validateWorkspaceGrant(cwd, "cwd", homeRoots, [secretDir], true);
+  for (const rw of opts.allowRw ?? []) {
+    validateWorkspaceGrant(rw, "--allow-rw", homeRoots, [secretDir], true);
+  }
+
+  // Step B — concurrency lease (keyed by authoritative backend identity, hard max 2).
   const slotOpts = {
     ...(opts.stateFile ? { stateFile: opts.stateFile } : {}),
+    ...(opts.gateways ? { gateways: opts.gateways } : {}),
     baseUrl: creds.baseUrl,
   };
-  const slot = acquirePrivateGatewaySlot(opts.gatewayName, config, slotOpts);
+  let slot;
+  try {
+    slot = acquirePrivateGatewaySlot(opts.gatewayName, config, slotOpts);
+  } catch {
+    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway slot state is unavailable");
+  }
   if (!slot.ok) throw new PrivateGatewayLaunchError(slot.code, slot.reason);
 
   const slotLeaseId = slot.leaseId;
@@ -896,14 +1131,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
 
     // Step F — launch.
     const providerId = opts.provider ?? opts.gatewayName;
-    const cwd = resolve(opts.cwd ?? process.cwd());
     const opencodeBin = opts.opencodeBin ?? process.env.LLM_ROUTER_OPENCODE_BIN ?? resolveDefaultOpencodeBin();
-
-    // Resolve the credential env file's directory as an explicit secret dir
-    // that must never be readable/writable by the child.
-    const rawEnvFile = config.envFile;
-    const expandedEnvFile = rawEnvFile.startsWith("~/") ? join(homedir(), rawEnvFile.slice(2)) : rawEnvFile;
-    const secretDir = dirname(resolve(expandedEnvFile));
 
     const spec = buildPrivateGatewayLaunchSpec(providerId, config, {
       proxyPort: resolvedPort,
@@ -995,7 +1223,12 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       (pid) => { proxyCtx.spawnedPid = pid; },
     );
 
-    const activeSlotsDuringRun = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
+    let activeSlotsDuringRun: number;
+    try {
+      activeSlotsDuringRun = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
+    } catch {
+      throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway slot state is unavailable");
+    }
     runState = {
       proxyPort: resolvedPort,
       activeSlotsDuringRun,
@@ -1009,8 +1242,8 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     if (error instanceof PrivateGatewayLaunchError) {
       throw new PrivateGatewayLaunchError(error.code, redactSecrets(error.message, secretNeedles));
     }
-    const safeMsg = error instanceof Error ? redactSecrets(error.message, secretNeedles) : "private gateway launch failed";
-    throw new PrivateGatewayLaunchError("private_gateway_unavailable", safeMsg);
+    // Never leak raw OS/filesystem paths from unexpected errors.
+    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway launch failed");
   } finally {
     try {
       releasePrivateGatewaySlot(slotLeaseId, slotOpts);
@@ -1036,10 +1269,15 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     }
   }
   if (cleanupError !== undefined) {
-    throw cleanupError;
+    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway cleanup failed");
   }
 
-  const activeSlotsAfter = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
+  let activeSlotsAfter: number;
+  try {
+    activeSlotsAfter = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
+  } catch {
+    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway slot state is unavailable");
+  }
   if (!runState) {
     // The try block either completed or threw through the finally. Reaching
     // here without a result is a programming error, not an expected path.

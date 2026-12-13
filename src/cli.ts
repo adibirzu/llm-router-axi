@@ -14,7 +14,7 @@ import {
 } from "./commands/daily.js";
 import { doctorCommand, DOCTOR_HELP } from "./commands/doctor.js";
 import { explainCommand, EXPLAIN_HELP } from "./commands/explain.js";
-import { launchCommand, LAUNCH_HELP } from "./commands/launch.js";
+import { launchCommand } from "./commands/launch.js";
 import { pickCommand, PICK_HELP } from "./commands/pick.js";
 import { policyCommand } from "./commands/policy.js";
 import { recordCommand, RECORD_HELP } from "./commands/record.js";
@@ -125,7 +125,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
         case "shadow":
           return SHADOW_HELP;
         case "launch":
-          return LAUNCH_HELP;
+          // `launch` owns its own help so `-- --help` is forwarded to the
+          // child instead of shadowed by the router's launch help.
+          return undefined;
         default:
           // `policy` owns per-subcommand help inside its handler.
           return undefined;

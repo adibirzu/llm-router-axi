@@ -630,9 +630,10 @@ export function selectProfiles(params: {
   /**
    * Why a private-gateway local candidate cannot launch right now, or null
    * when the gateway is ready. Consulted per profile; a profile without a
-   * `privateGateway` never calls it.
+   * `privateGateway` never calls it. Omitting the callback or returning
+   * `undefined` fails closed (`private_gateway_unverified`).
    */
-  privateGatewayRefusalFor?: (profile: EngineProfile) => string | null;
+  privateGatewayRefusalFor?: (profile: EngineProfile) => string | null | undefined;
   /**
    * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
    * fresh provider telemetry carries no quota figure at all (no numeric
@@ -692,9 +693,17 @@ export function selectProfiles(params: {
       const eligibleLocalProfiles: EngineProfile[] = [];
       for (const profile of providerProfiles) {
         const privateGateway = profile.privateGateway;
-        const refusal = privateGateway
-          ? (params.privateGatewayRefusalFor?.(profile) ?? null)
-          : (slotRefusal ?? gatewayRefusal(profile) ?? null);
+        let refusal: string | null;
+        if (privateGateway) {
+          if (!params.privateGatewayRefusalFor) {
+            refusal = "private_gateway_unverified";
+          } else {
+            const verdict = params.privateGatewayRefusalFor(profile);
+            refusal = verdict === undefined ? "private_gateway_unverified" : verdict;
+          }
+        } else {
+          refusal = slotRefusal ?? gatewayRefusal(profile) ?? null;
+        }
         const detail = privateGateway
           ? (refusal ?? "private gateway ready")
           : (refusal ?? "unmetered local provider");

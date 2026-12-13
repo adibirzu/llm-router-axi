@@ -41,6 +41,11 @@ export interface PrivateGatewayConfig {
   baseUrlVar: string;
   /** Variable name inside the env file carrying the API key. */
   apiKeyVar: string;
+  /**
+   * Optional authoritative shared backend identifier so distinct gateway
+   * aliases or URLs targeting the same physical backend share the <= 2 cap.
+   */
+  backendId?: string;
   /** Mode the env file must carry; only "0600" is meaningful. */
   requireMode?: "0600";
   /** Maximum concurrent leases the gateway may hold at once. */

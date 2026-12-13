@@ -388,10 +388,13 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     state,
     home,
     localRefusal: llamaSlotRefusal(policy.capacity, gauges),
-    privateGatewayRefusalFor: (profile: EngineProfile) =>
-      profile.privateGateway
-        ? (params.privateGatewayRefusals?.get(profile.privateGateway) ?? null)
-        : null,
+    privateGatewayRefusalFor: (profile: EngineProfile) => {
+      if (!profile.privateGateway) return null;
+      if (!params.privateGatewayRefusals || !params.privateGatewayRefusals.has(profile.privateGateway)) {
+        return "private_gateway_unverified";
+      }
+      return params.privateGatewayRefusals.get(profile.privateGateway);
+    },
     ...(params.localGateway ? { localRefusalFor: (profile: EngineProfile) => localGatewayRefusal(params.localGateway as LocalGatewayVerdict, profile) } : {}),
     ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
   };
@@ -470,12 +473,22 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   // refusal when the gateway is refused.
   if (primaryNoFallback && report.selected !== primary.profile) {
     const eval0 = result.evaluations.find((item) => item.profile === primary.profile);
+    // Preserve learned cooldown evidence while restoring input LRU/rotation fields on refusal.
+    const preservedState: EngineState = {
+      version: 1,
+      sequence: state.sequence,
+      lastSelected: { ...state.lastSelected },
+      profileLastSelected: { ...state.profileLastSelected },
+      cooldowns: Object.fromEntries(
+        Object.entries(report.state.cooldowns).map(([key, value]) => [key, { ...value }]),
+      ),
+    };
     result.report = {
-      ...report,
       ok: false,
-      selected: undefined,
       exitCode: 3,
       reason: eval0?.detail ?? report.reason,
+      evaluations: report.evaluations,
+      state: preservedState,
     };
     return result;
   }

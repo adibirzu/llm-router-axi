@@ -995,6 +995,11 @@
           "minLength": 1,
           "description": "Variable name inside the env file carrying the API key."
         },
+        "backendId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional authoritative shared backend identifier so distinct gateway aliases or URLs targeting the same physical backend share the hard concurrency ceiling."
+        },
         "requireMode": {
           "const": "0600",
           "description": "Mode the env file must carry; only 0600 is meaningful."

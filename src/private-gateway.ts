@@ -24,7 +24,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { stateDir } from "./policy/index.js";
+import { loadEffectivePolicy, stateDir } from "./policy/index.js";
 import type { Candidate, Policy, PrivateGatewayConfig } from "./policy/types.js";
 import { withStateLock } from "./state.js";
 
@@ -120,52 +120,93 @@ function parseEnvFile(text: string): Map<string, string> | null {
   return values;
 }
 
+export interface CredentialLoadDeps {
+  openFlags?: { O_RDONLY: number; O_NOFOLLOW?: number; O_NONBLOCK?: number };
+  getuid?: (() => number) | undefined;
+  openSync?: typeof openSync;
+  fstatSync?: typeof fstatSync;
+  readFileSync?: typeof readFileSync;
+  closeSync?: typeof closeSync;
+}
+
 /**
  * Read and validate the private-gateway credentials file. Returns a redacted
  * failure — never raw key or URL material — on any failure, so callers can
  * carry the reason straight into a refusal without leaking secrets.
  */
-export function loadPrivateGatewayCredentials(config: PrivateGatewayConfig): GatewayCredentialLoad {
+export function loadPrivateGatewayCredentials(
+  config: PrivateGatewayConfig,
+  deps?: CredentialLoadDeps,
+): GatewayCredentialLoad {
   const path = resolveEnvFilePath(config.envFile);
+  const constants = deps?.openFlags ?? fsConstants;
+  const noFollow = constants.O_NOFOLLOW;
+  if (typeof noFollow !== "number" || noFollow === 0) {
+    return credentialFailure("platform lacks O_NOFOLLOW required for safe credential loading");
+  }
+  const getuidFn = deps && "getuid" in deps ? deps.getuid : process.getuid;
+  if (typeof getuidFn !== "function") {
+    return credentialFailure("platform lacks process.getuid required for credential ownership verification");
+  }
+  const uid = getuidFn();
 
-  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const nonBlock = typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+  const openFlags = constants.O_RDONLY | noFollow | nonBlock;
+  const openFn = deps?.openSync ?? openSync;
+  const fstatFn = deps?.fstatSync ?? fstatSync;
+  const readFn = deps?.readFileSync ?? readFileSync;
+  const closeFn = deps?.closeSync ?? closeSync;
+
   let fd: number;
   try {
-    fd = openSync(path, openFlags);
+    fd = openFn(path, openFlags);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ELOOP" || code === "EISDIR") {
+    if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") {
       return credentialFailure("env file must be a regular file");
     }
     return credentialFailure("env file is missing or unreadable");
   }
 
-  let rawText: string;
+  let rawText: string | undefined;
+  let failure: GatewayCredentialLoad | undefined;
+  let closeFailed = false;
   try {
     let stat;
     try {
-      stat = fstatSync(fd);
+      stat = fstatFn(fd);
     } catch {
-      return credentialFailure("env file is missing or unreadable");
+      failure = credentialFailure("env file is missing or unreadable");
     }
-    if (!stat.isFile()) {
-      return credentialFailure("env file must be a regular file");
-    }
-    const uid = process.getuid?.();
-    if (uid !== undefined && stat.uid !== uid) {
-      return credentialFailure("env file is not owned by this user");
-    }
-    const requireMode = config.requireMode ?? "0600";
-    if (requireMode === "0600" && (stat.mode & 0o7777) !== 0o600) {
-      return credentialFailure("env file must be mode 0600");
-    }
-    try {
-      rawText = readFileSync(fd, "utf8");
-    } catch {
-      return credentialFailure("env file is missing or unreadable");
+    if (!failure && stat) {
+      if (!stat.isFile()) {
+        failure = credentialFailure("env file must be a regular file");
+      } else if (stat.uid !== uid) {
+        failure = credentialFailure("env file is not owned by this user");
+      } else {
+        const requireMode = config.requireMode ?? "0600";
+        if (requireMode === "0600" && (stat.mode & 0o7777) !== 0o600) {
+          failure = credentialFailure("env file must be mode 0600");
+        } else {
+          try {
+            rawText = readFn(fd, "utf8");
+          } catch {
+            failure = credentialFailure("env file is missing or unreadable");
+          }
+        }
+      }
     }
   } finally {
-    closeSync(fd);
+    try {
+      closeFn(fd);
+    } catch {
+      closeFailed = true;
+    }
+  }
+
+  if (failure !== undefined) return failure;
+  if (closeFailed || rawText === undefined) {
+    return credentialFailure("env file could not be read cleanly");
   }
 
   const values = parseEnvFile(rawText);
@@ -264,12 +305,20 @@ function extractModelIds(data: unknown): string[] | null {
 interface SlotLease {
   leaseId: string;
   gateway: string;
+  backendId?: string;
   backend?: string;
   pid: number;
   acquiredAt: number;
 }
 
-type SlotsOpts = { stateFile?: string; config?: PrivateGatewayConfig; baseUrl?: string };
+type SlotsOpts = {
+  stateFile?: string;
+  config?: PrivateGatewayConfig;
+  baseUrl?: string;
+  policy?: Policy;
+  gateways?: Record<string, PrivateGatewayConfig>;
+  backendKeysByGateway?: ReadonlyMap<string, string>;
+};
 
 /** Normalize an upstream gateway base URL into a canonical endpoint identity (no userinfo/query/hash). */
 export function canonicalPrivateGatewayBackend(baseUrl: string): string {
@@ -291,7 +340,16 @@ function backendKeyFromUrl(baseUrl: string): string {
   return `backend:${digest}`;
 }
 
+function backendKeyFromId(backendId: string): string {
+  const digest = createHash("sha256").update(backendId.trim()).digest("hex").slice(0, 32);
+  return `backend-id:${digest}`;
+}
+
 function resolveBackendKey(gatewayName: string, config?: PrivateGatewayConfig, opts?: SlotsOpts): string | null {
+  const effectiveConfig = config ?? opts?.config;
+  if (typeof effectiveConfig?.backendId === "string" && effectiveConfig.backendId.trim().length > 0) {
+    return backendKeyFromId(effectiveConfig.backendId);
+  }
   if (opts?.baseUrl) {
     try {
       return backendKeyFromUrl(opts.baseUrl);
@@ -299,7 +357,6 @@ function resolveBackendKey(gatewayName: string, config?: PrivateGatewayConfig, o
       return `gateway:${gatewayName}`;
     }
   }
-  const effectiveConfig = config ?? opts?.config;
   if (effectiveConfig) {
     const creds = loadPrivateGatewayCredentials(effectiveConfig);
     if (creds.ok) {
@@ -319,10 +376,54 @@ function effectiveMaxConcurrent(configured: number): number {
   return Math.max(1, Math.min(MAX_PRIVATE_GATEWAY_CONCURRENT, Math.floor(configured)));
 }
 
-function leaseMatchesTarget(lease: SlotLease, gatewayName: string, backendKey: string | null): boolean {
+function configuredGateways(opts?: SlotsOpts): Record<string, PrivateGatewayConfig> | undefined {
+  if (opts?.gateways) return opts.gateways;
+  if (opts?.policy?.privateGateways) return opts.policy.privateGateways;
+  try {
+    const read = loadEffectivePolicy();
+    if (read.ok) return read.policy.privateGateways;
+  } catch {
+    // Ignore unreadable policy during legacy lease fallback lookup.
+  }
+  return undefined;
+}
+
+function createLegacyBackendResolver(opts?: SlotsOpts): (legacyGateway: string) => string | null {
+  const cache = new Map<string, string | null>();
+  let loadedGateways: Record<string, PrivateGatewayConfig> | undefined | null = null;
+  return (legacyGateway: string): string | null => {
+    if (opts?.backendKeysByGateway?.has(legacyGateway)) {
+      return opts.backendKeysByGateway.get(legacyGateway) ?? null;
+    }
+    if (cache.has(legacyGateway)) return cache.get(legacyGateway) ?? null;
+    if (loadedGateways === null) {
+      loadedGateways = configuredGateways(opts);
+    }
+    const cfg = loadedGateways?.[legacyGateway];
+    if (!cfg) {
+      cache.set(legacyGateway, null);
+      return null;
+    }
+    const key = resolveBackendKey(legacyGateway, cfg);
+    cache.set(legacyGateway, key);
+    return key;
+  };
+}
+
+function leaseMatchesTarget(
+  lease: SlotLease,
+  gatewayName: string,
+  backendKey: string | null,
+  resolveLegacyBackend: (legacyGateway: string) => string | null,
+): boolean {
+  const leaseBackend = lease.backendId ?? lease.backend;
   if (backendKey !== null) {
-    if (lease.backend !== undefined) return lease.backend === backendKey;
-    return lease.gateway === gatewayName;
+    if (leaseBackend !== undefined) return leaseBackend === backendKey;
+    if (lease.gateway === gatewayName) return true;
+    const legacyKey = resolveLegacyBackend(lease.gateway);
+    // Fail closed when a still-live legacy row lacks backendId and cannot be
+    // proven to target a different backend, so legacy rows never bypass <= 2.
+    return legacyKey === null ? true : legacyKey === backendKey;
   }
   return lease.gateway === gatewayName;
 }
@@ -345,13 +446,17 @@ function readSlots(path: string): SlotLease[] {
       typeof (entry as SlotLease).gateway === "string" &&
       Number.isInteger((entry as SlotLease).pid)
     ) {
-      const backend = typeof (entry as SlotLease).backend === "string" && (entry as SlotLease).backend!.length > 0
+      const rawBackendId = typeof (entry as SlotLease).backendId === "string" && (entry as SlotLease).backendId!.length > 0
+        ? (entry as SlotLease).backendId
+        : undefined;
+      const rawBackend = typeof (entry as SlotLease).backend === "string" && (entry as SlotLease).backend!.length > 0
         ? (entry as SlotLease).backend
         : undefined;
+      const resolvedBackend = rawBackendId ?? rawBackend;
       leases.push({
         leaseId: (entry as SlotLease).leaseId,
         gateway: (entry as SlotLease).gateway,
-        ...(backend ? { backend } : {}),
+        ...(resolvedBackend ? { backendId: resolvedBackend, backend: resolvedBackend } : {}),
         pid: (entry as SlotLease).pid,
         acquiredAt: typeof (entry as SlotLease).acquiredAt === "number" ? (entry as SlotLease).acquiredAt : 0,
       });
@@ -403,13 +508,14 @@ export function pruneStaleSlots(opts?: SlotsOpts): number {
 export function activePrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts): number {
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, opts?.config, opts);
+  const resolveLegacy = createLegacyBackendResolver(opts);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    return leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey)).length;
+    return leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy)).length;
   }, path);
 }
 
-/** Acquire a lease on `gatewayName`'s canonical backend, or refuse when at capacity (hard max 2). */
+/** Acquire a lease on `gatewayName`'s authoritative backend, or refuse when at capacity (hard max 2). */
 export function acquirePrivateGatewaySlot(
   gatewayName: string,
   config: PrivateGatewayConfig,
@@ -417,10 +523,21 @@ export function acquirePrivateGatewaySlot(
 ): AcquireSlotResult {
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, config, opts) ?? `gateway:${gatewayName}`;
+  const resolveLegacy = createLegacyBackendResolver(opts);
   const maxConcurrent = effectiveMaxConcurrent(config.maxConcurrent);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    const active = leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey)).length;
+    // Migrate still-live legacy leases that lack backendId when their gateway resolves.
+    for (const entry of leases) {
+      if (!entry.backendId && !entry.backend) {
+        const migrated = entry.gateway === gatewayName ? backendKey : resolveLegacy(entry.gateway);
+        if (migrated !== null) {
+          entry.backendId = migrated;
+          entry.backend = migrated;
+        }
+      }
+    }
+    const active = leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy)).length;
     if (active >= maxConcurrent) {
       return {
         ok: false as const,
@@ -433,6 +550,7 @@ export function acquirePrivateGatewaySlot(
     const lease: SlotLease = {
       leaseId: `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`,
       gateway: gatewayName,
+      backendId: backendKey,
       backend: backendKey,
       pid: process.pid,
       acquiredAt: Math.floor(Date.now() / 1000),
@@ -482,18 +600,36 @@ export async function preparePrivateGateways(
   }
   if (keys.length === 0) return verdicts;
 
+  const backendKeysByGateway = new Map<string, string>();
   for (const key of keys) {
     const config = policy.privateGateways?.[key];
     if (!config) {
       verdicts.set(key, "private_gateway_credential_invalid");
       continue;
     }
-    const result = await verifyPrivateGatewayModel(config, opts?.fetchImpl);
+    // Single credential snapshot for both the advisory /models probe and lease counting (no TOCTOU).
+    const creds = loadPrivateGatewayCredentials(config);
+    if (!creds.ok) {
+      verdicts.set(key, creds.code);
+      continue;
+    }
+    const snapshotBackendKey = resolveBackendKey(key, config, { baseUrl: creds.baseUrl });
+    if (snapshotBackendKey !== null) backendKeysByGateway.set(key, snapshotBackendKey);
+
+    const result = await verifyPrivateGatewayModel(config, opts?.fetchImpl, {
+      baseUrl: creds.baseUrl,
+      apiKey: creds.apiKey,
+    });
     if (!result.ok) {
       verdicts.set(key, result.code);
       continue;
     }
-    const active = activePrivateGatewaySlots(key, { config });
+    const active = activePrivateGatewaySlots(key, {
+      config,
+      baseUrl: creds.baseUrl,
+      policy,
+      backendKeysByGateway,
+    });
     if (active >= effectiveMaxConcurrent(config.maxConcurrent)) {
       verdicts.set(key, "private_gateway_concurrency_full");
       continue;

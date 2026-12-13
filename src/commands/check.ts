@@ -13,7 +13,7 @@ import {
 } from "../daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
-import { loadEffectivePolicy, stateDir } from "../policy/index.js";
+import { loadEffectivePolicy, resolveLaneCandidates, stateDir } from "../policy/index.js";
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
@@ -183,7 +183,7 @@ export async function checkCommand(args: string[]): Promise<string> {
   const fence = project !== undefined
     ? (Object.hasOwn(policy.projects ?? {}, project) ? policy.projects?.[project]?.excludeHarnesses ?? [] : [])
     : [];
-  const chain = overrideChain(policy, harness as string, model as string);
+  const chain = overrideChain(policy, harness as string, model as string, project);
   const quota = loadUsage({
     ...(values.get("--usage-json") ? { usageJson: values.get("--usage-json") } : {}),
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
@@ -221,10 +221,13 @@ export async function checkCommand(args: string[]): Promise<string> {
 
   const localRefusal = localSlotRefusal(policy, quota, profiles);
   const privateGatewayRefusals = await preparePrivateGateways(policy, chain);
-  const privateGatewayRefusalFor = (profile: EngineProfile) =>
-    profile.privateGateway
-      ? (privateGatewayRefusals.get(profile.privateGateway) ?? null)
-      : null;
+  const privateGatewayRefusalFor = (profile: EngineProfile) => {
+    if (!profile.privateGateway) return null;
+    if (!privateGatewayRefusals.has(profile.privateGateway)) {
+      return "private_gateway_unverified";
+    }
+    return privateGatewayRefusals.get(profile.privateGateway);
+  };
   // One machine reading feeds both the capacity verdict and the unknown-quota
   // worker counts, so `check` applies the lane under the same rules as route.
   const gauges = mergeGauges(quota);
@@ -354,35 +357,137 @@ export async function checkCommand(args: string[]): Promise<string> {
     ? { ...payload }
     : { error: "explicit override refused", code: refusalCode ?? "OVERRIDE_REFUSED", ...payload };
   if (booleans.has("--json")) return JSON.stringify(output, null, 2);
-  return payload.allowed
-    ? toon(output)
-    : toon(output, helpBlock([
+  const refusalHints = payload.next !== null
+    ? [
         "Launch the returned next candidate instead",
         "Pass `--force-override` only when the refusal is understood; the bypass is logged",
-      ]));
+      ]
+    : [
+        "No eligible next candidate is available; resolve the refusal reason before retrying",
+        "Pass `--force-override` only when the refusal is understood; the bypass is logged",
+      ];
+  return payload.allowed ? toon(output) : toon(output, helpBlock(refusalHints));
 }
 
-/** The override's chain: the requested candidate first, then its group. */
-export function overrideChain(policy: Policy, harness: string, model: string): Candidate[] {
-  let generic: Candidate[] | undefined;
+function candidateBindingKey(candidate: Candidate): string {
+  return JSON.stringify({
+    harness: candidate.harness,
+    provider: candidate.provider,
+    pool: candidate.pool ?? null,
+    privateGateway: candidate.privateGateway ?? null,
+    worktreeOnly: candidate.worktreeOnly === true,
+    approvalPolicy: candidate.approvalPolicy ?? null,
+    unknownQuota: candidate.unknownQuota
+      ? { allow: candidate.unknownQuota.allow, maxConcurrent: candidate.unknownQuota.maxConcurrent }
+      : null,
+  });
+}
+
+function resolveOverrideInChains(chains: Candidate[][], harness: string, model: string): Candidate[] | null {
+  const exactMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
+  const genericMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
+
+  for (const chain of chains) {
+    for (const candidate of chain) {
+      if (candidate.harness !== harness) continue;
+      if (candidate.model === model) {
+        exactMatches.push({ candidate, chain });
+      } else if (candidate.model === undefined) {
+        genericMatches.push({ candidate, chain });
+      }
+    }
+  }
+
+  if (exactMatches.length > 0) {
+    const distinctBindings = new Set(exactMatches.map((m) => candidateBindingKey(m.candidate)));
+    if (distinctBindings.size > 1) {
+      throw new AxiError(
+        `ambiguous override binding in policy: harness=${harness} model=${model}`,
+        "VALIDATION_ERROR",
+        ["Disambiguate conflicting candidate definitions in policy or pass --project"],
+      );
+    }
+    const first = exactMatches[0]!;
+    return [first.candidate, ...first.chain.filter((candidate) => candidate !== first.candidate)];
+  }
+
+  if (genericMatches.length > 0) {
+    const distinctBindings = new Set(genericMatches.map((m) => candidateBindingKey(m.candidate)));
+    if (distinctBindings.size > 1) {
+      throw new AxiError(
+        `ambiguous override binding in policy: harness=${harness} model=${model}`,
+        "VALIDATION_ERROR",
+        ["Disambiguate conflicting candidate definitions in policy or pass --project"],
+      );
+    }
+    const first = genericMatches[0]!;
+    const requested = { ...first.candidate, model };
+    return [requested, ...first.chain.filter((candidate) => candidate !== first.candidate)];
+  }
+
+  return null;
+}
+
+/**
+ * The override's chain: the requested candidate first, then its group or lane.
+ * Searches candidateGroups as well as inline bindings in kind, project, and
+ * seat lanes, and fails closed on ambiguous bindings.
+ */
+export function overrideChain(policy: Policy, harness: string, model: string, project?: string): Candidate[] {
+  // When --project names a project with its own declared chain, resolve within
+  // that project chain first if it represents the override.
+  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
+    const projectRule = policy.projects?.[project];
+    const own = projectRule?.candidateGroup
+      ? [projectRule.candidateGroup]
+      : projectRule?.candidates;
+    if (own) {
+      const resolvedProjectChain = resolveLaneCandidates(policy, {
+        effort: projectRule?.effort ?? "medium",
+        candidates: own,
+      });
+      const projectMatch = resolveOverrideInChains([resolvedProjectChain], harness, model);
+      if (projectMatch) return projectMatch;
+    }
+  }
+
+  const allChains: Candidate[][] = [];
   for (const group of Object.values(policy.candidateGroups)) {
-    if (group.some((candidate) => candidate.harness === harness && candidate.model === model)) {
-      const requested = group.find((candidate) => candidate.harness === harness && candidate.model === model) as Candidate;
-      return [requested, ...group.filter((candidate) => candidate !== requested)];
-    }
-    if (!generic && group.some((candidate) => candidate.harness === harness && candidate.model === undefined)) {
-      generic = group;
+    allChains.push(group);
+  }
+  for (const lanes of Object.values(policy.kinds)) {
+    for (const difficulty of ["easy", "medium", "hard"] as const) {
+      allChains.push(resolveLaneCandidates(policy, lanes[difficulty]));
     }
   }
-  if (generic) {
-    const base = generic.find((candidate) => candidate.harness === harness && candidate.model === undefined) as Candidate;
-    const requested = { ...base, model };
-    return [requested, ...generic.filter((candidate) => candidate !== base)];
+  for (const projectRule of Object.values(policy.projects ?? {})) {
+    if (projectRule.candidates) {
+      allChains.push(resolveLaneCandidates(policy, {
+        effort: projectRule.effort ?? "medium",
+        candidates: projectRule.candidates,
+      }));
+    }
   }
+  for (const seatRouting of Object.values(policy.seats ?? {})) {
+    if (!seatRouting) continue;
+    allChains.push(resolveLaneCandidates(policy, seatRouting));
+    for (const tier of Object.values(seatRouting.tiers ?? {})) {
+      if (tier?.candidates) {
+        allChains.push(resolveLaneCandidates(policy, {
+          effort: tier.effort ?? seatRouting.effort,
+          candidates: tier.candidates,
+        }));
+      }
+    }
+  }
+
+  const match = resolveOverrideInChains(allChains, harness, model);
+  if (match) return match;
+
   throw new AxiError(
     `override is not represented in policy: harness=${harness} model=${model}`,
     "VALIDATION_ERROR",
-    ["Add the harness to a candidate group or correct the explicit override"],
+    ["Add the harness to a candidate group or lane, or correct the explicit override"],
   );
 }
 
