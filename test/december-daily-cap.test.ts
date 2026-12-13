@@ -1,5 +1,18 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2999,5 +3012,204 @@ describe("CodeRabbit Major fixes: guard request resolution & attached flags (CR-
       expect(parsed["code"]).toBe("daily_ceiling_exceeded");
       expect(parsed["next"]).toMatchObject({ harness: "claude" });
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — lock ownership & measurement integrity (CR-H)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: lock ownership & measurement integrity (CR-H)", () => {
+  it("CR-H/4: reclamation restores a successor's lock instead of deleting it", async () => {
+    const mod = await import("../src/daily-ceiling.js");
+    const reclaim = (mod as { reclaimLockFile?: (path: string, inspected: { dev: number; ino: number }) => boolean })
+      .reclaimLockFile;
+    expect(typeof reclaim).toBe("function");
+    const dir = sandbox.dir();
+    // The inspected lock was replaced before the reclaimer's unlink: the
+    // pathname now holds a successor's lock (a different inode).
+    const a = join(dir, "a.lock");
+    const b = join(dir, "b.lock");
+    writeFileSync(a, "stale-owner");
+    const inspected = statSync(a);
+    writeFileSync(b, "successor-owner");
+    rmSync(a);
+    renameSync(b, a);
+    expect(reclaim(a, inspected)).toBe(false);
+    expect(readFileSync(a, "utf8")).toBe("successor-owner");
+    // The inspected lock itself is removed when the identity matches.
+    const c = join(dir, "c.lock");
+    writeFileSync(c, "stale-owner");
+    const inspectedC = statSync(c);
+    expect(reclaim(c, inspectedC)).toBe(true);
+    expect(existsSync(c)).toBe(false);
+    // A missing pathname reclaims nothing.
+    expect(reclaim(join(dir, "missing.lock"), inspectedC)).toBe(false);
+  });
+
+  it("CR-H/4: release deletes only the caller's own lock", async () => {
+    const mod = await import("../src/daily-ceiling.js");
+    const release = (mod as { releaseOwnLock?: (path: string, fd: number, token: string) => void }).releaseOwnLock;
+    expect(typeof release).toBe("function");
+    const dir = sandbox.dir();
+    // The caller's own lock: same inode and token — removed.
+    const own = join(dir, "own.lock");
+    const ownFd = openSync(own, "w+");
+    writeSync(ownFd, JSON.stringify({ pid: process.pid, token: "tok-own", at: 1 }));
+    release(own, ownFd, "tok-own");
+    closeSync(ownFd);
+    expect(existsSync(own)).toBe(false);
+    // A tampered lock at the same inode (the P3-8 shape) survives.
+    const tampered = join(dir, "tampered.lock");
+    writeFileSync(tampered, JSON.stringify({ pid: process.pid, token: "newer-holder", at: 1 }));
+    const tamperedFd = openSync(tampered, "r+");
+    release(tampered, tamperedFd, "tok-own");
+    closeSync(tamperedFd);
+    expect(readFileSync(tampered, "utf8")).toContain("newer-holder");
+    // The pathname was replaced under the caller: the successor's lock
+    // survives and is never removed by the stale owner.
+    const replaced = join(dir, "replaced.lock");
+    const replFd = openSync(replaced, "w+");
+    writeSync(replFd, JSON.stringify({ pid: process.pid, token: "tok-old", at: 1 }));
+    rmSync(replaced);
+    writeFileSync(replaced, JSON.stringify({ pid: 424242, token: "tok-succ", at: 2 }));
+    release(replaced, replFd, "tok-old");
+    closeSync(replFd);
+    expect(readFileSync(replaced, "utf8")).toContain("tok-succ");
+  });
+
+  it("CR-H/7: a live owner's lock is never reclaimed on age alone", () => {
+    const dir = dirname(ledgerPath());
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, "daily-quota.lock");
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "live-owner", at: Date.now() }));
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(() => withLedgerLock(() => "ran")).toThrow(/remained busy/);
+    expect(readFileSync(lock, "utf8")).toContain("live-owner");
+    rmSync(lock, { force: true });
+  });
+
+  it("CR-H/7: a dead owner's lock is reclaimed and the caller proceeds", () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    expect(dead.pid).toBeGreaterThan(1);
+    const dir = dirname(ledgerPath());
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, "daily-quota.lock");
+    writeFileSync(lock, JSON.stringify({ pid: dead.pid, token: "crashed", at: Date.now() }));
+    expect(withLedgerLock(() => "ran")).toBe("ran");
+  });
+
+  it("CR-H/10: an unverified first observation counts its peak in full", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    // Case 4: the cycle started before today; the 8% first observation
+    // provably fits under the cap and records an unverified baseline.
+    await routeShip(fixture([cappedRow(8)]), ["--json"]);
+    // The same cycle climbs to 12%: both readings can represent today's
+    // usage, so the full peak counts against the day.
+    await routeShip(fixture([cappedRow(12)]), ["--json"]);
+    const refused = await routeShip(fixture([cappedRow(12)]), ["--reserve", "--json"]);
+    expect(refused.output).toContain("daily_ceiling_exceeded");
+  });
+
+  it("CR-H/11: an unreconciled hold keeps counting after a cycle reset", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const first = await routeShip(fixture([cappedRow(2)]), ["--reserve", "--json"]);
+    const firstDecision = decisionOf(first.output);
+    expect(firstDecision.harness).toBe("claude");
+    const reservationId = String(firstDecision.reservationId);
+    // Mid-day reset: the new cycle appears with 8% used. The pre-reset hold
+    // is still open, so 2% + 5% held + 8% + 5% requested exceed the cap.
+    const refused = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(refused.output).toContain("daily_ceiling_exceeded");
+    // Reconciliation releases the hold: the reset now admits the fitting
+    // request (2% + 8% + 5% = 15% <= 15%).
+    expect(reconcileReservation({ reservationId, outcome: "cancelled", now: NOW }).ok).toBe(true);
+    const admitted = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(decisionOf(admitted.output).harness).toBe("claude");
+    // The accumulated day still refuses the next reservation.
+    const again = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
+    expect(again.output).toContain("daily_ceiling_exceeded");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — expiry-override & hold-account validation (CR-I)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: expiry-override & hold-account validation (CR-I)", () => {
+  it("CR-I/13: a candidate-group reference inside an expiry override must resolve", () => {
+    const policy = withCeiling(basePolicy(), {
+      ...CEILING,
+      afterExpiry: { projects: { work: { candidateGroup: "missing-group" } } },
+    });
+    const result = validatePolicy(policy as unknown as Policy);
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).toContain("missing-group");
+  });
+
+  it("CR-I/12: an inline expiry-override candidate meets the same restrictions", () => {
+    const afterExpiry = (candidates: unknown[]) =>
+      withCeiling(basePolicy(), {
+        ...CEILING,
+        afterExpiry: { projects: { work: { candidates } } },
+      });
+    const autoApprove = afterExpiry([
+      { harness: "claude", provider: "claude", model: "claude-opus-5-5", approvalPolicy: "auto-approve" },
+    ]);
+    expect(validatePolicy(autoApprove as unknown as Policy).ok).toBe(false);
+    const unknownQuota = afterExpiry([
+      { harness: "opencode", provider: "local", model: "vllm/local-glm53", unknownQuota: { allow: true } },
+    ]);
+    expect(validatePolicy(unknownQuota as unknown as Policy).ok).toBe(false);
+    // A compliant inline candidate still validates.
+    const compliant = afterExpiry([
+      { harness: "claude", provider: "claude", model: "claude-opus-5-5", approvalPolicy: "auto-approve", worktreeOnly: true },
+    ]);
+    expect(validatePolicy(compliant as unknown as Policy).ok).toBe(true);
+  });
+
+  it("CR-I/14: a hold targeting an unknown account fails validation", () => {
+    const policy = withCeiling(basePolicy());
+    policy.admissionHolds = {
+      holds: { typo: { active: true, target: { accountId: "claude-prmary" }, reason: "paused", noAutoExpiry: true } },
+    };
+    expect(validatePolicy(policy as unknown as Policy).ok).toBe(false);
+  });
+
+  it("CR-I/14: a declared account passes even with the ceiling disabled", () => {
+    const disabled = withCeiling(basePolicy(), { ...CEILING, enabled: false });
+    disabled.admissionHolds = {
+      holds: { ok: { active: true, target: { accountId: "claude-primary" }, reason: "paused", noAutoExpiry: true } },
+    };
+    expect(validatePolicy(disabled as unknown as Policy).ok).toBe(true);
+    disabled.admissionHolds.holds.ok!.target = { accountId: "other" };
+    expect(validatePolicy(disabled as unknown as Policy).ok).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — route reservation receipt (CR-J)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: route reservation receipt (CR-J)", () => {
+  it("CR-J/17: route --reserve refuses when no hold was persisted", async () => {
+    writePolicy(withCeiling(basePolicy(), { ...CEILING, enabled: false }));
+    const path = fixture([cappedRow(3)]);
+    const refused = await routeShip(path, ["--reserve", "--json"]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain("no_reservation_persisted");
+    const flags = await routeShip(path, ["--reserve", "--flags"]);
+    expect(flags.exitCode).toBe(1);
+    expect(flags.output).toContain("no_reservation_persisted");
+    expect(flags.output).not.toContain("--harness claude");
+  });
+
+  it("CR-J/17: a normal route without --reserve still selects the candidate", async () => {
+    writePolicy(withCeiling(basePolicy(), { ...CEILING, enabled: false }));
+    const path = fixture([cappedRow(3)]);
+    const ok = await routeShip(path, ["--json"]);
+    expect(ok.exitCode).toBe(0);
+    expect(decisionOf(ok.output).harness).toBe("claude");
   });
 });
