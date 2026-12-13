@@ -2678,3 +2678,155 @@ describe("CodeRabbit Major fixes: router reserve threshold (CR-E)", () => {
     expect(decision["reservationId"]).toBeTruthy();
   });
 });
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — reservation lifecycle & cleanup tolerance (cluster CR-F)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: reservation lifecycle & cleanup tolerance (CR-F)", () => {
+  it("CR-F/18: a failed dispatch-state write releases the reservation it already persisted", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = fixture([cappedRow(3)]);
+    const { evaluateDescriptor } = await import("../src/commands/evaluate.js");
+    // RED: the reserving gate already wrote the hold; the failing state write
+    // must cancel it instead of leaking a hold the caller never receives.
+    await expect(
+      evaluateDescriptor(
+        { kind: "ship", difficulty: "medium", reserve: true, now: NOW, usageJson: path },
+        undefined,
+        { saveStateImpl: () => {
+          throw new Error("dispatch state write failed");
+        } },
+      ),
+    ).rejects.toThrow("dispatch state write failed");
+    const reservations = Object.values(loadLedger().reservations);
+    expect(reservations).toHaveLength(1);
+    expect(reservations[0]?.status).toBe("cancelled");
+    expect(holdingReservationsCount()).toBe(0);
+  });
+
+  it("CR-F/18: a successful evaluation keeps the reservation it persisted", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = fixture([cappedRow(3)]);
+    const { evaluateDescriptor } = await import("../src/commands/evaluate.js");
+    const evaluation = await evaluateDescriptor({
+      kind: "ship",
+      difficulty: "medium",
+      reserve: true,
+      now: NOW,
+      usageJson: path,
+    });
+    expect(evaluation.result.reservation?.reservationId).toBeTruthy();
+    expect(holdingReservationsCount()).toBe(1);
+  });
+
+  it("CR-F/22: a failed child keeps its receipt when ledger cleanup throws", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      // RED: the child failed and the ledger cleanup throws (corrupt ledger),
+      // so the receipt with the child's exit code and reservation id must
+      // survive instead of a generic error.
+      const result = await guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], {
+        spawn: () => {
+          writeFileSync(ledgerPath(), "{corrupt");
+          return { status: 1 };
+        },
+      });
+      expect(result.exitCode).toBe(1);
+      const receipt = JSON.parse(result.output) as Json;
+      expect(receipt).toMatchObject({
+        allowed: false,
+        childExitCode: 1,
+        reservationCleanup: "failed",
+      });
+      expect(receipt["reservationId"]).toBeTruthy();
+    });
+  });
+
+  it("CR-F/22: a released hold is reported only when the ledger confirms it", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], {
+        spawn: () => ({ status: 1 }),
+      });
+      const receipt = JSON.parse(output) as Json;
+      expect(receipt).toMatchObject({
+        allowed: false,
+        childExitCode: 1,
+        reservationCleanup: "released",
+      });
+      expect(receipt["reservationId"]).toBeTruthy();
+      const reservations = Object.values(loadLedger().reservations);
+      expect(reservations[0]?.status).toBe("cancelled");
+    });
+  });
+
+  it("CR-F/26: reserve exits nonzero and explains when admission persisted no reservation", async () => {
+    // A disabled ceiling admits without writing a hold: exit 0 must not
+    // promise a reservation that does not exist to reconcile.
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND]), { ...CEILING, enabled: false }));
+    const path = fixture([cappedRow(3)]);
+    const result = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    // RED: today the receipt says reserved:true and exits 0 with no id.
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(receipt["code"]).toBe("no_reservation_persisted");
+    expect(String(receipt["reason"])).toContain("no reservation");
+  });
+
+  it("CR-F/27: route reports the capacity refusal and the remaining hold when cleanup cannot release it", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = sandbox.writeJson("usage-cr-f-27a.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3)],
+      machine: { ...HEALTHY_MACHINE, agents: 99 },
+    });
+    const { routeCommand } = await import("../src/commands/route.js");
+    const output = await routeCommand(
+      [...SHIP.slice(1), "--usage-json", path, "--reserve", "--json"],
+      {
+        reconcileImpl: () => {
+          throw new Error("daily quota ledger lock remained busy for 5 seconds");
+        },
+      },
+    );
+    // RED: the cleanup throw replaces the capacity refusal; the operator must
+    // get the refusal plus the id of the hold that is still chargeable.
+    expect(output).toContain("CAPACITY_REFUSED");
+    expect(output).toContain("could not be released");
+    expect(output).toContain("reconcile --reservation");
+  });
+
+  it("CR-F/27: admitLaunch keeps the capacity refusal and names the remaining hold when cleanup fails", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = sandbox.writeJson("usage-cr-f-27b.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3)],
+      machine: { ...HEALTHY_MACHINE, agents: 99 },
+    });
+    const { admitLaunch } = await import("../src/admission.js");
+    const outcome = await admitLaunch(
+      { harness: "claude", model: "claude-opus-5-5", reserve: true, now: NOW, usageJson: path },
+      {
+        reconcileImpl: () => {
+          throw new Error("daily quota ledger lock remained busy for 5 seconds");
+        },
+      },
+    );
+    // RED: the cleanup throw must not mask the capacity refusal; the outcome
+    // keeps it and names the remaining hold for an operator retry.
+    expect(outcome.allowed).toBe(false);
+    expect(outcome.reason).toContain("agent ceiling");
+    expect(outcome.cleanupWarning).toContain("could not be released");
+  });
+});
