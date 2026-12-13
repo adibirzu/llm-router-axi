@@ -166,6 +166,26 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
   if ("error" in resolved) return refuse(undefined, resolved.error, false);
   const profile: EngineProfile = resolved.profile;
 
+  // A hold on the RESOLVED telemetry provider must match too: fresh Go
+  // telemetry resolves an opencode-declared candidate to opencode-go, which
+  // the declared-provider check above cannot see. Both identities stay
+  // supported; the resolved check only adds matches, never removes them.
+  if (profile.provider !== candidate.provider) {
+    const resolvedAccount = canonicalAccount(policy, profile.provider);
+    const resolvedHold = admissionHoldRefusal(
+      policy,
+      {
+        harness: profile.harness,
+        provider: profile.provider,
+        ...(requestedPool ? { pool: requestedPool } : {}),
+      },
+      resolvedAccount ? resolvedAccount.id : null,
+    );
+    if (resolvedHold) {
+      return { ...refuse("admission_hold", resolvedHold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+    }
+  }
+
   // The daily ceiling gates before pricing: a stale or capped read must
   // surface the ceiling's code, not the selector's telemetry refusal.
   const gate = gateDailyAdmission({
@@ -279,6 +299,20 @@ async function nextLane(
     }
     const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
     if ("error" in resolved) continue;
+    // The resolved telemetry provider must match holds too (see admitLaunch):
+    // a held opencode-go launch is never suggested as the next lane.
+    if (resolved.profile.provider !== candidate.provider) {
+      const resolvedAccount = canonicalAccount(policy, resolved.profile.provider);
+      if (
+        admissionHoldRefusal(
+          policy,
+          { harness: resolved.profile.harness, provider: resolved.profile.provider, ...(pool ? { pool } : {}) },
+          resolvedAccount ? resolvedAccount.id : null,
+        ) !== null
+      ) {
+        continue;
+      }
+    }
     if (localGatewayRefusal(localGateway, resolved.profile) !== null) continue;
     if (
       !gateDailyAdmission({

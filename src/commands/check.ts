@@ -147,6 +147,19 @@ export async function checkCommand(args: string[]): Promise<string> {
     ) {
       return false;
     }
+    // The resolved telemetry provider must match holds too (CR-B/15): a hold
+    // on opencode-go refuses the resolved Go profile when requested directly,
+    // so `next` must never name it either.
+    if (
+      pair.profile.provider !== pair.candidate.provider &&
+      admissionHoldRefusal(
+        policy,
+        { harness: pair.profile.harness, provider: pair.profile.provider, ...(pool ? { pool } : {}) },
+        account ? account.id : null,
+      )
+    ) {
+      return false;
+    }
     if (localGatewayRefusal(localGateway, pair.profile) !== null) return false;
     return gateDailyAdmission({
       policy,
