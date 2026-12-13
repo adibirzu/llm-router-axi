@@ -1857,6 +1857,287 @@ describe("launch CLI", () => {
     },
   );
 
+  it.runIf(canApplySeatbelt())(
+    "fails closed in preflight without invoking sandbox-exec when an executable script declares a missing or non-executable direct interpreter",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 15,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-missing-direct-interp-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-missing-direct-interp-")));
+      const slotsPath = join(allowedCwd, "slots.json");
+      const earlierValidScript = join(allowedCwd, "earlier-valid.sh");
+      const missingDirectScript = join(allowedCwd, "missing-direct-interp.sh");
+      const missingDirectCrlfScript = join(allowedCwd, "missing-direct-crlf.sh");
+      const nonExecInterp = join(allowedCwd, "non-exec-interp.sh");
+      const scriptWithNonExecInterp = join(allowedCwd, "uses-non-exec-interp.sh");
+      const effectivePath = process.env.PATH && process.env.PATH.length > 0 ? process.env.PATH : "/usr/bin:/bin";
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+
+      writeFileSync(earlierValidScript, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(earlierValidScript, 0o700);
+      writeFileSync(missingDirectScript, "#!/nonexistent/interpreter-xyz\nexit 0\n", { mode: 0o700 });
+      chmodSync(missingDirectScript, 0o700);
+      writeFileSync(missingDirectCrlfScript, "#!  /nonexistent/interpreter-crlf  \r\nexit 0\n", { mode: 0o700 });
+      chmodSync(missingDirectCrlfScript, 0o700);
+      writeFileSync(nonExecInterp, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      chmodSync(nonExecInterp, 0o600);
+      writeFileSync(scriptWithNonExecInterp, `#!${nonExecInterp}\nexit 0\n`, { mode: 0o700 });
+      chmodSync(scriptWithNonExecInterp, 0o700);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        // 1. Direct defaultLaunchRunner: missing or non-executable direct shebang interpreters
+        //    must fail closed in preflight without invoking sandbox-exec.
+        for (const script of [missingDirectScript, missingDirectCrlfScript, scriptWithNonExecInterp]) {
+          const sbpl = buildSeatbeltProfile({
+            proxyPort: 49152,
+            tmpDir: allowedCwd,
+            cwd: allowedCwd,
+            opencodeBin: script,
+          });
+          const spawnedPids: number[] = [];
+          const runnerRes = await defaultLaunchRunner(
+            { bin: script, args: [], cwd: allowedCwd, env: { PATH: effectivePath }, seatbeltProfile: sbpl },
+            (pid) => { spawnedPids.push(pid); },
+          );
+          expect(runnerRes.spawned).toBe(false);
+          expect(runnerRes.exitCode).toBe(1);
+          expect(runnerRes.stdout).toBe("");
+          expect(runnerRes.stderr).toBe("");
+          expect(spawnedPids).toEqual([]);
+        }
+
+        // 2. CLI private launch: seed an earlier active fixture task, then launch a script
+        //    with a missing direct interpreter; CLI must exit 1 and cancel only the new reservation.
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+        process.env.LLM_ROUTER_OPENCODE_BIN = earlierValidScript;
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+        try {
+          const earlierCliRes = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", "t-priv-earlier-direct",
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(earlierCliRes.exitCode).toBe(0);
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        const activeAfterEarlier = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterEarlier.map((r) => r.taskId)).toEqual(["t-priv-earlier-direct"]);
+
+        process.env.LLM_ROUTER_OPENCODE_BIN = missingDirectScript;
+        const missingCliRes = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--reserve", "--task", "t-priv-missing-direct",
+          "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+        ]);
+        expect(missingCliRes.exitCode).toBe(1);
+        expect(missingCliRes.output).toContain("LAUNCH_SPAWN_FAILED");
+        const activeAfterMissing = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterMissing.map((r) => r.taskId)).toEqual(["t-priv-earlier-direct"]);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "fails closed in preflight without invoking sandbox-exec when an env shebang target is missing or non-executable while preserving real exit 127",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 15,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-missing-env-target-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-missing-env-target-")));
+      const slotsPath = join(allowedCwd, "slots.json");
+      const fakeBinDir = join(allowedCwd, "fake-bin");
+      mkdirSync(fakeBinDir, { recursive: true });
+      const nonExecTarget = join(fakeBinDir, "non-exec-env-target");
+      const realExit127Script = join(allowedCwd, "real-env-exit127.sh");
+      const missingEnvScript = join(allowedCwd, "missing-env-target.sh");
+      const missingEnvFlagsScript = join(allowedCwd, "missing-env-flags.sh");
+      const nonExecEnvTargetScript = join(allowedCwd, "non-exec-env-target.sh");
+      const spoofedEnvStderr = "env: spoofed-bin: No such file or directory\n";
+      const effectivePath = process.env.PATH && process.env.PATH.length > 0 ? process.env.PATH : "/usr/bin:/bin";
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+
+      writeFileSync(nonExecTarget, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      chmodSync(nonExecTarget, 0o600);
+      writeFileSync(
+        realExit127Script,
+        `#!/usr/bin/env sh\nprintf '%s\\n' 'env: spoofed-bin: No such file or directory' >&2\nexit 127\n`,
+        { mode: 0o700 },
+      );
+      chmodSync(realExit127Script, 0o700);
+      writeFileSync(missingEnvScript, "#!/usr/bin/env nonexistent-bin-xyz\nexit 0\n", { mode: 0o700 });
+      chmodSync(missingEnvScript, 0o700);
+      writeFileSync(missingEnvFlagsScript, "#!/usr/bin/env -S -- nonexistent-bin-xyz --version\r\nexit 0\n", { mode: 0o700 });
+      chmodSync(missingEnvFlagsScript, 0o700);
+      writeFileSync(nonExecEnvTargetScript, "#!/usr/bin/env non-exec-env-target\nexit 0\n", { mode: 0o700 });
+      chmodSync(nonExecEnvTargetScript, 0o700);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        // 1. Positive control: real env script exiting 127 preserves spawned: true, exit 127, and stderr.
+        const realSbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: realExit127Script,
+        });
+        const realSpawnedPids: number[] = [];
+        const realRunnerRes = await defaultLaunchRunner(
+          { bin: realExit127Script, args: [], cwd: allowedCwd, env: { PATH: effectivePath }, seatbeltProfile: realSbpl },
+          (pid) => { realSpawnedPids.push(pid); },
+        );
+        expect(realRunnerRes.spawned).toBe(true);
+        expect(realRunnerRes.exitCode).toBe(127);
+        expect(realRunnerRes.stdout).toBe("");
+        expect(realRunnerRes.stderr).toBe(spoofedEnvStderr);
+        expect(realSpawnedPids.length).toBe(1);
+
+        // 2. Direct defaultLaunchRunner: missing or non-executable env targets must fail closed
+        //    in preflight without invoking sandbox-exec.
+        const cases: Array<{ script: string; pathEnv: string }> = [
+          { script: missingEnvScript, pathEnv: effectivePath },
+          { script: missingEnvFlagsScript, pathEnv: effectivePath },
+          { script: nonExecEnvTargetScript, pathEnv: `${fakeBinDir}:${effectivePath}` },
+        ];
+        for (const testCase of cases) {
+          const sbpl = buildSeatbeltProfile({
+            proxyPort: 49152,
+            tmpDir: allowedCwd,
+            cwd: allowedCwd,
+            opencodeBin: testCase.script,
+          });
+          const spawnedPids: number[] = [];
+          const runnerRes = await defaultLaunchRunner(
+            { bin: testCase.script, args: [], cwd: allowedCwd, env: { PATH: testCase.pathEnv }, seatbeltProfile: sbpl },
+            (pid) => { spawnedPids.push(pid); },
+          );
+          expect(runnerRes.spawned).toBe(false);
+          expect(runnerRes.exitCode).toBe(1);
+          expect(runnerRes.stdout).toBe("");
+          expect(runnerRes.stderr).toBe("");
+          expect(spawnedPids).toEqual([]);
+        }
+
+        // 3. CLI private launch: earlier real exit-127 task keeps its active reservation,
+        //    while launching an env-missing-target script exits 1 and cancels only its own reservation.
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+        process.env.LLM_ROUTER_OPENCODE_BIN = realExit127Script;
+        let capturedStderr = "";
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+          capturedStderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+          return true;
+        }) as typeof process.stderr.write);
+        try {
+          const real127CliRes = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", "t-priv-real-env-127",
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(real127CliRes.exitCode).toBe(127);
+          expect(real127CliRes.output.trim()).toBe("");
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        expect(capturedStderr).toContain("reservationId=");
+        expect(capturedStderr).toContain(spoofedEnvStderr);
+        const activeAfterReal127 = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterReal127.map((r) => r.taskId)).toEqual(["t-priv-real-env-127"]);
+
+        process.env.LLM_ROUTER_OPENCODE_BIN = missingEnvScript;
+        const missingEnvCliRes = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--reserve", "--task", "t-priv-missing-env",
+          "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+        ]);
+        expect(missingEnvCliRes.exitCode).toBe(1);
+        expect(missingEnvCliRes.output).toContain("LAUNCH_SPAWN_FAILED");
+        const activeAfterMissingEnv = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterMissingEnv.map((r) => r.taskId)).toEqual(["t-priv-real-env-127"]);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("forwards child-side --help after -- and keeps launch --help and non-zero child exit codes consistent", async () => {
     const stubPath = join(dir, "stub-codex-help.mjs");
     writeFileSync(
