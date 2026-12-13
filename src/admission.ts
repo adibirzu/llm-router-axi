@@ -6,6 +6,7 @@ import {
   applyAfterExpiry,
   canonicalAccount,
   gateDailyAdmission,
+  reconcileReservation,
   type GateResult,
   type LedgerReservation,
 } from "./daily-ceiling.js";
@@ -187,46 +188,66 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
     };
   }
 
-  const localGateway = await prepareLocalGateway(policy);
-  const gateway = localGatewayRefusal(localGateway, profile);
-  if (gateway) return { ...refuse(undefined, gateway, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
-
-  const capacity = capacityVerdict(policy, quota);
-  if (!capacity.ok) {
-    return refuse(undefined, capacity.reasons[0] ?? "route refused by machine capacity", false);
-  }
-
-  const localRefusal = localSlotRefusal(policy, quota, [profile]);
-  const selection = selectProfiles({
-    profiles: [profile],
-    quota,
-    settings: {
-      reservePercent: policy.routing.reservePercent,
-      telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
-      cooldownSeconds: policy.routing.cooldownSeconds,
-    },
-    now,
-    state: emptyState(),
-    home: "",
-    ranks: [0],
-    localRefusal,
-    localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
-  });
-  if (!selection.ok) {
-    const evaluation = selection.evaluations[0];
-    return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now, request.project) };
-  }
-
-  return {
-    allowed: true,
-    reason: selection.evaluations[0]?.detail ?? "eligible",
-    requested,
-    next: null,
-    queueRequired: false,
-    capacity,
-    ...(gate.reservation ? { reservation: gate.reservation } : {}),
-    gate,
+  // The gate persisted the reservation atomically with the budget check, so
+  // every refusal or exception below must release it again — otherwise the
+  // receipt says `reserved: false` while the budget stays held (the same
+  // class route.ts guards with cancelReservation).
+  const reservationId = gate.reservation?.reservationId;
+  const releaseReservation = (): void => {
+    if (reservationId === undefined) return;
+    reconcileReservation({ reservationId, outcome: "cancelled", now });
   };
+
+  try {
+    const localGateway = await prepareLocalGateway(policy);
+    const gateway = localGatewayRefusal(localGateway, profile);
+    if (gateway) {
+      releaseReservation();
+      return { ...refuse(undefined, gateway, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+    }
+
+    const capacity = capacityVerdict(policy, quota);
+    if (!capacity.ok) {
+      releaseReservation();
+      return refuse(undefined, capacity.reasons[0] ?? "route refused by machine capacity", false);
+    }
+
+    const localRefusal = localSlotRefusal(policy, quota, [profile]);
+    const selection = selectProfiles({
+      profiles: [profile],
+      quota,
+      settings: {
+        reservePercent: policy.routing.reservePercent,
+        telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+        cooldownSeconds: policy.routing.cooldownSeconds,
+      },
+      now,
+      state: emptyState(),
+      home: "",
+      ranks: [0],
+      localRefusal,
+      localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
+    });
+    if (!selection.ok) {
+      const evaluation = selection.evaluations[0];
+      releaseReservation();
+      return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+    }
+
+    return {
+      allowed: true,
+      reason: selection.evaluations[0]?.detail ?? "eligible",
+      requested,
+      next: null,
+      queueRequired: false,
+      capacity,
+      ...(gate.reservation ? { reservation: gate.reservation } : {}),
+      gate,
+    };
+  } catch (err) {
+    releaseReservation();
+    throw err;
+  }
 }
 
 /** Price the override group's remaining candidates and name the best admissible lane. */

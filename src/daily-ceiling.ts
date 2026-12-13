@@ -277,15 +277,19 @@ export function ceilingActive(ceiling: DailyQuotaCeilingSettings, dayKey: string
 }
 
 /**
- * Apply `afterExpiry` overrides to a clone of the policy once
- * `dayKey > effectiveThrough` under `revert-policy`; the policy is returned
- * unchanged in every other case.
+ * Apply `afterExpiry` overrides to a clone of the policy when and only when
+ * the ceiling is enabled and `dayKey > effectiveThrough` — never before the
+ * cap has ever been enforced (days before `effectiveFrom` are also
+ * `<= effectiveThrough`, since validation keeps the window ordered), and
+ * never for a disabled ceiling. The policy is returned unchanged in every
+ * other case.
  */
 export function applyAfterExpiry(policy: Policy, now: number): Policy {
   const ceiling = policy.dailyQuotaCeiling;
-  if (!ceiling || ceiling.onExpiry !== "revert-policy" || !ceiling.afterExpiry) return policy;
+  if (!ceiling || !ceiling.enabled || ceiling.onExpiry !== "revert-policy" || !ceiling.afterExpiry) return policy;
+  if (typeof ceiling.effectiveThrough !== "string") return policy;
   const dayKey = dayKeyFor(now, ceiling.timezone);
-  if (ceilingActive(ceiling, dayKey)) return policy;
+  if (dayKey <= ceiling.effectiveThrough) return policy;
   return applyOverrides(policy, ceiling.afterExpiry);
 }
 
