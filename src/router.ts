@@ -6,7 +6,14 @@ import {
   mergeGauges,
   type CapacityVerdict,
 } from "./capacity.js";
+import {
+  candidateHoldRefusal,
+  gateDailyAdmission,
+  type GateResult,
+  type LedgerReservation,
+} from "./daily-ceiling.js";
 import { candidateFamilies, type Family } from "./families.js";
+import { localGatewayRefusal, type LocalGatewayVerdict } from "./local-gateway.js";
 import { countHarnessWorkers } from "./machine.js";
 import { resolveLaneCandidates } from "./policy/index.js";
 import type {
@@ -27,6 +34,7 @@ import {
   type SeatLane,
 } from "./seats.js";
 import {
+  LOCAL_PROVIDER,
   profileIdentity,
   selectProfiles,
   type CandidateEvaluation,
@@ -117,6 +125,10 @@ export interface RouterResult {
   routes: RoutedCandidate[];
   evaluations: CandidateEvaluation[];
   decision?: Decision;
+  /** The persisted reservation when the route admitted with --reserve. */
+  reservation?: LedgerReservation;
+  /** The daily-ceiling verdict summary for the picked candidate, when gated. */
+  dailyCeiling?: { accountId: string; measured: number; effectiveMax: number };
 }
 
 /**
@@ -138,6 +150,12 @@ type RouteLaneParams = LaneTarget & {
   state: EngineState;
   now: number;
   home: string;
+  /** Persist a daily-ceiling reservation for the admitted candidate. */
+  reserve?: boolean;
+  /** Task id recorded on the reservation. */
+  taskId?: string;
+  /** Local gateway probe results (awaited before the engine runs). */
+  localGateway?: LocalGatewayVerdict;
 };
 
 function targetLane(policy: Policy, target: LaneTarget): SeatLane {
@@ -159,6 +177,11 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   const projectRule = project && policy.projects && Object.hasOwn(policy.projects, project)
     ? policy.projects[project]
     : undefined;
+  // The effective reserve threshold is one value everywhere: the pre-gate,
+  // the reserving gate, and the selector must all price the rolling reserve
+  // against the project override when it exists, or a project 5% can be
+  // pre-refused by the global 15% before the selector ever runs.
+  const effectiveReservePercent = projectRule?.reservePercent ?? policy.routing.reservePercent;
   const lane = targetLane(policy, params);
   const excluded = params.excludeFamilies ?? [];
   if (params.seat && SEAT_TRAITS[params.seat].crossFamily && excluded.length === 0) {
@@ -286,6 +309,39 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         `xhigh model is refused in loop seat ${params.seat} (pass --allow-xhigh for a benchmark run)`,
       ));
     } else {
+      // Manual admission holds are date-independent: they refuse regardless of
+      // cap rollover or effectiveThrough, matching both declared and resolved
+      // provider, canonical account, and pool identities.
+      const hold = candidateHoldRefusal(policy, route.candidate, route.profile);
+      if (hold) {
+        refused.push(refusal(route.profile, hold));
+        continue;
+      }
+      if (params.localGateway && route.profile.provider === LOCAL_PROVIDER) {
+        const gateway = localGatewayRefusal(params.localGateway, route.profile);
+        if (gateway) {
+          refused.push(refusal(route.profile, gateway));
+          continue;
+        }
+      }
+      // The daily quota ceiling gates every admission of a managed account,
+      // reservation or not; the selected candidate is re-gated atomically
+      // with its reservation below.
+      const gate = gateDailyAdmission({
+        policy,
+        quota,
+        profile: route.profile,
+        now,
+        ...(params.seat === undefined ? { difficulty: params.difficulty, kind: params.kind } : { seat: params.seat }),
+        crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
+        ...(params.project !== undefined ? { project: params.project } : {}),
+        reserve: false,
+        reservePercent: effectiveReservePercent,
+      });
+      if (!gate.ok) {
+        refused.push(refusal(route.profile, `${gate.code} (${gate.detail})`));
+        continue;
+      }
       open.push(route);
     }
   }
@@ -307,32 +363,74 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       });
     }
   }
-  const profiles = open.map((item) => item.profile);
-  const report: SelectionReport = profiles.length > 0
-    ? selectProfiles({
-        profiles,
-        ranks: profiles.map((_, index) => index),
-        quota,
-        settings: {
-          reservePercent: projectRule?.reservePercent ?? policy.routing.reservePercent,
-          telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
-          cooldownSeconds: policy.routing.cooldownSeconds,
-        },
-        now,
-        state,
-        home,
-        localRefusal: llamaSlotRefusal(policy.capacity, gauges),
-        ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
-      })
-    : {
-        ok: false,
-        exitCode: 3,
-        reason: refused.every((item) => item.detail.startsWith("vendor family"))
-          ? "every candidate is in an excluded vendor family"
-          : "every candidate is refused before pricing",
-        evaluations: [],
-        state,
-      };
+  const baseSettings = {
+    reservePercent: effectiveReservePercent,
+    telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+    cooldownSeconds: policy.routing.cooldownSeconds,
+  };
+  const selectionParams = {
+    quota,
+    settings: baseSettings,
+    now,
+    state,
+    home,
+    localRefusal: llamaSlotRefusal(policy.capacity, gauges),
+    ...(params.localGateway ? { localRefusalFor: (profile: EngineProfile) => localGatewayRefusal(params.localGateway as LocalGatewayVerdict, profile) } : {}),
+    ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
+  };
+  let pool = open;
+  let report: SelectionReport;
+  let reservation: LedgerReservation | undefined;
+  let gateSummary: RouterResult["dailyCeiling"];
+  for (;;) {
+    report = pool.length > 0
+      ? selectProfiles({
+          profiles: pool.map((item) => item.profile),
+          ranks: pool.map((_, index) => index),
+          ...selectionParams,
+        })
+      : {
+          ok: false,
+          exitCode: 3,
+          reason: refused.some((item) => item.detail.startsWith("daily_") || item.detail.startsWith("telemetry_") || item.detail.startsWith("quota_") || item.detail.startsWith("rolling_"))
+            ? "no candidate is admitted by the daily quota ceiling"
+            : refused.every((item) => item.detail.startsWith("vendor family"))
+              ? "every candidate is in an excluded vendor family"
+              : "every candidate is refused before pricing",
+          evaluations: [],
+          state,
+        };
+    if (!report.ok || !report.selected) break;
+    if (!params.reserve) break;
+    // Re-gate atomically with the reservation: a racing consumer may have
+    // taken the remaining budget after the pre-gate.
+    const gate: GateResult = gateDailyAdmission({
+      policy,
+      quota,
+      profile: report.selected,
+      now,
+      ...(params.seat === undefined ? { difficulty: params.difficulty, kind: params.kind } : { seat: params.seat }),
+      crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
+      ...(params.project !== undefined ? { project: params.project } : {}),
+      reserve: true,
+      reservePercent: effectiveReservePercent,
+      ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
+    });
+    if (gate.ok) {
+      reservation = gate.reservation;
+      if (gate.accountId !== undefined && gate.measured !== undefined && gate.effectiveMax !== undefined) {
+        gateSummary = { accountId: gate.accountId, measured: gate.measured, effectiveMax: gate.effectiveMax };
+      }
+      break;
+    }
+    const refusedRoute = pool.find((item) => item.profile === report.selected);
+    if (refusedRoute) {
+      refused.push(refusal(report.selected, `${gate.code} (${gate.detail})`));
+      pool = pool.filter((item) => item !== refusedRoute);
+    } else {
+      break;
+    }
+  }
   const capacity = evaluateGauges(policy, gauges);
 
   const result: RouterResult = {
@@ -342,6 +440,8 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     capacity,
     routes: routed,
     evaluations: [...refused, ...report.evaluations],
+    ...(reservation ? { reservation } : {}),
+    ...(gateSummary ? { dailyCeiling: gateSummary } : {}),
   };
   if (!report.ok || !report.selected) {
     return result;

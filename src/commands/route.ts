@@ -1,6 +1,7 @@
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireEnum, type FlagSpec } from "../args.js";
+import { cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import {
   DECISION_FIELDS,
   DESCRIPTOR_FLAGS,
@@ -20,7 +21,8 @@ import type { RouterResult } from "../router.js";
 
 const ROUTE_FLAGS: FlagSpec[] = [
   ...DESCRIPTOR_FLAGS,
-  { name: "--task", value: "text|file|-", description: "Task text for the Jev shadow hook only; never affects the routing decision" },
+  { name: "--task", value: "text|file|-", description: "Task text for the Jev shadow hook only; never affects the routing decision. With --reserve it is also recorded as the reservation's task id" },
+  { name: "--reserve", description: "Persist a daily-quota-ceiling reservation for the admitted candidate (needs an enabled ceiling and a managed account)" },
   { name: "--flags", description: `Print ${FM_SPAWN_FLAGS} for fm-spawn` },
   {
     name: "--mcp-mode",
@@ -83,11 +85,16 @@ examples:
   llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
+/** Refusal details emitted by the december gates (holds, gateway, ceiling). */
+const GATE_REFUSAL_RE = /^(daily_|telemetry_|quota_|rolling_|admission_hold|local_gateway|local_model)/;
+
 export interface RouteDeps {
   /** Injected Jev transport for the shadow hook (tests stub this; the CLI uses global fetch). */
   fetchImpl?: FetchImpl;
   /** Shadow total budget and per-attempt classify timeout in ms (test seam). */
   timeoutMs?: number;
+  /** Test seam: replaces the ledger reconcile used for reservation cleanup. */
+  reconcileImpl?: typeof reconcileReservation;
 }
 
 export async function routeCommand(args: string[], deps: RouteDeps = {}): Promise<string> {
@@ -102,6 +109,8 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
 
   const descriptor = parseDescriptor("route", parsed);
   const { target, surface, usageJson } = descriptor;
+  const reserve = booleans.has("--reserve");
+  const taskRaw = values.get("--task");
   // A seat launch starts with zero MCP servers unless told otherwise; a kind
   // route says nothing about MCP unless asked, so its output is unchanged.
   const mcpMode =
@@ -114,9 +123,12 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     ]);
   }
   // The MCP plan is part of the launch identity: it is settled, and may
-  // refuse, before the route counts as made.
+  // refuse, before the route counts as made. Cleanup on accept/saveState
+  // throws is owned solely by evaluateDescriptor (so cancellation runs once).
+  // Likewise, `route --reserve` decides `no_reservation_persisted` before
+  // committing dispatch state so a refused reservation never mutates LRU.
   let mcp: McpPlan | undefined;
-  const evaluation = evaluateDescriptor(
+  const evaluation = await evaluateDescriptor(
     {
       ...target,
       excludeFamilies: descriptor.excludeFamilies,
@@ -124,51 +136,99 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
       ...(usageJson ? { usageJson } : {}),
       ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),
+      ...(reserve ? { reserve: true, ...(taskRaw !== undefined ? { taskId: taskRaw } : {}) } : {}),
     },
     (routed) => {
       if (mcpMode && routed.decision) {
         mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
       }
     },
+    {
+      ...(deps.reconcileImpl ? { reconcileImpl: deps.reconcileImpl } : {}),
+      shouldSaveState: (routed) =>
+        !(reserve && routed.report.ok && routed.decision && routed.capacity.ok && routed.reservation === undefined),
+    },
   );
   const { result } = evaluation;
 
-  // Slice 3 shadow hook: bounded, silent, and read-only. It records the
-  // Jev-derived descriptor next to the supplied one and never changes the
-  // decision, the output, or the exit code computed below. Jev classifies a
-  // kind and difficulty, so a seat route has nothing to compare and skips it.
-  const taskRaw = values.get("--task");
-  if (target.seat === undefined) {
-    await runRouteShadow(
-      {
-        policy: evaluation.policy,
-        kind: target.kind,
-        difficulty: target.difficulty,
-        ...(surface ? { surface } : {}),
-        ...(taskRaw !== undefined ? { taskRaw } : {}),
-        ...(usageJson ? { usageJson } : {}),
-        now: evaluation.now,
-        decision: toShadowDecision(result.decision),
-      },
-      {
-        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-        ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
-      },
-    );
-  }
+  try {
+    // Slice 3 shadow hook: bounded, silent, and read-only. It records the
+    // Jev-derived descriptor next to the supplied one and never changes the
+    // decision, the output, or the exit code computed below. Jev classifies a
+    // kind and difficulty, so a seat route has nothing to compare and skips it.
+    if (target.seat === undefined) {
+      await runRouteShadow(
+        {
+          policy: evaluation.policy,
+          kind: target.kind,
+          difficulty: target.difficulty,
+          ...(surface ? { surface } : {}),
+          ...(taskRaw !== undefined ? { taskRaw } : {}),
+          ...(usageJson ? { usageJson } : {}),
+          now: evaluation.now,
+          decision: toShadowDecision(result.decision),
+        },
+        {
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
+        },
+      );
+    }
 
-  if (!result.report.ok || !result.decision) {
-    return renderRefusal(result);
-  }
+    if (!result.report.ok || !result.decision) {
+      const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      return renderRefusal(result, warning);
+    }
 
-  if (!result.capacity.ok) {
-    return renderCapacityRefusal(result);
-  }
+    if (!result.capacity.ok) {
+      const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      return renderCapacityRefusal(result, warning);
+    }
 
-  if (booleans.has("--flags")) {
-    return spawnFlags(result, mcp);
+    // --reserve promises a persisted hold: a gate that admits without
+    // reserving (unmanaged provider, inactive ceiling) does not satisfy it,
+    // so the route is refused instead of printing launch flags with no
+    // reservation id (CodeRabbit CR-J/17).
+    if (reserve && result.reservation === undefined) {
+      return renderReserveUnsatisfied(result, booleans.has("--json"));
+    }
+
+    if (booleans.has("--flags")) {
+      const flags = spawnFlags(result, mcp);
+      if (result.reservation) {
+        process.stderr.write(
+          `llm-router-axi: reservationId=${result.reservation.reservationId} reservedPercent=${result.reservation.reservedPercent}\n`,
+        );
+      }
+      return flags;
+    }
+  } catch (err) {
+    const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+    if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
+    throw err;
   }
-  const decision = mcp ? { ...result.decision, mcp } : result.decision;
+  const withReservation = result.reservation
+    ? {
+        reservationId: result.reservation.reservationId,
+        reservedPercent: result.reservation.reservedPercent,
+        ...(result.dailyCeiling ? { dailyCeiling: result.dailyCeiling } : {}),
+      }
+    : {};
+  // December gates (holds, local gateway, daily ceiling) refuse candidates
+  // before pricing; surface those refusals on a successful decision so the
+  // caller sees why the picked lane was not the first candidate.
+  const gateRefusals = result.evaluations
+    .filter((evaluation) => !evaluation.eligible && GATE_REFUSAL_RE.test(evaluation.detail ?? ""))
+    .map((evaluation) => ({
+      harness: evaluation.profile.harness,
+      provider: evaluation.profile.provider,
+      ...(evaluation.profile.model ? { model: evaluation.profile.model } : {}),
+      reason: evaluation.reason,
+    }));
+  const withRefusals = gateRefusals.length > 0 ? { refused: gateRefusals } : {};
+  const decision = mcp
+    ? { ...result.decision, mcp, ...withRefusals, ...withReservation }
+    : { ...result.decision, ...withRefusals, ...withReservation };
   if (booleans.has("--json")) {
     return JSON.stringify(decision, null, 2);
   }
@@ -201,13 +261,15 @@ function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   return [...parts, ...(mcp?.harnessFlags ?? [])].join(" ");
 }
 
-function renderRefusal(result: RouterResult): string {
+function renderRefusal(result: RouterResult, cleanupWarning?: string | null): string {
   process.exitCode = 1;
   return toon(
     {
       error: "no subscription candidate has current dispatch capacity evidence",
       code: "NO_ELIGIBLE_CANDIDATE",
       reason: result.report.reason ?? "no eligible candidate",
+      queueRequired: true,
+      ...(cleanupWarning ? { cleanupWarning } : {}),
     },
     { candidates: tabular(candidateRows(result)) },
     { capacity: result.capacity },
@@ -218,18 +280,55 @@ function renderRefusal(result: RouterResult): string {
   );
 }
 
-function renderCapacityRefusal(result: RouterResult): string {
+function renderCapacityRefusal(result: RouterResult, cleanupWarning?: string | null): string {
   process.exitCode = 1;
   return toon(
     {
       error: "route refused by machine capacity",
       code: "CAPACITY_REFUSED",
       reasons: result.capacity.reasons,
+      ...(cleanupWarning ? { cleanupWarning } : {}),
     },
     { capacity: result.capacity },
     helpBlock([
       "Wait for the fleet to drain, then route again",
       "Run `usage-axi machine` for the live measurement",
+    ]),
+  );
+}
+
+/**
+ * `--reserve` was requested but the gate admitted without persisting a hold
+ * (unmanaged provider, inactive ceiling): nothing to reconcile, so the route
+ * fails like `reserve` does instead of promising a reservation it never
+ * wrote (CodeRabbit CR-J/17). A plain route without `--reserve` is unaffected.
+ */
+function renderReserveUnsatisfied(result: RouterResult, json: boolean): string {
+  process.exitCode = 1;
+  const payload = {
+    error: "route --reserve did not persist a reservation",
+    code: "no_reservation_persisted",
+    reason:
+      "the admitted candidate is outside the daily ceiling's managed scope (ceiling inactive or account unmanaged); --reserve needs an enabled ceiling and a managed account",
+  };
+  if (json) {
+    return JSON.stringify(
+      {
+        ...payload,
+        candidates: candidateRows(result),
+        capacity: result.capacity,
+      },
+      null,
+      2,
+    );
+  }
+  return toon(
+    payload,
+    { candidates: tabular(candidateRows(result)) },
+    { capacity: result.capacity },
+    helpBlock([
+      "Route without --reserve, or enable the daily ceiling for a managed account",
+      "Run `llm-router-axi explain ...` for the per-candidate reasons",
     ]),
   );
 }
