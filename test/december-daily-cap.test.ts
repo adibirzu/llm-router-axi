@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   admissionHoldRefusal,
+  applyAfterExpiry,
   dayKeyFor,
   dayStartUtc,
   loadLedger,
@@ -99,6 +100,23 @@ function cappedRow(usedPct: number, window: Json = {}, row: Json = {}): Json {
       },
     ],
     ...row,
+  };
+}
+
+/** A fresh local-provider row whose fixed weekly window burned usedPct today. */
+function localRow(usedPct: number): Json {
+  return {
+    provider: "local",
+    state: { status: "fresh", stale: false },
+    windows: [
+      {
+        id: "weekly",
+        windowSeconds: 604800,
+        resetsAt: "2026-12-21T00:00:00Z",
+        percentUsed: usedPct,
+        percentRemaining: 100 - usedPct,
+      },
+    ],
   };
 }
 
@@ -1458,6 +1476,112 @@ describe("route --reserve leak prevention (P1-3)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// B-1 (P1). admitLaunch reservation leak prevention (reserve command)
+// ---------------------------------------------------------------------------
+
+describe("admitLaunch reservation leak prevention (B-1)", () => {
+  /** Reservations that still hold budget in the persisted ledger. */
+  function holdingReservations(): Array<{ status: string }> {
+    const ledger = loadLedger();
+    return Object.values(ledger.reservations).filter(
+      (reservation) => reservation.status === "active" || reservation.status === "reconcile_pending",
+    );
+  }
+
+  async function activeReservationCount(path: string): Promise<number> {
+    const status = await run(["daily-status", "--usage-json", path, "--now", String(NOW), "--json"]);
+    const report = JSON.parse(status.output) as Json;
+    const account = (report["accounts"] as Array<Json>)[0] as Json;
+    return account["activeReservations"] as number;
+  }
+
+  it("cancels the persisted reservation when the local gateway refuses after the gate", async () => {
+    const policy = basePolicy([LOCAL_CAND]);
+    // overrideChain resolves through candidateGroups: name the local candidate
+    // so the reserve override finds it.
+    (policy.candidateGroups as Json)["local-gate"] = [LOCAL_CAND];
+    withCeiling(policy, { ...CEILING, accounts: { "local-main": { provider: "local" } } });
+    // Port 1 on loopback: nothing listens there, so the health probe refuses.
+    policy.localGateway = { healthUrl: "http://127.0.0.1:1/health", timeoutMs: 500 };
+    writePolicy(policy);
+    const path = fixture([localRow(3)]);
+
+    const result = await run([
+      "reserve", "--harness", "opencode", "--model", "vllm/local-glm53",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(String(receipt["reason"])).toContain("local_gateway_unavailable");
+
+    // The gate persisted exactly one reservation; the post-gate refusal
+    // must cancel it instead of leaking the hold.
+    const ledger = loadLedger();
+    expect(Object.values(ledger.reservations)).toHaveLength(1);
+    expect(Object.values(ledger.reservations)[0]?.status).toBe("cancelled");
+    expect(holdingReservations()).toHaveLength(0);
+    expect(await activeReservationCount(path)).toBe(0);
+  });
+
+  it("cancels the persisted reservation when machine capacity refuses after the gate", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    const path = sandbox.writeJson("usage-overloaded.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3)],
+      machine: { ...HEALTHY_MACHINE, agents: 99 },
+    });
+
+    const result = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(String(receipt["reason"])).toContain("agent ceiling");
+
+    const ledger = loadLedger();
+    expect(Object.values(ledger.reservations)).toHaveLength(1);
+    expect(Object.values(ledger.reservations)[0]?.status).toBe("cancelled");
+    expect(holdingReservations()).toHaveLength(0);
+    expect(await activeReservationCount(path)).toBe(0);
+  });
+
+  it("cancels the persisted reservation when the selector refuses after the gate", async () => {
+    const policy = basePolicy([LOCAL_CAND]);
+    (policy.candidateGroups as Json)["local-slots"] = [LOCAL_CAND];
+    withCeiling(policy, { ...CEILING, accounts: { "local-main": { provider: "local" } } });
+    writePolicy(policy);
+    // The llama slots are full: the spawn capacity gate ignores the slot pool,
+    // but the selector's local-slot check refuses the candidate after the gate
+    // reserved.
+    const path = sandbox.writeJson("usage-slots-full.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [localRow(3)],
+      machine: { ...HEALTHY_MACHINE, llamaSlotFree: false },
+    });
+
+    const result = await run([
+      "reserve", "--harness", "opencode", "--model", "vllm/local-glm53",
+      "--usage-json", path, "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(String(receipt["reason"])).toContain("llama slots are full");
+
+    const ledger = loadLedger();
+    expect(Object.values(ledger.reservations)).toHaveLength(1);
+    expect(Object.values(ledger.reservations)[0]?.status).toBe("cancelled");
+    expect(holdingReservations()).toHaveLength(0);
+    expect(await activeReservationCount(path)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // P2-4 / P2-7. Reservation TTL expiry & local gateway hardening
 // ---------------------------------------------------------------------------
 
@@ -1750,6 +1874,54 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
       expect(JSON.parse(ok.output)["allowed"]).toBe(true);
       expect(log).toHaveLength(1);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B-2 (P3). applyAfterExpiry never fires before effectiveFrom or when disabled
+// ---------------------------------------------------------------------------
+
+describe("applyAfterExpiry edge gating (B-2)", () => {
+  /** 2026-11-30 12:00 EET — before effectiveFrom, the cap has not started. */
+  const BEFORE = Math.floor(Date.parse("2026-11-30T10:00:00Z") / 1000);
+  /** 2026-12-15 12:00 EET — inside the effective window. */
+  const INSIDE = Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000);
+  /** 2027-01-01 12:00 EET — after effectiveThrough. */
+  const AFTER = Math.floor(Date.parse("2027-01-01T10:00:00Z") / 1000);
+
+  function expiryPolicy(overrides: Json): Policy {
+    const policy = cloneDefault();
+    policy.routing.reservePercent = 20;
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveFrom: "2026-12-01",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "revert-policy",
+      afterExpiry: { routing: { reservePercent: 42 } },
+      accounts: { "claude-primary": { provider: "claude" } },
+      ...overrides,
+    } as Policy["dailyQuotaCeiling"];
+    return policy;
+  }
+
+  it("preserves the base policy before effectiveFrom and inside the window", () => {
+    const policy = expiryPolicy({});
+    // The revert applies only once dayKey > effectiveThrough, never before the
+    // cap has ever been enforced.
+    expect(applyAfterExpiry(policy, BEFORE).routing.reservePercent).toBe(20);
+    expect(applyAfterExpiry(policy, INSIDE).routing.reservePercent).toBe(20);
+    expect(applyAfterExpiry(policy, AFTER).routing.reservePercent).toBe(42);
+  });
+
+  it("preserves the base policy when the ceiling is disabled", () => {
+    const policy = expiryPolicy({ enabled: false });
+    expect(applyAfterExpiry(policy, BEFORE).routing.reservePercent).toBe(20);
+    expect(applyAfterExpiry(policy, INSIDE).routing.reservePercent).toBe(20);
+    expect(applyAfterExpiry(policy, AFTER).routing.reservePercent).toBe(20);
   });
 });
 
