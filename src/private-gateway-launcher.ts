@@ -511,24 +511,29 @@ function isExecutableRegularFile(candidate: string): boolean {
   }
 }
 
-function resolveExecutablePath(
+function resolveExecutableCandidates(
   bin: string,
   cwd: string,
   pathEnv: string | null | undefined,
-): string | null {
-  if (bin.length === 0) return null;
+): string[] {
+  if (bin.length === 0) return [];
   if (bin.includes("/") || bin.includes("\\")) {
     const candidate = resolve(cwd, bin);
-    return isExecutableRegularFile(candidate) ? candidate : null;
+    return isExecutableRegularFile(candidate) ? [candidate] : [];
   }
-  if (pathEnv === null) return null;
+  if (pathEnv === null) return [];
   const searchPath = pathEnv === undefined ? DARWIN_DEFAULT_PATH : pathEnv;
+  const candidates: string[] = [];
+  const seen = new Set<string>();
   for (const dirEntry of searchPath.split(delimiter)) {
     const searchDir = dirEntry.length === 0 ? cwd : dirEntry;
     const candidate = resolve(cwd, searchDir, bin);
-    if (isExecutableRegularFile(candidate)) return candidate;
+    if (!seen.has(candidate) && isExecutableRegularFile(candidate)) {
+      seen.add(candidate);
+      candidates.push(candidate);
+    }
   }
-  return null;
+  return candidates;
 }
 
 function splitEnvString(raw: string, initialEnv: ReadonlyMap<string, string>): string[] | null {
@@ -670,7 +675,7 @@ function splitEnvString(raw: string, initialEnv: ReadonlyMap<string, string>): s
 function parseEnvTarget(
   args: string[],
   initialEnv: ReadonlyMap<string, string>,
-): { target: string; searchPath: string | null | undefined; childEnv: Map<string, string> } | null {
+): { target: string; searchPath: string | null | undefined; usesAltPath: boolean; childEnv: Map<string, string> } | null {
   const effectiveEnv = new Map<string, string>(initialEnv);
   let altPath: string | undefined;
   let endOfOptions = false;
@@ -766,11 +771,37 @@ function parseEnvTarget(
       searchPath: altPath !== undefined
         ? (altPath.length === 0 ? null : altPath)
         : effectiveEnv.get("PATH"),
+      usesAltPath: altPath !== undefined,
       childEnv: effectiveEnv,
     };
   }
 
   return null;
+}
+
+type HeaderValidationOutcome = "valid" | "fallback" | "stop";
+
+function resolveAndValidateExecutable(
+  bin: string,
+  cwd: string,
+  pathEnv: string | null | undefined,
+  env: ReadonlyMap<string, string>,
+  visited: Set<string>,
+  depth: number,
+  stopOnFirstCandidate: boolean,
+): boolean {
+  const candidates = resolveExecutableCandidates(bin, cwd, pathEnv);
+  if (candidates.length === 0) return false;
+  if (stopOnFirstCandidate) {
+    const first = candidates[0];
+    return first !== undefined && validateExecutableHeader(first, cwd, env, visited, depth) === "valid";
+  }
+  for (const candidate of candidates) {
+    const outcome = validateExecutableHeader(candidate, cwd, env, visited, depth);
+    if (outcome === "valid") return true;
+    if (outcome === "stop") return false;
+  }
+  return false;
 }
 
 function validateExecutableHeader(
@@ -779,15 +810,15 @@ function validateExecutableHeader(
   env: ReadonlyMap<string, string>,
   visited: Set<string>,
   depth: number,
-): boolean {
-  if (depth > MAX_SHEBANG_DEPTH) return false;
+): HeaderValidationOutcome {
+  if (depth > MAX_SHEBANG_DEPTH) return "stop";
   let canonical: string;
   try {
     canonical = realpathSync(execPath);
   } catch {
-    return false;
+    return "fallback";
   }
-  if (visited.has(canonical)) return false;
+  if (visited.has(canonical)) return "stop";
 
   let fd: number | undefined;
   let headBuf: Buffer;
@@ -797,7 +828,7 @@ function validateExecutableHeader(
     headBuf = Buffer.alloc(SHEBANG_HEADER_BYTES);
     bytesRead = readSync(fd, headBuf, 0, headBuf.length, 0);
   } catch {
-    return false;
+    return "fallback";
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -805,37 +836,45 @@ function validateExecutableHeader(
   }
 
   if (bytesRead < 2 || headBuf[0] !== 0x23 || headBuf[1] !== 0x21) {
-    return true;
+    return "valid";
   }
 
   const head = headBuf.subarray(0, bytesRead).toString("utf8");
   const nlIdx = head.indexOf("\n");
   const rawFirstLine = nlIdx === -1 ? head.slice(2) : head.slice(2, nlIdx);
-  if (rawFirstLine.includes("\0")) return false;
+  if (rawFirstLine.includes("\0")) return "stop";
 
   const tokens = rawFirstLine.split(/[ \t]+/).filter((token) => token.length > 0);
   const interp = tokens[0];
-  if (!interp) return false;
+  if (!interp) return "stop";
 
   const interpPath = resolve(cwd, interp);
-  if (!isExecutableRegularFile(interpPath)) return false;
+  if (!isExecutableRegularFile(interpPath)) return "fallback";
 
   const nextVisited = new Set(visited);
   nextVisited.add(canonical);
 
-  if (!validateExecutableHeader(interpPath, cwd, env, nextVisited, depth + 1)) {
-    return false;
+  if (validateExecutableHeader(interpPath, cwd, env, nextVisited, depth + 1) !== "valid") {
+    return "stop";
   }
 
   if (basename(interpPath) === "env") {
     const envTarget = parseEnvTarget(tokens.slice(1), env);
-    if (!envTarget) return false;
-    const resolvedTarget = resolveExecutablePath(envTarget.target, cwd, envTarget.searchPath);
-    if (!resolvedTarget) return false;
-    return validateExecutableHeader(resolvedTarget, cwd, envTarget.childEnv, nextVisited, depth + 1);
+    if (!envTarget) return "stop";
+    return resolveAndValidateExecutable(
+      envTarget.target,
+      cwd,
+      envTarget.searchPath,
+      envTarget.childEnv,
+      nextVisited,
+      depth + 1,
+      envTarget.usesAltPath,
+    )
+      ? "valid"
+      : "stop";
   }
 
-  return true;
+  return "valid";
 }
 
 function isResolvableExecutable(
@@ -847,9 +886,15 @@ function isResolvableExecutable(
   for (const [key, value] of Object.entries(env)) {
     if (typeof value === "string") envMap.set(key, value);
   }
-  const execPath = resolveExecutablePath(bin, cwd, envMap.get("PATH"));
-  if (!execPath) return false;
-  return validateExecutableHeader(execPath, cwd, envMap, new Set<string>(), 0);
+  return resolveAndValidateExecutable(
+    bin,
+    cwd,
+    envMap.get("PATH"),
+    envMap,
+    new Set<string>(),
+    0,
+    false,
+  );
 }
 
 /**
