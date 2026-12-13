@@ -511,16 +511,21 @@ function isExecutableRegularFile(candidate: string): boolean {
   }
 }
 
-function resolveExecutablePath(bin: string, cwd: string, pathEnv: string | undefined): string | null {
+function resolveExecutablePath(
+  bin: string,
+  cwd: string,
+  pathEnv: string | null | undefined,
+): string | null {
   if (bin.length === 0) return null;
   if (bin.includes("/") || bin.includes("\\")) {
     const candidate = resolve(cwd, bin);
     return isExecutableRegularFile(candidate) ? candidate : null;
   }
+  if (pathEnv === null) return null;
   const searchPath = pathEnv === undefined ? DARWIN_DEFAULT_PATH : pathEnv;
   for (const dirEntry of searchPath.split(delimiter)) {
-    if (dirEntry.length === 0) continue;
-    const candidate = resolve(cwd, dirEntry, bin);
+    const searchDir = dirEntry.length === 0 ? cwd : dirEntry;
+    const candidate = resolve(cwd, searchDir, bin);
     if (isExecutableRegularFile(candidate)) return candidate;
   }
   return null;
@@ -665,7 +670,7 @@ function splitEnvString(raw: string, initialEnv: ReadonlyMap<string, string>): s
 function parseEnvTarget(
   args: string[],
   initialEnv: ReadonlyMap<string, string>,
-): { target: string; searchPath: string | undefined; childEnv: Map<string, string> } | null {
+): { target: string; searchPath: string | null | undefined; childEnv: Map<string, string> } | null {
   const effectiveEnv = new Map<string, string>(initialEnv);
   let altPath: string | undefined;
   let endOfOptions = false;
@@ -758,7 +763,9 @@ function parseEnvTarget(
 
     return {
       target: token,
-      searchPath: altPath !== undefined ? altPath : effectiveEnv.get("PATH"),
+      searchPath: altPath !== undefined
+        ? (altPath.length === 0 ? null : altPath)
+        : effectiveEnv.get("PATH"),
       childEnv: effectiveEnv,
     };
   }
