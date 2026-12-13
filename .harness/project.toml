@@ -1,0 +1,14 @@
+# .harness/project.toml: harness-library consumption contract v1.
+# See docs/CONSUMING.md in harness-library. Owned by adibirzu/llm-router-axi.
+
+contract = "v1"
+project = "llm-router-axi"
+repo = "adibirzu/llm-router-axi"
+base_branch = "main"
+harness_pin = "b2b2a01af8f201da584a97bb985f67b3362b58bf"
+suite_command = "npm run typecheck && npm test"
+lint_command = "npm run lint"
+forbidden_paths = ['^\.env\.local$']
+forbidden_ids_extra = []
+lessons_project_key = "llm-router-axi"
+owners = ["adibirzu"]

@@ -42,6 +42,8 @@ export function validatePolicy(value: unknown): PolicyValidation {
     issues.push(...checkCandidateIdentities(value as Policy));
     issues.push(...checkPrivateGateways(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
+    issues.push(...checkDailyCeiling(value as Policy));
+    issues.push(...checkAdmissionHolds(value as Policy));
   }
 
   if (issues.length > 0) {
@@ -126,9 +128,13 @@ function checkFallbacks(
 type ChainEntry = string | Candidate;
 
 /**
- * Visit every entry of every candidate chain in the policy (kind lanes, seats
- * and their tiers, project rules) with its JSON pointer. A string entry is a
- * group reference; an object entry is an inline candidate.
+ * Visit every entry of every candidate chain in the policy (kind lanes, seats,
+ * project rules, and the project overrides an expiry reverts to) with its JSON
+ * pointer. A string entry is a group reference; an object entry is an inline
+ * candidate. Expiry overrides are walked too (CodeRabbit CR-I/12, CR-I/13):
+ * after `effectiveThrough` they become the project rule, so a dangling group
+ * or an unrestricted inline candidate there would activate exactly like a base
+ * one.
  */
 function forEachChainEntry(
   policy: Policy,
@@ -153,6 +159,12 @@ function forEachChainEntry(
       visit(project.candidateGroup, `/projects/${slug}/candidateGroup`);
     }
     walk(project.candidates, `/projects/${slug}/candidates`);
+  }
+  for (const [slug, override] of Object.entries(policy.dailyQuotaCeiling?.afterExpiry?.projects ?? {})) {
+    if (override.candidateGroup !== undefined) {
+      visit(override.candidateGroup, `/dailyQuotaCeiling/afterExpiry/projects/${slug}/candidateGroup`);
+    }
+    walk(override.candidates, `/dailyQuotaCeiling/afterExpiry/projects/${slug}/candidates`);
   }
 }
 
@@ -266,6 +278,100 @@ function checkProjectFences(policy: Policy): PolicyIssue[] {
       issues.push({
         path: `/projects/${slug}/excludeHarnesses`,
         message: "excludes every candidate of the project's own chain",
+      });
+    }
+  }
+  return issues;
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A `YYYY-MM-DD` string that names a real calendar day, not just its shape. */
+function isRealDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return false;
+  return new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+function checkDailyCeiling(policy: Policy): PolicyIssue[] {
+  const ceiling = policy.dailyQuotaCeiling;
+  if (!ceiling) return [];
+  const issues: PolicyIssue[] = [];
+  try {
+    // RangeError on an unknown IANA timezone.
+    new Intl.DateTimeFormat("en-GB", { timeZone: ceiling.timezone });
+  } catch {
+    issues.push({
+      path: "/dailyQuotaCeiling/timezone",
+      message: `is not a valid IANA timezone: ${ceiling.timezone}`,
+    });
+  }
+  if (!isRealDate(ceiling.effectiveThrough)) {
+    issues.push({
+      path: "/dailyQuotaCeiling/effectiveThrough",
+      message: `is not a real calendar date (YYYY-MM-DD): ${ceiling.effectiveThrough}`,
+    });
+  }
+  if (ceiling.effectiveFrom !== undefined) {
+    if (!isRealDate(ceiling.effectiveFrom)) {
+      issues.push({
+        path: "/dailyQuotaCeiling/effectiveFrom",
+        message: `is not a real calendar date (YYYY-MM-DD): ${ceiling.effectiveFrom}`,
+      });
+    } else if (isRealDate(ceiling.effectiveThrough) && ceiling.effectiveFrom > ceiling.effectiveThrough) {
+      issues.push({
+        path: "/dailyQuotaCeiling/effectiveFrom",
+        message: "is after effectiveThrough; the ceiling would never be enforced",
+      });
+    }
+  }
+  if (ceiling.onExpiry === "revert-policy" && !ceiling.afterExpiry) {
+    issues.push({
+      path: "/dailyQuotaCeiling/onExpiry",
+      message: "revert-policy requires afterExpiry overrides to revert to",
+    });
+  }
+  const seenIdentities = new Map<string, string>();
+  for (const [id, account] of Object.entries(ceiling.accounts ?? {})) {
+    for (const name of [account.provider, ...(account.aliases ?? [])]) {
+      const existing = seenIdentities.get(name);
+      if (existing !== undefined) {
+        issues.push({
+          path: `/dailyQuotaCeiling/accounts/${id}`,
+          message: `telemetry identity "${name}" is already claimed by account ${existing}`,
+        });
+      } else {
+        seenIdentities.set(name, id);
+      }
+    }
+  }
+  return issues;
+}
+
+function checkAdmissionHolds(policy: Policy): PolicyIssue[] {
+  const holds = policy.admissionHolds?.holds;
+  if (!holds) return [];
+  const issues: PolicyIssue[] = [];
+  const accountIds = new Set(Object.keys(policy.dailyQuotaCeiling?.accounts ?? {}));
+  for (const [id, hold] of Object.entries(holds)) {
+    if (!hold || typeof hold !== "object") continue;
+    if (!hold.noAutoExpiry) {
+      issues.push({
+        path: `/admissionHolds/holds/${id}/noAutoExpiry`,
+        message: "must be true: manual holds never auto-expire",
+      });
+    }
+    // An account-targeted hold compares its target against a configured
+    // account id, so a typo would silently never match. Validate the
+    // reference against the policy's own account keys — even when the ceiling
+    // is disabled, since holds stay effective while the cap is off
+    // (CodeRabbit CR-I/14).
+    const targetAccountId = hold.target?.accountId;
+    if (targetAccountId !== undefined && !accountIds.has(targetAccountId)) {
+      issues.push({
+        path: `/admissionHolds/holds/${id}/target/accountId`,
+        message: `references unknown account "${targetAccountId}" (declare it under dailyQuotaCeiling.accounts)`,
       });
     }
   }

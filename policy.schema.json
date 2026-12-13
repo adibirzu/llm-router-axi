@@ -341,6 +341,157 @@
       },
       "description": "Optional private gateways, keyed by name. Candidates reference one by name via `privateGateway`."
     },
+    "admissionHolds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "holds"
+      ],
+      "properties": {
+        "holds": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/admissionHold"
+          }
+        }
+      },
+      "description": "Manual non-expiring admission holds keyed by rule id. A hold refuses every candidate matching all set target fields until it is set inactive or removed; noAutoExpiry must be true, so holds never lapse on a day rollover or on the dailyQuotaCeiling effectiveThrough boundary."
+    },
+    "dailyQuotaCeiling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "timezone",
+        "effectiveThrough",
+        "maxDailyPercent",
+        "reservationDefaults",
+        "reservationTtlSeconds",
+        "accounts"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "description": "IANA timezone the calendar day (and its DST-safe midnight) is computed in."
+        },
+        "effectiveFrom": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Inclusive YYYY-MM-DD first enforced day."
+        },
+        "effectiveThrough": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Inclusive YYYY-MM-DD last enforced day."
+        },
+        "maxDailyPercent": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "description": "Share of the subscription cycle burnable per calendar day (15 = 15%)."
+        },
+        "reservationDefaults": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "default"
+          ],
+          "properties": {
+            "easy": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "medium": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "hard": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "review": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "crossCheck": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          "description": "Conservative reservation percentage points held back per admission, by difficulty and review/cross-check role."
+        },
+        "reservationTtlSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How long a reservation holds budget before it must be reconciled. Expired TTL never silently zeroes an unreconciled hold."
+        },
+        "onExpiry": {
+          "enum": [
+            "disable-cap",
+            "revert-policy"
+          ],
+          "description": "What happens on the first day after effectiveThrough: the cap is disabled, or the afterExpiry policy overrides are applied."
+        },
+        "afterExpiry": {
+          "$ref": "#/definitions/policyOverrides"
+        },
+        "accounts": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "enum": [
+                "__proto__",
+                "constructor",
+                "prototype"
+              ]
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/dailyAccount"
+          },
+          "description": "Canonical subscription accounts the ceiling is enforced on, keyed by account id."
+        }
+      },
+      "description": "Subscription daily quota ceiling: at most maxDailyPercent percent of the cycle per calendar day in timezone, aggregated across all telemetry aliases of each account, with concurrent-admission reservations and reconciliation."
+    },
+    "localGateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "healthUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modelsUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        }
+      },
+      "description": "Health and model verification for provider local candidates. healthUrl must answer 2xx and modelsUrl (OpenAI /v1/models shape) must list the candidate's model id, else the candidate is refused (local_gateway_unavailable / local_model_unavailable). LLM_ROUTER_LOCAL_HEALTH_URL and LLM_ROUTER_LOCAL_MODELS_URL override; set them to 'off' to skip."
+    },
     "modelFallback": {
       "type": "object",
       "propertyNames": {
@@ -506,6 +657,156 @@
         ]
       },
       "description": "Ordered fallback chain; each entry is a candidateGroups key or an inline candidate."
+    },
+    "admissionHold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "target",
+        "reason",
+        "noAutoExpiry"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "harness": {
+              "$ref": "#/definitions/harness"
+            },
+            "accountId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "provider": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pool": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "noAutoExpiry": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "dailyAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "pools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "maxDailyPercent": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100
+        },
+        "allowedProjects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "excludeProjects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "allowRollingOnly": {
+          "type": "boolean",
+          "description": "Explicit opt-in to rolling-only telemetry. Absent or false fails closed when the account exposes no fixed-reset cycle window."
+        },
+        "allowUnbounded": {
+          "type": "boolean",
+          "description": "Explicit opt-in to unlimited / metered-on-demand telemetry."
+        }
+      }
+    },
+    "routingOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "reservePercent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99
+        },
+        "cooldownSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "telemetryMaxAgeSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "maxFallbacks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "allowXhighInLoops": {
+          "type": "boolean"
+        }
+      }
+    },
+    "policyOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "routing": {
+          "$ref": "#/definitions/routingOverrides"
+        },
+        "projects": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/projectRouting"
+          }
+        }
+      },
+      "description": "Partial policy sections applied once the ceiling expires under revert-policy."
     },
     "projectRouting": {
       "type": "object",

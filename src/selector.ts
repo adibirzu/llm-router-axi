@@ -43,11 +43,18 @@ export interface EngineSettings {
   cooldownSeconds: number;
 }
 
-interface QuotaWindow {
+export interface QuotaWindow {
   id?: string;
   percentRemaining?: number;
-  percentUsed?: number;
   resetsAt?: string | null;
+  /**
+   * Additive fields the daily quota ceiling reads (quota-axi): the used
+   * percentage when telemetry reports it directly, and the window length in
+   * seconds, which distinguishes a fixed-reset cycle window (>= 86400) from a
+   * rolling one (<= 21600).
+   */
+  percentUsed?: number;
+  windowSeconds?: number;
 }
 
 interface EffectiveAvailability {
@@ -76,8 +83,14 @@ export interface QuotaProvider {
   windows?: QuotaWindow[];
   pools?: UsagePool[];
   state?: { status?: string; stale?: boolean; error?: string };
-  /** Real usage-axi provider field: a numeric remaining balance is quota data. */
-  credits?: { remaining?: number };
+  /**
+   * Real usage-axi provider field: a numeric remaining balance is quota data.
+   * The additive `unlimited` flag is unbounded-usage evidence the daily
+   * ceiling refuses unless the account opts in.
+   */
+  credits?: { remaining?: number; unlimited?: boolean };
+  extraUsage?: { unlimited?: boolean };
+  onDemand?: { used?: number; unlimited?: boolean };
   quotaSemantics?: { status?: string; effectiveAvailability?: EffectiveAvailability[] };
 }
 
@@ -246,6 +259,28 @@ interface ProviderReadiness {
   cooldownEvidence?: boolean;
 }
 
+/**
+ * The telemetry row for a provider: the exact row when present, else the most
+ * conservative account-scoped row (`provider@account`, as quota-axi reports
+ * per-account rows). The fallback only engages when no exact row exists, so
+ * existing single-row telemetry is unchanged.
+ */
+function providerRow(quota: QuotaRead, providerName: string): QuotaProvider | undefined {
+  if (!quota.available) return undefined;
+  const exact = quota.data.providers.find((item) => item?.provider === providerName);
+  if (exact) return exact;
+  const prefix = `${providerName}@`;
+  const scoped = quota.data.providers.filter((item) => item?.provider?.startsWith(prefix) === true);
+  if (scoped.length === 0) return undefined;
+  const minRemaining = (row: QuotaProvider): number => {
+    const values = (row.windows ?? [])
+      .map((window) => window?.percentRemaining)
+      .filter((value): value is number => typeof value === "number");
+    return values.length > 0 ? Math.min(...values) : Number.POSITIVE_INFINITY;
+  };
+  return scoped.reduce((worst, row) => (minRemaining(row) < minRemaining(worst) ? row : worst));
+}
+
 function providerReadiness(
   providerName: string,
   quota: QuotaRead,
@@ -260,7 +295,7 @@ function providerReadiness(
   if (age < -60 || age > settings.telemetryMaxAgeSeconds) {
     return { ok: false, reason: "quota telemetry stale or undated" };
   }
-  const provider = quota.data.providers.find((item) => item?.provider === providerName);
+  const provider = providerRow(quota, providerName);
   if (!provider) return { ok: false, reason: "provider telemetry unavailable" };
   if (provider.state?.status !== "fresh" || provider.state?.stale === true) {
     const evidence = `${provider.state?.status ?? ""} ${provider.state?.error ?? ""}`;
@@ -609,6 +644,12 @@ export function selectProfiles(params: {
    * every profile.
    */
   unknownQuota?: Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>;
+  /**
+   * Per-profile local refusal (the local gateway health/model probe), taking
+   * precedence over `localRefusal` when it returns a string. The probes are
+   * awaited before this engine runs; the closure is a sync lookup.
+   */
+  localRefusalFor?: (profile: EngineProfile) => string | null;
 }): SelectionReport {
   const { profiles, quota, settings, now, home } = params;
   const state = structuredCloneState(params.state);
@@ -646,12 +687,14 @@ export function selectProfiles(params: {
       continue;
     }
     if (provider === LOCAL_PROVIDER) {
-      const eligibleLocal: EngineProfile[] = [];
+      const slotRefusal = params.localRefusal ?? null;
+      const gatewayRefusal = params.localRefusalFor ?? (() => null);
+      const eligibleLocalProfiles: EngineProfile[] = [];
       for (const profile of providerProfiles) {
         const privateGateway = profile.privateGateway;
         const refusal = privateGateway
           ? (params.privateGatewayRefusalFor?.(profile) ?? null)
-          : (params.localRefusal ?? null);
+          : (slotRefusal ?? gatewayRefusal(profile) ?? null);
         const detail = privateGateway
           ? (refusal ?? "private gateway ready")
           : (refusal ?? "unmetered local provider");
@@ -664,10 +707,13 @@ export function selectProfiles(params: {
           detail,
           spendPriority: null,
         });
-        if (refusal === null) eligibleLocal.push(profile);
+        if (refusal === null) eligibleLocalProfiles.push(profile);
       }
-      if (eligibleLocal.length > 0) {
-        eligibleProviders.push({ provider, profiles: eligibleLocal, telemetry: { provider } });
+      // The group carries the eligible local models even when a sibling is
+      // refused (e.g. the gateway lists one model but not the other); a
+      // private-gateway profile is independent of shared local llama slots.
+      if (eligibleLocalProfiles.length > 0) {
+        eligibleProviders.push({ provider, profiles: eligibleLocalProfiles, telemetry: { provider } });
       }
       continue;
     }

@@ -4,11 +4,18 @@ import { dirname, join } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { evaluateGauges, localSlotRefusal, mergeGauges } from "../capacity.js";
+import { capacityVerdict, localSlotRefusal, mergeGauges } from "../capacity.js";
+import {
+  applyAfterExpiry,
+  candidateHoldRefusal,
+  gateDailyAdmission,
+  type LedgerReservation,
+} from "../daily-ceiling.js";
+import { localGatewayRefusal, prepareLocalGateway } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
 import { preparePrivateGateways } from "../private-gateway.js";
-import type { Candidate, Policy } from "../policy/types.js";
+import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
 import { selectProfiles, type CandidateEvaluation, type EngineProfile } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
@@ -17,6 +24,9 @@ import { candidatePoolName, candidateToProfile, loadUsage } from "../usage.js";
 const CHECK_FLAGS: FlagSpec[] = [
   { name: "--harness", value: "name", description: "Explicit harness override to validate" },
   { name: "--model", value: "id", description: "Explicit model override to validate" },
+  { name: "--project", value: "name", description: "Project policy slug; its harness fences apply to the override" },
+  { name: "--reserve", description: "Persist a daily-quota-ceiling reservation when the override is admitted" },
+  { name: "--task", value: "id", description: "Task id recorded on the reservation" },
   { name: "--usage-json", value: "path", description: "Usage telemetry fixture instead of usage-axi" },
   { name: "--now", value: "epoch", description: "Fix the current epoch second (test seam)" },
   { name: "--force-override", description: "Allow a refused override and append an audit record" },
@@ -24,20 +34,25 @@ const CHECK_FLAGS: FlagSpec[] = [
 ];
 
 export const CHECK_HELP = `usage: llm-router-axi check --harness <name> --model <id> [flags]
-description: Gate an explicit launch override on live quota, cooldown, runtime health, and machine capacity.
+description: Gate an explicit launch override on live quota, cooldown, runtime health, machine capacity, manual admission holds, the project's harness fences, and the daily quota ceiling.
   A refusal carries the selector's exact reason and the next eligible candidate
   from the matching policy candidate group. A candidate that opts into the
   unknown-quota lane is gated under the same rules as \`route\`. --force-override
-  allows the launch and appends a credential-free audit record.
+  allows the launch and appends a credential-free audit record (and cannot be
+  combined with --reserve).
 inputs:
   --harness <name>            explicit harness override
   --model <id>                explicit model override
+  --project <name>            apply the project's excludeHarnesses fence
+  --reserve                   persist a daily-ceiling reservation when admitted
+  --task <id>                 task id recorded on the reservation
   --usage-json <path>         usage telemetry fixture instead of usage-axi
   --now <epoch>               fix the current epoch second (test seam)
   --force-override            allow a refused override and log it
   --json                      emit the same result as JSON
 outputs:
   TOON gate: allowed, forced, requested, reason, next
+  with --reserve: reservationId and reservedPercent once admitted
 exit:
   0  override allowed (healthy or forced)
   1  override refused
@@ -47,6 +62,7 @@ ${CHECK_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : "
 examples:
   llm-router-axi check --harness codex --model gpt-5.6
   llm-router-axi check --harness opencode --model opencode-go/qwen3.8-flash --json
+  llm-router-axi check --harness claude --model claude-opus-5-5 --reserve --task t-42
   llm-router-axi check --harness cursor --model auto --force-override
 `;
 
@@ -64,6 +80,8 @@ interface CheckPayload {
   requested: LaunchCandidate;
   reason: string;
   next: LaunchCandidate | null;
+  reservationId?: string;
+  reservedPercent?: number;
 }
 
 export async function checkCommand(args: string[]): Promise<string> {
@@ -71,6 +89,14 @@ export async function checkCommand(args: string[]): Promise<string> {
   const { values, booleans } = parseArgs("check", args, CHECK_FLAGS);
   const harness = requireNonEmpty(values.get("--harness"), "--harness");
   const model = requireNonEmpty(values.get("--model"), "--model");
+  const project = values.get("--project");
+  const reserve = booleans.has("--reserve");
+  const taskId = values.get("--task");
+  if (reserve && booleans.has("--force-override")) {
+    throw new AxiError("--reserve cannot be combined with --force-override", "VALIDATION_ERROR", [
+      "A forced bypass must not silently consume reserved daily budget",
+    ]);
+  }
   const now = requireInteger(values.get("--now"), "--now") ?? Math.floor(Date.now() / 1000);
   const missing = [harness ? undefined : "--harness", model ? undefined : "--model"]
     .filter((value): value is string => value !== undefined);
@@ -89,21 +115,48 @@ export async function checkCommand(args: string[]): Promise<string> {
       "Run `llm-router-axi policy validate` for the full issue list",
     ]);
   }
-  const chain = overrideChain(read.policy, harness as string, model as string);
+  const policy = applyAfterExpiry(read.policy, now);
+  const fence = project !== undefined
+    ? (Object.hasOwn(policy.projects ?? {}, project) ? policy.projects?.[project]?.excludeHarnesses ?? [] : [])
+    : [];
+  const chain = overrideChain(policy, harness as string, model as string);
   const quota = loadUsage({
     ...(values.get("--usage-json") ? { usageJson: values.get("--usage-json") } : {}),
-    maxAgeSeconds: read.policy.routing.telemetryMaxAgeSeconds,
+    maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
-  const profiles = chain.map((candidate) => toProfile(read.policy, candidate, quota));
+  const localGateway = await prepareLocalGateway(policy);
+  const profiles = chain.map((candidate) => toProfile(policy, candidate, quota));
+  // The next-candidate suggestion never suggests a fenced harness.
+  const openPairs = chain
+    .map((candidate, index) => ({ candidate, profile: profiles[index] as EngineProfile }))
+    .filter((pair) => !fence.includes(pair.candidate.harness));
+  // The next-candidate suggestion only names an admissible lane: a candidate
+  // held by an admission hold (declared or resolved identity), refused by the
+  // local gateway, or over the daily ceiling is never suggested. All checks
+  // run before the state lock.
+  const admissibleAlternatives = openPairs.slice(1).filter((pair) => {
+    if (candidateHoldRefusal(policy, pair.candidate, pair.profile) !== null) {
+      return false;
+    }
+    if (localGatewayRefusal(localGateway, pair.profile) !== null) return false;
+    return gateDailyAdmission({
+      policy,
+      quota,
+      profile: pair.profile,
+      now,
+      ...(project !== undefined ? { project } : {}),
+      reserve: false,
+    }).ok;
+  });
   const settings = {
-    reservePercent: read.policy.routing.reservePercent,
-    telemetryMaxAgeSeconds: read.policy.routing.telemetryMaxAgeSeconds,
-    cooldownSeconds: read.policy.routing.cooldownSeconds,
+    reservePercent: policy.routing.reservePercent,
+    telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+    cooldownSeconds: policy.routing.cooldownSeconds,
   };
 
-  const localRefusal = localSlotRefusal(read.policy, quota, profiles);
-  const privateGatewayRefusals = await preparePrivateGateways(read.policy, chain);
+  const localRefusal = localSlotRefusal(policy, quota, profiles);
+  const privateGatewayRefusals = await preparePrivateGateways(policy, chain);
   const privateGatewayRefusalFor = (profile: EngineProfile) =>
     profile.privateGateway
       ? (privateGatewayRefusals.get(profile.privateGateway) ?? null)
@@ -128,6 +181,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
       localRefusal,
       privateGatewayRefusalFor,
+      localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
     // `check` is a gate, not a dispatch. Persist only cooldown evidence the
@@ -136,12 +190,12 @@ export async function checkCommand(args: string[]): Promise<string> {
     // The same tail partition `route` applies: an opted-in unknown-quota
     // candidate is considered only after every alternative with a real quota
     // percentage, so `next` never suggests the lane ahead of metered headroom.
-    // The partition keeps the profile objects themselves, so the caller's
-    // index lookup into `profiles` still resolves.
+    // The partition keeps the open pairs, so the caller's index lookup into
+    // `openPairs` still resolves.
     const alternatives = [
-      ...profiles.slice(1).filter((_, index) => chain[index + 1]?.unknownQuota?.allow !== true),
-      ...profiles.slice(1).filter((_, index) => chain[index + 1]?.unknownQuota?.allow === true),
-    ];
+      ...admissibleAlternatives.filter((pair) => pair.candidate.unknownQuota?.allow !== true),
+      ...admissibleAlternatives.filter((pair) => pair.candidate.unknownQuota?.allow === true),
+    ].map((pair) => pair.profile);
     const next = alternatives.length > 0
       ? selectProfiles({
           profiles: alternatives,
@@ -153,6 +207,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           ranks: alternatives.map((_, index) => index),
           localRefusal,
           privateGatewayRefusalFor,
+          localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
           ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
         })
       : undefined;
@@ -160,24 +215,76 @@ export async function checkCommand(args: string[]): Promise<string> {
     return { requested, next };
   });
 
+  const requestedProfile = profiles[0] as EngineProfile;
   const requestedEvaluation = evaluated.requested.evaluations[0] as CandidateEvaluation;
-  const capacity = evaluateGauges(read.policy, gauges);
-  const eligible = requestedEvaluation.eligible && capacity.ok;
-  const reason = requestedEvaluation.eligible
-    ? (capacity.ok ? requestedEvaluation.detail : (capacity.reasons[0] ?? "route refused by machine capacity"))
-    : requestedEvaluation.detail;
-  const nextIndex = capacity.ok && evaluated.next?.selected
-    ? profiles.slice(1).indexOf(evaluated.next.selected)
+  const capacity = capacityVerdict(policy, quota);
+
+  // The project fence comes first: a fenced override is refused as such,
+  // whatever else is wrong with it.
+  const fencedRefusal = harness !== undefined && fence.includes(harness as Harness)
+    ? `harness ${harness} is excluded for project ${project}`
+    : null;
+
+  let eligible = fencedRefusal === null && requestedEvaluation.eligible && capacity.ok;
+  let reason = fencedRefusal
+    ? fencedRefusal
+    : requestedEvaluation.eligible
+      ? (capacity.ok ? requestedEvaluation.detail : (capacity.reasons[0] ?? "route refused by machine capacity"))
+      : requestedEvaluation.detail;
+
+  let reservation: LedgerReservation | undefined;
+  let refusalCode: string | undefined;
+  if (eligible) {
+    const hold = candidateHoldRefusal(policy, chain[0] as Candidate, requestedProfile);
+    if (hold) {
+      eligible = false;
+      reason = hold;
+    }
+  }
+  if (eligible) {
+    const gwRefusal = localGatewayRefusal(localGateway, requestedProfile);
+    if (gwRefusal) {
+      eligible = false;
+      reason = gwRefusal;
+    }
+  }
+  if (eligible) {
+    const gate = gateDailyAdmission({
+      policy,
+      quota,
+      profile: requestedProfile,
+      now,
+      ...(project !== undefined ? { project } : {}),
+      reserve,
+      ...(taskId !== undefined ? { taskId } : {}),
+    });
+    if (!gate.ok) {
+      eligible = false;
+      reason = `${gate.code} (${gate.detail})`;
+    } else if (reserve && gate.reservation) {
+      reservation = gate.reservation;
+    } else if (reserve) {
+      // --reserve promises a persisted hold: an unmanaged account or inactive
+      // ceiling must fail closed instead of returning allowed: true with no id.
+      eligible = false;
+      refusalCode = "no_reservation_persisted";
+      reason =
+        "no_reservation_persisted (the requested override is outside the daily ceiling's managed scope; --reserve needs an enabled ceiling and a managed account)";
+    }
+  }
+
+  const nextIndex = capacity.ok && fencedRefusal === null && evaluated.next?.selected
+    ? openPairs.slice(1).findIndex((pair) => pair.profile === evaluated.next?.selected)
     : -1;
   let next = nextIndex >= 0
-    ? launchCandidate(read.policy, chain[nextIndex + 1] as Candidate, profiles[nextIndex + 1] as EngineProfile)
+    ? launchCandidate(policy, openPairs[nextIndex + 1]!.candidate, openPairs[nextIndex + 1]!.profile)
     : null;
   // A noFallback private gateway owns the override outright: when the
   // requested candidate is refused, there is no `next` to point at.
   const chain0Gateway = chain[0]?.privateGateway;
   if (
     chain0Gateway !== undefined &&
-    read.policy.privateGateways?.[chain0Gateway]?.noFallback === true &&
+    policy.privateGateways?.[chain0Gateway]?.noFallback === true &&
     !requestedEvaluation.eligible
   ) {
     next = null;
@@ -186,16 +293,19 @@ export async function checkCommand(args: string[]): Promise<string> {
   const payload: CheckPayload = {
     allowed: eligible || forced,
     forced,
-    requested: launchCandidate(read.policy, chain[0] as Candidate, profiles[0] as EngineProfile),
+    requested: launchCandidate(policy, chain[0] as Candidate, requestedProfile),
     reason,
     next,
+    ...(reservation
+      ? { reservationId: reservation.reservationId, reservedPercent: reservation.reservedPercent }
+      : {}),
   };
 
   if (forced && !eligible) appendOverrideAudit(now, payload);
   if (!payload.allowed) process.exitCode = 1;
   const output: Record<string, unknown> = payload.allowed
     ? { ...payload }
-    : { error: "explicit override refused", code: "OVERRIDE_REFUSED", ...payload };
+    : { error: "explicit override refused", code: refusalCode ?? "OVERRIDE_REFUSED", ...payload };
   if (booleans.has("--json")) return JSON.stringify(output, null, 2);
   return payload.allowed
     ? toon(output)
@@ -205,6 +315,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       ]));
 }
 
+/** The override's chain: the requested candidate first, then its group. */
 export function overrideChain(policy: Policy, harness: string, model: string): Candidate[] {
   let generic: Candidate[] | undefined;
   for (const group of Object.values(policy.candidateGroups)) {
