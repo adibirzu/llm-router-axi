@@ -440,35 +440,109 @@ function createLegacyBackendResolver(opts?: SlotsOpts): (legacyGateway: string) 
   };
 }
 
-function createTargetUrlMatcher(
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
+
+function leaseUrlKey(lease: SlotLease): string | null {
+  if (isUrlBackendKey(lease.backend)) return lease.backend as string;
+  if (isUrlBackendKey(lease.backendId)) return lease.backendId as string;
+  return null;
+}
+
+interface UrlResolutionContext {
+  matchesTargetUrl: (urlKey: string) => boolean;
+  explicitBackendsForUrl: (urlKey: string) => ReadonlySet<string>;
+  gatewayUrlMatches: (legacyGateway: string, urlKey: string) => boolean;
+}
+
+function createUrlResolutionContext(
+  gatewayName: string,
   backendKey: string | null,
   config: PrivateGatewayConfig | undefined,
   opts: SlotsOpts | undefined,
   resolveLegacy: (legacyGateway: string) => string | null,
-): (urlKey: string) => boolean {
+): UrlResolutionContext {
   let ownUrlResolved = false;
   let ownUrlKey: string | null = null;
   let siblingUrls: Set<string> | null = null;
-  return (urlKey: string): boolean => {
+  let explicitByUrl: Map<string, Set<string>> | null = null;
+  let gatewayUrlCache: Map<string, string | null> | null = null;
+  let loadedGateways: Record<string, PrivateGatewayConfig> | undefined | null = null;
+
+  const getGateways = (): Record<string, PrivateGatewayConfig> | undefined => {
+    if (loadedGateways === null) {
+      loadedGateways = configuredGateways(opts);
+    }
+    return loadedGateways;
+  };
+
+  const getOwnUrlKey = (): string | null => {
     if (!ownUrlResolved) {
       ownUrlResolved = true;
       ownUrlKey = resolveUrlBackendKey(config, opts);
     }
-    if (ownUrlKey !== null && urlKey === ownUrlKey) return true;
+    return ownUrlKey;
+  };
+
+  const getGatewayUrlKey = (name: string): string | null => {
+    if (name === gatewayName && (opts?.baseUrl !== undefined || config !== undefined)) {
+      return getOwnUrlKey();
+    }
+    if (gatewayUrlCache === null) gatewayUrlCache = new Map<string, string | null>();
+    if (gatewayUrlCache.has(name)) return gatewayUrlCache.get(name) ?? null;
+    const cfg = getGateways()?.[name];
+    const resolved = cfg ? resolveUrlBackendKey(cfg) : null;
+    gatewayUrlCache.set(name, resolved);
+    return resolved;
+  };
+
+  const matchesTargetUrl = (urlKey: string): boolean => {
+    const own = getOwnUrlKey();
+    if (own !== null && urlKey === own) return true;
     if (!isExplicitBackendKey(backendKey)) return false;
     if (siblingUrls === null) {
       siblingUrls = new Set<string>();
-      const gateways = configuredGateways(opts);
+      const gateways = getGateways();
       if (gateways) {
-        for (const [name, cfg] of Object.entries(gateways)) {
+        for (const name of Object.keys(gateways)) {
           if (resolveLegacy(name) !== backendKey) continue;
-          const siblingUrlKey = resolveUrlBackendKey(cfg);
+          const siblingUrlKey = getGatewayUrlKey(name);
           if (siblingUrlKey !== null) siblingUrls.add(siblingUrlKey);
         }
       }
     }
     return siblingUrls.has(urlKey);
   };
+
+  const explicitBackendsForUrl = (urlKey: string): ReadonlySet<string> => {
+    if (explicitByUrl === null) {
+      explicitByUrl = new Map<string, Set<string>>();
+      const add = (uKey: string | null, bKey: string | null): void => {
+        if (uKey === null || !isExplicitBackendKey(bKey)) return;
+        let set = explicitByUrl!.get(uKey);
+        if (!set) {
+          set = new Set<string>();
+          explicitByUrl!.set(uKey, set);
+        }
+        set.add(bKey as string);
+      };
+      add(getOwnUrlKey(), backendKey);
+      const gateways = getGateways();
+      if (gateways) {
+        for (const name of Object.keys(gateways)) {
+          if (name === gatewayName) continue;
+          add(getGatewayUrlKey(name), resolveLegacy(name));
+        }
+      }
+    }
+    return explicitByUrl.get(urlKey) ?? EMPTY_STRING_SET;
+  };
+
+  const gatewayUrlMatches = (legacyGateway: string, urlKey: string): boolean => {
+    const currentUrl = getGatewayUrlKey(legacyGateway);
+    return currentUrl !== null && currentUrl === urlKey;
+  };
+
+  return { matchesTargetUrl, explicitBackendsForUrl, gatewayUrlMatches };
 }
 
 function leaseMatchesTarget(
@@ -476,24 +550,41 @@ function leaseMatchesTarget(
   gatewayName: string,
   backendKey: string | null,
   resolveLegacyBackend: (legacyGateway: string) => string | null,
-  matchesTargetUrl: (urlKey: string) => boolean,
+  urlCtx: UrlResolutionContext,
 ): boolean {
   const leaseBackend = lease.backendId ?? lease.backend;
+  const recordedUrlKey = leaseUrlKey(lease);
   if (backendKey === null) {
     return lease.gateway === gatewayName;
   }
   if (leaseBackend !== undefined && leaseBackend === backendKey) {
     return true;
   }
-  // Two distinct explicit authoritative backend IDs are definitively separate backends.
+  if (recordedUrlKey !== null && recordedUrlKey === backendKey) {
+    return true;
+  }
+  // Two distinct explicit authoritative backend IDs are definitively separate backends,
+  // unless a preserved URL key positively matches the target backend's configured URL.
   if (isExplicitBackendKey(backendKey) && isExplicitBackendKey(leaseBackend)) {
-    return false;
+    return recordedUrlKey !== null && urlCtx.matchesTargetUrl(recordedUrlKey);
   }
   // When targeting an explicit backendId, account for previous-format URL-keyed
   // (`backend:<hash>`), gateway-fallback (`gateway:<name>`), and keyless legacy rows.
   if (isExplicitBackendKey(backendKey)) {
+    if (recordedUrlKey !== null) {
+      if (urlCtx.matchesTargetUrl(recordedUrlKey)) return true;
+      const urlOwners = urlCtx.explicitBackendsForUrl(recordedUrlKey);
+      if (urlOwners.size > 0) return urlOwners.has(backendKey);
+      // Only trust gateway-name resolution when that gateway still resolves to the
+      // lease's recorded URL; otherwise fail closed so reassigned or retired gateway
+      // names never drop a live URL-keyed lease from <= 2 enforcement.
+      if (urlCtx.gatewayUrlMatches(lease.gateway, recordedUrlKey)) {
+        const legacyKey = resolveLegacyBackend(lease.gateway);
+        return legacyKey === null ? true : legacyKey === backendKey;
+      }
+      return true;
+    }
     if (lease.gateway === gatewayName) return true;
-    if (isUrlBackendKey(leaseBackend) && matchesTargetUrl(leaseBackend as string)) return true;
     const legacyKey = resolveLegacyBackend(lease.gateway);
     // Fail closed when a still-live non-authoritative row's gateway is renamed
     // or absent from policy so one physical backend can never exceed <= 2.
@@ -509,6 +600,9 @@ function leaseMatchesTarget(
   // Reverse mixed-version case: live lease already carries explicit backend-id:,
   // while caller has not configured backendId yet.
   if (isExplicitBackendKey(leaseBackend)) {
+    if (recordedUrlKey !== null && isUrlBackendKey(backendKey)) {
+      return recordedUrlKey === backendKey;
+    }
     if (lease.gateway === gatewayName) return true;
     const legacyKey = resolveLegacyBackend(lease.gateway);
     return legacyKey !== null && legacyKey === backendKey;
@@ -597,11 +691,11 @@ export function activePrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts)
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, opts?.config, opts);
   const resolveLegacy = createLegacyBackendResolver(opts);
-  const matchesTargetUrl = createTargetUrlMatcher(backendKey, opts?.config, opts, resolveLegacy);
+  const urlCtx = createUrlResolutionContext(gatewayName, backendKey, opts?.config, opts, resolveLegacy);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
     return leases.filter((lease) =>
-      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, matchesTargetUrl),
+      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, urlCtx),
     ).length;
   }, path);
 }
@@ -615,25 +709,34 @@ export function acquirePrivateGatewaySlot(
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, config, opts) ?? `gateway:${gatewayName}`;
   const resolveLegacy = createLegacyBackendResolver(opts);
-  const matchesTargetUrl = createTargetUrlMatcher(backendKey, config, opts, resolveLegacy);
+  const urlCtx = createUrlResolutionContext(gatewayName, backendKey, config, opts, resolveLegacy);
   const maxConcurrent = effectiveMaxConcurrent(config.maxConcurrent);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    // Migrate still-live legacy or previous-format URL-keyed leases when their
-    // gateway or URL resolves unambiguously to an authoritative backend identity.
+    // Migrate still-live legacy rows without dropping recorded URL identities:
+    // URL-keyed rows always retain their original `backend:<url-hash>` and only
+    // receive an explicit `backendId` on positive, unambiguous URL-hash match
+    // (never from gateway name alone, which can be reassigned to a different URL).
     for (const entry of leases) {
       const existingKey = entry.backendId ?? entry.backend;
+      const recordedUrlKey = leaseUrlKey(entry);
       if (!existingKey) {
         const migrated = entry.gateway === gatewayName ? backendKey : resolveLegacy(entry.gateway);
         if (migrated !== null) {
           entry.backendId = migrated;
           entry.backend = migrated;
         }
+      } else if (recordedUrlKey !== null) {
+        entry.backend = recordedUrlKey;
+        if (!isExplicitBackendKey(entry.backendId)) {
+          const urlOwners = urlCtx.explicitBackendsForUrl(recordedUrlKey);
+          if (urlOwners.size === 1) {
+            entry.backendId = [...urlOwners][0];
+          }
+        }
       } else if (!isExplicitBackendKey(existingKey) && isExplicitBackendKey(backendKey)) {
         let migrated: string | null = null;
         if (entry.gateway === gatewayName) {
-          migrated = backendKey;
-        } else if (isUrlBackendKey(existingKey) && matchesTargetUrl(existingKey)) {
           migrated = backendKey;
         } else {
           const resolved = resolveLegacy(entry.gateway);
@@ -646,7 +749,7 @@ export function acquirePrivateGatewaySlot(
       }
     }
     const active = leases.filter((lease) =>
-      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, matchesTargetUrl),
+      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, urlCtx),
     ).length;
     if (active >= maxConcurrent) {
       return {
@@ -657,11 +760,12 @@ export function acquirePrivateGatewaySlot(
         maxConcurrent,
       };
     }
+    const ownUrlKey = resolveUrlBackendKey(config, opts);
     const lease: SlotLease = {
       leaseId: `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`,
       gateway: gatewayName,
       backendId: backendKey,
-      backend: backendKey,
+      backend: ownUrlKey ?? backendKey,
       pid: process.pid,
       acquiredAt: Math.floor(Date.now() / 1000),
     };

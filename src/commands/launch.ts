@@ -199,41 +199,42 @@ function cleanGitDiscoveryEnv(): Record<string, string> {
 
 /**
  * Verify that `dir` sits inside an isolated linked git worktree (not a non-git
- * directory, bare repo, submodule, or primary checkout). Strips inherited Git
- * repository/worktree discovery env overrides and confirms the linked worktree's
- * canonical toplevel actually contains the canonical `dir`.
+ * directory, bare repo, submodule, or primary checkout) and return the exact
+ * canonical `realpath` directory that passed containment verification, or `null`.
+ * Strips inherited Git repository/worktree discovery env overrides so callers
+ * can bind subsequent launch setup and child spawn to the admitted directory.
  */
-function isIsolatedWorktree(dir: string): boolean {
-  if (!existsSync(dir)) return false;
+function resolveIsolatedWorktreeDir(dir: string): string | null {
+  if (!existsSync(dir)) return null;
   let canonicalDir: string;
   try {
     canonicalDir = realpathSync(resolve(dir));
   } catch {
-    return false;
+    return null;
   }
   const result = spawnSync(
     "git",
     ["-C", canonicalDir, "rev-parse", "--is-inside-work-tree", "--git-dir", "--git-common-dir", "--show-toplevel"],
     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: cleanGitDiscoveryEnv() },
   );
-  if (result.status !== 0) return false;
+  if (result.status !== 0) return null;
   const lines = result.stdout.trim().split(/\r?\n/);
-  if (lines.length < 4 || lines[0]?.trim() !== "true") return false;
+  if (lines.length < 4 || lines[0]?.trim() !== "true") return null;
   const rawGitDir = lines[1]?.trim() ?? "";
   const rawCommonDir = lines[2]?.trim() ?? "";
   const rawTopLevel = lines[3]?.trim() ?? "";
-  if (rawGitDir.length === 0 || rawCommonDir.length === 0 || rawTopLevel.length === 0) return false;
+  if (rawGitDir.length === 0 || rawCommonDir.length === 0 || rawTopLevel.length === 0) return null;
   try {
     const gitDir = realpathSync(resolve(canonicalDir, rawGitDir));
     const commonDir = realpathSync(resolve(canonicalDir, rawCommonDir));
     const topLevel = realpathSync(resolve(canonicalDir, rawTopLevel));
-    if (gitDir === commonDir) return false;
+    if (gitDir === commonDir) return null;
     const worktreesRoot = `${join(commonDir, "worktrees")}${sep}`;
-    if (!gitDir.startsWith(worktreesRoot)) return false;
+    if (!gitDir.startsWith(worktreesRoot)) return null;
     const topLevelPrefix = topLevel.endsWith(sep) ? topLevel : `${topLevel}${sep}`;
-    return canonicalDir === topLevel || canonicalDir.startsWith(topLevelPrefix);
+    return canonicalDir === topLevel || canonicalDir.startsWith(topLevelPrefix) ? canonicalDir : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -387,7 +388,7 @@ export async function launchCommand(args: string[]): Promise<string> {
     );
   }
   const requested = chain[0] as Candidate;
-  const effectiveCwd = resolve(cwd ?? process.cwd());
+  let effectiveCwd = resolve(cwd ?? process.cwd());
   const isPrivateGateway = typeof requested.privateGateway === "string" && requested.privateGateway.length > 0;
   const admittedModel = requested.model ?? (model as string);
 
@@ -420,19 +421,24 @@ export async function launchCommand(args: string[]): Promise<string> {
     });
   }
 
-  // Enforce worktreeOnly on effective cwd for both private and ordinary launches.
-  if (requested.worktreeOnly === true && !isIsolatedWorktree(effectiveCwd)) {
-    process.exitCode = 1;
-    return refuse(jsonFlag, {
-      allowed: false,
-      code: "WORKTREE_REQUIRED",
-      reason: "candidate declares worktreeOnly: true; effective cwd must be an isolated git worktree",
-      requested: {
-        harness: requested.harness,
-        provider: requested.provider,
-        ...(admittedModel ? { model: admittedModel } : {}),
-      },
-    });
+  // Enforce worktreeOnly on effective cwd for both private and ordinary launches
+  // and bind both launch paths to the canonical directory that passed admission.
+  if (requested.worktreeOnly === true) {
+    const admittedCwd = resolveIsolatedWorktreeDir(effectiveCwd);
+    if (admittedCwd === null) {
+      process.exitCode = 1;
+      return refuse(jsonFlag, {
+        allowed: false,
+        code: "WORKTREE_REQUIRED",
+        reason: "candidate declares worktreeOnly: true; effective cwd must be an isolated git worktree",
+        requested: {
+          harness: requested.harness,
+          provider: requested.provider,
+          ...(admittedModel ? { model: admittedModel } : {}),
+        },
+      });
+    }
+    effectiveCwd = admittedCwd;
   }
 
   // Validate private-gateway declaration before running shared admission.

@@ -497,6 +497,7 @@ export function canApplySeatbelt(): boolean {
 /* ----------------------------------------------------------------------- */
 
 function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | undefined): boolean {
+  if (bin.length === 0) return false;
   const checkFile = (candidate: string): boolean => {
     try {
       if (!statSync(candidate).isFile()) return false;
@@ -511,7 +512,7 @@ function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | unde
   }
   for (const dirEntry of (pathEnv ?? "").split(delimiter)) {
     if (dirEntry.length === 0) continue;
-    if (checkFile(join(dirEntry, bin))) return true;
+    if (checkFile(resolve(cwd, dirEntry, bin))) return true;
   }
   return false;
 }
@@ -601,10 +602,6 @@ export function defaultLaunchRunner(
       settled = true;
       stdout += stdoutDecoder.decode();
       stderr += stderrDecoder.decode();
-      if (code === 71 && stdout.length === 0 && /^sandbox-exec: execvp\(\) of /.test(stderr)) {
-        resolvePromise({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
-        return;
-      }
       resolvePromise({ spawned: true, exitCode: code ?? 1, stdout, stderr });
     });
   });
