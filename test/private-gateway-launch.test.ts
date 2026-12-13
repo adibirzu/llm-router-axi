@@ -1440,6 +1440,154 @@ describe("launch CLI", () => {
     }
   });
 
+  it("passes the canonical worktree realpath to ordinary launch even if the input symlink is retargeted before spawn", async () => {
+    const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-wt-symlink-ord-")));
+    const repoDir = join(workRoot, "main-repo");
+    const linkedWtDir = join(workRoot, "linked-wt");
+    const outsideDir = join(workRoot, "outside-non-git");
+    const symlinkDir = join(workRoot, "wt-link");
+    const stubPath = join(workRoot, "stub-ord-cwd.mjs");
+    const origFetch = globalThis.fetch;
+    const savedHealthUrl = process.env.LLM_ROUTER_LOCAL_HEALTH_URL;
+
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      expect(spawnSync("git", ["init", "-q", repoDir]).status).toBe(0);
+      expect(spawnSync("git", ["-C", repoDir, "config", "user.email", "test@example.invalid"]).status).toBe(0);
+      expect(spawnSync("git", ["-C", repoDir, "config", "user.name", "Test"]).status).toBe(0);
+      writeFileSync(join(repoDir, "README.md"), "hi\n");
+      expect(spawnSync("git", ["-C", repoDir, "add", "README.md"]).status).toBe(0);
+      expect(spawnSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]).status).toBe(0);
+      expect(spawnSync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt-symlink-ord", linkedWtDir]).status).toBe(0);
+
+      const canonicalLinkedWt = realpathSync(linkedWtDir);
+      symlinkSync(linkedWtDir, symlinkDir);
+
+      writeFileSync(
+        stubPath,
+        `#!${process.execPath}\nconsole.log(process.cwd());\n`,
+        { mode: 0o700 },
+      );
+      chmodSync(stubPath, 0o700);
+      process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.candidateGroups.workers = [
+        { harness: "codex", provider: "codex", model: "gpt-5.6", worktreeOnly: true },
+      ];
+      policy.kinds.ship.medium.candidates = ["workers"];
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      // Retarget the symlink after worktree admission (during async prepareLocalGateway)
+      // so any path that kept the symlink instead of the admitted canonical realpath
+      // would spawn in outsideDir instead of canonicalLinkedWt.
+      let retargeted = false;
+      process.env.LLM_ROUTER_LOCAL_HEALTH_URL = "http://127.0.0.1:18991/health";
+      globalThis.fetch = (async () => {
+        rmSync(symlinkDir, { force: true });
+        symlinkSync(outsideDir, symlinkDir);
+        retargeted = true;
+        return new Response("ok", { status: 200 });
+      }) as typeof fetch;
+
+      const ordRes = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--cwd", symlinkDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(retargeted).toBe(true);
+      expect(ordRes.exitCode).toBe(0);
+      expect(ordRes.output.trim()).toBe(canonicalLinkedWt);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (savedHealthUrl === undefined) delete process.env.LLM_ROUTER_LOCAL_HEALTH_URL;
+      else process.env.LLM_ROUTER_LOCAL_HEALTH_URL = savedHealthUrl;
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "passes the canonical worktree realpath to private launch Seatbelt grant and child cwd even if the input symlink is retargeted",
+    async () => {
+      const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-wt-symlink-priv-")));
+      const repoDir = join(workRoot, "main-repo");
+      const linkedWtDir = join(workRoot, "linked-wt");
+      const outsideDir = join(workRoot, "outside-non-git");
+      const symlinkDir = join(workRoot, "wt-link");
+      const outsideProbePath = join(outsideDir, "escaped.txt");
+      const stubPath = join(workRoot, "stub-priv-cwd.mjs");
+      const origFetch = globalThis.fetch;
+
+      try {
+        mkdirSync(repoDir, { recursive: true });
+        mkdirSync(outsideDir, { recursive: true });
+        expect(spawnSync("git", ["init", "-q", repoDir]).status).toBe(0);
+        expect(spawnSync("git", ["-C", repoDir, "config", "user.email", "test@example.invalid"]).status).toBe(0);
+        expect(spawnSync("git", ["-C", repoDir, "config", "user.name", "Test"]).status).toBe(0);
+        writeFileSync(join(repoDir, "README.md"), "hi\n");
+        expect(spawnSync("git", ["-C", repoDir, "add", "README.md"]).status).toBe(0);
+        expect(spawnSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]).status).toBe(0);
+        expect(spawnSync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt-symlink-priv", linkedWtDir]).status).toBe(0);
+
+        const canonicalLinkedWt = realpathSync(linkedWtDir);
+        symlinkSync(linkedWtDir, symlinkDir);
+
+        writeFileSync(
+          stubPath,
+          [
+            `#!${process.execPath}`,
+            `import { writeFileSync } from "node:fs";`,
+            `let outsideWriteAllowed = false;`,
+            `try {`,
+            `  writeFileSync(${JSON.stringify(outsideProbePath)}, "escaped");`,
+            `  outsideWriteAllowed = true;`,
+            `} catch {`,
+            `  outsideWriteAllowed = false;`,
+            `}`,
+            `console.log(JSON.stringify({ cwd: process.cwd(), outsideWriteAllowed }));`,
+          ].join("\n"),
+          { mode: 0o700 },
+        );
+        chmodSync(stubPath, 0o700);
+        process.env.LLM_ROUTER_OPENCODE_BIN = stubPath;
+
+        const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+        policy.candidateGroups.workers = [
+          { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling", worktreeOnly: true },
+        ];
+        policy.kinds.ship.medium.candidates = ["workers"];
+        writeFileSync(policyPath(), JSON.stringify(policy));
+
+        // Retarget the symlink during async /models verification (after worktree
+        // admission, before Seatbelt profile generation and child spawn).
+        let retargeted = false;
+        globalThis.fetch = (async () => {
+          rmSync(symlinkDir, { force: true });
+          symlinkSync(outsideDir, symlinkDir);
+          retargeted = true;
+          return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }) as typeof fetch;
+
+        const privRes = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--cwd", symlinkDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+        ]);
+        expect(retargeted).toBe(true);
+        expect(privRes.exitCode).toBe(0);
+        const observed = JSON.parse(privRes.output.trim()) as { cwd: string; outsideWriteAllowed: boolean };
+        expect(observed.cwd).toBe(canonicalLinkedWt);
+        expect(observed.outsideWriteAllowed).toBe(false);
+        expect(existsSync(outsideProbePath)).toBe(false);
+      } finally {
+        globalThis.fetch = origFetch;
+        rmSync(workRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.runIf(canApplySeatbelt())(
     "releases private reservation on runner spawn failure and retains reservation + child exit code on post-run slot/cleanup failure",
     async () => {
@@ -1565,6 +1713,141 @@ describe("launch CLI", () => {
         expect(capturedStderr).toContain("private gateway");
         expect(capturedStderr).not.toContain("internal-postrun-slots");
         expect(capturedStderr).not.toContain(slotsPath);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "preserves exit code, stderr, and active reservation when a real private child prints spoofed sandbox-exec stderr and exits 71",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 15,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-spoof-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-spoof-exit71-")));
+      const spoofScript = join(allowedCwd, "spoof-execvp-exit71.mjs");
+      const nonExecFile = join(allowedCwd, "non-exec-bin.mjs");
+      const missingBin = join(allowedCwd, "missing-opencode-bin");
+      const slotsPath = join(allowedCwd, "slots.json");
+      const spoofStderr = "sandbox-exec: execvp() of /usr/local/bin/spoofed failed: No such file or directory\n";
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+
+      writeFileSync(
+        spoofScript,
+        [
+          `#!${process.execPath}`,
+          `process.stderr.write(${JSON.stringify(spoofStderr)});`,
+          `process.exit(71);`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(spoofScript, 0o700);
+      writeFileSync(nonExecFile, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      chmodSync(nonExecFile, 0o600);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        // 1. Direct defaultLaunchRunner: real child printing spoofed sandbox-exec stderr and
+        //    exiting 71 must report spawned: true with exit code and stderr preserved verbatim.
+        const sbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: spoofScript,
+        });
+        const spoofRunnerRes = await defaultLaunchRunner(
+          { bin: spoofScript, args: [], cwd: allowedCwd, env: { PATH: process.env.PATH ?? "" }, seatbeltProfile: sbpl },
+          () => undefined,
+        );
+        expect(spoofRunnerRes.spawned).toBe(true);
+        expect(spoofRunnerRes.exitCode).toBe(71);
+        expect(spoofRunnerRes.stdout).toBe("");
+        expect(spoofRunnerRes.stderr).toBe(spoofStderr);
+
+        // Non-executable file still fails pre-spawn with spawned: false.
+        const nonExecRes = await defaultLaunchRunner(
+          { bin: nonExecFile, args: [], cwd: allowedCwd, env: { PATH: process.env.PATH ?? "" }, seatbeltProfile: sbpl },
+          () => undefined,
+        );
+        expect(nonExecRes.spawned).toBe(false);
+
+        // 2. CLI private launch: spoofed child keeps exit 71, verbatim stderr, and active reservation.
+        process.env.LLM_ROUTER_OPENCODE_BIN = spoofScript;
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+
+        let capturedStderr = "";
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+          capturedStderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+          return true;
+        }) as typeof process.stderr.write);
+        try {
+          const spoofCliRes = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", "t-priv-spoof-71",
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(spoofCliRes.exitCode).toBe(71);
+          expect(spoofCliRes.output.trim()).toBe("");
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        expect(capturedStderr).toContain("reservationId=");
+        expect(capturedStderr).toContain(spoofStderr);
+
+        const activeAfterSpoof = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterSpoof.map((r) => r.taskId)).toEqual(["t-priv-spoof-71"]);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+
+        // 3. Contrast: truly missing executable still fails pre-spawn and releases its reservation cleanly.
+        process.env.LLM_ROUTER_OPENCODE_BIN = missingBin;
+        const missingCliRes = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--reserve", "--task", "t-priv-missing-bin",
+          "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+        ]);
+        expect(missingCliRes.exitCode).toBe(1);
+        expect(missingCliRes.output).toContain("LAUNCH_SPAWN_FAILED");
+        const activeAfterMissing = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+        expect(activeAfterMissing.map((r) => r.taskId)).toEqual(["t-priv-spoof-71"]);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
       } finally {
         globalThis.fetch = origFetch;
         if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;

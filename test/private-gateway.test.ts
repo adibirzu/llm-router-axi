@@ -1255,6 +1255,107 @@ describe("credential loader hardening, single snapshot, authoritative backend id
     releasePrivateGatewaySlot("prev-retired-1");
   });
 
+  it("preserves a live URL-keyed lease identity when its gateway name is reassigned to a different backend", async () => {
+    const url1 = "http://127.0.0.1:4511/v1";
+    const url2 = "http://127.0.0.1:4512/v1";
+    const env1 = join(sandbox.dir(), "reassigned-1.env");
+    const env2 = join(sandbox.dir(), "reassigned-2.env");
+    for (const [envPath, url] of [[env1, url1], [env2, url2]] as const) {
+      writeFileSync(envPath, `${BASE_VAR}=${url}\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+      chmodSync(envPath, 0o600);
+    }
+
+    const legacyUrlKey = (url: string) =>
+      `backend:${createHash("sha256").update(canonicalPrivateGatewayBackend(url)).digest("hex").slice(0, 32)}`;
+    const explicitBackendKey = (id: string) =>
+      `backend-id:${createHash("sha256").update(id).digest("hex").slice(0, 32)}`;
+
+    const url1Key = legacyUrlKey(url1);
+    const b2Key = explicitBackendKey("b2");
+
+    // Policy later reuses former gateway name "gw-a" for URL-2 (backendId: "b2"),
+    // while "gw-b" points to URL-1 (backendId: "b1").
+    const cfgGwA = config(env2, { backendId: "b2" });
+    const cfgGwB = config(env1, { backendId: "b1" });
+    const policy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "gw-b" }],
+      { "gw-a": cfgGwA, "gw-b": cfgGwB },
+    );
+
+    const slotsPath = join(stateDir(), "private-gateway-slots.json");
+    mkdirSync(dirname(slotsPath), { recursive: true });
+
+    // 1. Both gateways configured: acquiring for "gw-a" (b2/URL-2) must NOT strip URL-1
+    //    or reassign the live URL-1 lease to b2; b1/URL-1 must retain active=1 and <= 2 cap.
+    writeFileSync(slotsPath, JSON.stringify({
+      version: 1,
+      leases: [
+        { leaseId: "prev-url-1", gateway: "gw-a", backend: url1Key, pid: process.pid, acquiredAt: 1000 },
+      ],
+    }, null, 2));
+
+    const acquiredGwA = acquirePrivateGatewaySlot("gw-a", cfgGwA, { policy });
+    expect(acquiredGwA.ok).toBe(true);
+
+    const persistedAfterGwA = (JSON.parse(readFileSync(slotsPath, "utf8")) as { leases: Json[] }).leases
+      .find((entry) => entry.leaseId === "prev-url-1");
+    expect(persistedAfterGwA?.backend).toBe(url1Key);
+    expect(persistedAfterGwA?.backendId).not.toBe(b2Key);
+
+    expect(activePrivateGatewaySlots("gw-b", { config: cfgGwB, policy })).toBe(1);
+    const secondB1 = acquirePrivateGatewaySlot("gw-b", cfgGwB, { policy });
+    expect(secondB1.ok).toBe(true);
+    if (secondB1.ok) expect(secondB1.active).toBe(2);
+
+    const thirdB1 = acquirePrivateGatewaySlot("gw-b", cfgGwB, { policy });
+    expect(thirdB1).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", active: 2, maxConcurrent: 2 });
+
+    const verdicts = await preparePrivateGateways(
+      policy,
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "gw-b" } as Json],
+      { fetchImpl: stubFetch() as typeof fetch },
+    );
+    expect(verdicts.get("gw-b")).toBe("private_gateway_concurrency_full");
+
+    if (acquiredGwA.ok) releasePrivateGatewaySlot(acquiredGwA.leaseId);
+    if (secondB1.ok) releasePrivateGatewaySlot(secondB1.leaseId);
+    releasePrivateGatewaySlot("prev-url-1");
+
+    // 2. When "gw-a" (b2/URL-2) acquires before "gw-b" (b1/URL-1) is present in policy,
+    //    there is no positive URL-hash match for URL-1: the live row must preserve its
+    //    URL key with no explicit backendId assigned, so b1/URL-1 still enforces <= 2 later.
+    const onlyGwAPolicy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "gw-a" }],
+      { "gw-a": cfgGwA },
+    );
+    writeFileSync(slotsPath, JSON.stringify({
+      version: 1,
+      leases: [
+        { leaseId: "prev-url-1b", gateway: "gw-a", backend: url1Key, pid: process.pid, acquiredAt: 1000 },
+      ],
+    }, null, 2));
+
+    const acquiredOnlyGwA = acquirePrivateGatewaySlot("gw-a", cfgGwA, { policy: onlyGwAPolicy });
+    expect(acquiredOnlyGwA.ok).toBe(true);
+
+    const persistedOnlyGwA = (JSON.parse(readFileSync(slotsPath, "utf8")) as { leases: Json[] }).leases
+      .find((entry) => entry.leaseId === "prev-url-1b");
+    expect(persistedOnlyGwA?.backend).toBe(url1Key);
+    expect(persistedOnlyGwA?.backendId).toBeUndefined();
+
+    expect(activePrivateGatewaySlots("gw-b", { config: cfgGwB, policy })).toBe(1);
+    const secondB1Later = acquirePrivateGatewaySlot("gw-b", cfgGwB, { policy });
+    expect(secondB1Later.ok).toBe(true);
+    if (secondB1Later.ok) expect(secondB1Later.active).toBe(2);
+
+    const thirdB1Later = acquirePrivateGatewaySlot("gw-b", cfgGwB, { policy });
+    expect(thirdB1Later).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", active: 2, maxConcurrent: 2 });
+
+    if (acquiredOnlyGwA.ok) releasePrivateGatewaySlot(acquiredOnlyGwA.leaseId);
+    if (secondB1Later.ok) releasePrivateGatewaySlot(secondB1Later.leaseId);
+    releasePrivateGatewaySlot("prev-url-1b");
+  });
+
   it("preserves cooldown updates while restoring input LRU/rotation state on noFallback route refusal", async () => {
     const badPath = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
     useMachine({ free: true, busy: 0, total: 2 });
