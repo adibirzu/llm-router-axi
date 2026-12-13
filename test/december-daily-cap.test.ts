@@ -2515,3 +2515,77 @@ describe("CodeRabbit Major fixes: hold identity resolution (CR-B)", () => {
     expect((payload["next"] as Json)?.["model"]).toBe("vllm/local-glm53");
   });
 });
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — gateway diagnostic privacy (cluster CR-C)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: gateway diagnostic privacy (CR-C)", () => {
+  it("CR-C/20: a health-refusal diagnostic and the override audit row never carry URL query credentials", async () => {
+    const policy = basePolicy([LOCAL_CAND]);
+    (policy.candidateGroups as Json)["workers"] = [LOCAL_CAND];
+    // Port 1 on loopback: nothing listens there, so the health probe refuses.
+    // The query string carries a credential that must never reach diagnostics.
+    policy.localGateway = { healthUrl: "http://127.0.0.1:1/health?api_key=SUPERSECRET", timeoutMs: 500 };
+    writePolicy(policy);
+    const auditPath = join(sandbox.dir(), "override-audit.jsonl");
+    process.env.LLM_ROUTER_OVERRIDE_LOG = auditPath;
+    try {
+      const result = await run([
+        "check", "--harness", "opencode", "--model", "vllm/local-glm53",
+        "--force-override", "--now", String(NOW), "--json",
+      ]);
+      const payload = JSON.parse(result.output) as Json;
+      expect(payload["allowed"]).toBe(true); // forced
+      expect(String(payload["reason"])).toContain("local_gateway_unavailable");
+      expect(String(payload["reason"])).not.toContain("SUPERSECRET");
+      expect(String(payload["reason"])).not.toContain("api_key");
+      const audit = readFileSync(auditPath, "utf8");
+      expect(audit).toContain("local_gateway_unavailable");
+      expect(audit).not.toContain("SUPERSECRET");
+      expect(audit).not.toContain("api_key");
+    } finally {
+      delete process.env.LLM_ROUTER_OVERRIDE_LOG;
+    }
+  });
+
+  it("CR-C/20: the model-not-listed label carries scheme and host only", async () => {
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/health")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [{ id: "other-model" }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const policy = basePolicy([LOCAL_CAND]);
+      (policy.candidateGroups as Json)["workers"] = [LOCAL_CAND];
+      policy.localGateway = {
+        healthUrl: `http://127.0.0.1:${port}/health`,
+        modelsUrl: `http://127.0.0.1:${port}/v1/models?api_key=SUPERSECRET`,
+        timeoutMs: 3000,
+      };
+      writePolicy(policy);
+      const result = await run([
+        "check", "--harness", "opencode", "--model", "vllm/local-glm53",
+        "--now", String(NOW), "--json",
+      ]);
+      const payload = JSON.parse(result.output) as Json;
+      expect(payload["allowed"]).toBe(false);
+      const reason = String(payload["reason"]);
+      expect(reason).toContain("local_model_unavailable");
+      expect(reason).toContain("is not listed by");
+      // Scheme and host stay for operator context; path and query never do.
+      expect(reason).toContain(`http://127.0.0.1:${port}`);
+      expect(reason).not.toContain("SUPERSECRET");
+      expect(reason).not.toContain("api_key");
+      expect(reason).not.toContain("/v1/models");
+    } finally {
+      server.close();
+    }
+  });
+});
