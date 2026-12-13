@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { loadLedger } from "../src/daily-ceiling.js";
 import { stateDir, validatePolicy } from "../src/policy/index.js";
 import type { PrivateGatewayConfig } from "../src/policy/types.js";
 import {
@@ -215,6 +216,18 @@ describe("private gateway policy validation", () => {
     });
     expect(validatePolicy(badConfig).ok).toBe(false);
   });
+
+  it("rejects maxConcurrent above the hard ceiling of 2", () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`]);
+    const overCap = credsPolicy([PRIVATE_GATEWAY_CANDIDATE], {
+      [GATEWAY]: config(path, { maxConcurrent: 3 }),
+    });
+    const result = validatePolicy(overCap);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.some((issue) => issue.path.includes("maxConcurrent"))).toBe(true);
+    }
+  });
 });
 
 describe("loadPrivateGatewayCredentials", () => {
@@ -277,6 +290,24 @@ describe("loadPrivateGatewayCredentials", () => {
     const link = join(sandbox.dir(), "gw-creds-link.env");
     symlinkSync(target, link);
     const result = loadPrivateGatewayCredentials(config(link));
+    expect(result).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+    expect(JSON.stringify(result)).not.toContain(KEY);
+  });
+
+  it("refuses a directory path as envFile", () => {
+    const dirPath = join(sandbox.dir(), "creds-dir");
+    mkdirSync(dirPath, { mode: 0o600 });
+    const result = loadPrivateGatewayCredentials(config(dirPath));
+    expect(result).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+  });
+
+  it.each([
+    ["0o1600", 0o1600],
+    ["0o4600", 0o4600],
+  ] as const)("refuses special-bit mode %s on envFile", (_label, mode) => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], mode);
+    expect(statSync(path).mode & 0o7777).toBe(mode);
+    const result = loadPrivateGatewayCredentials(config(path));
     expect(result).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
     expect(JSON.stringify(result)).not.toContain(KEY);
   });
@@ -405,6 +436,48 @@ describe("shared slot leases", () => {
     const file = JSON.parse(readFileSync(slotsPath, "utf8")) as Json;
     expect(file.leases).toHaveLength(0);
   });
+
+  it("shares the hard max-2 cap across distinct gateway aliases targeting the same canonical backend URL", async () => {
+    const envA = join(sandbox.dir(), "gw-a.env");
+    const envB = join(sandbox.dir(), "gw-b.env");
+    writeFileSync(envA, `${BASE_VAR}=http://127.0.0.1:4100/v1/\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+    chmodSync(envA, 0o600);
+    writeFileSync(envB, `${BASE_VAR}=HTTP://localhost:4100/v1\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+    chmodSync(envB, 0o600);
+
+    // Even if a caller bypasses schema validation with maxConcurrent: 3, runtime clamps at 2.
+    const cfgA = config(envA, { maxConcurrent: 3 });
+    const cfgB = config(envB, { maxConcurrent: 3 });
+
+    const first = acquirePrivateGatewaySlot("gw-alias-a", cfgA);
+    expect(first.ok).toBe(true);
+    if (first.ok) expect(first.maxConcurrent).toBe(2);
+
+    const second = acquirePrivateGatewaySlot("gw-alias-b", cfgB);
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.active).toBe(2);
+      expect(second.maxConcurrent).toBe(2);
+    }
+
+    const third = acquirePrivateGatewaySlot("gw-alias-b", cfgB);
+    expect(third).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", maxConcurrent: 2 });
+
+    // preparePrivateGateways also observes the shared backend saturation.
+    const policy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "gw-alias-b" }],
+      { "gw-alias-a": cfgA, "gw-alias-b": cfgB },
+    );
+    const verdicts = await preparePrivateGateways(
+      policy,
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "gw-alias-b" } as Json],
+      { fetchImpl: stubFetch() as typeof fetch },
+    );
+    expect(verdicts.get("gw-alias-b")).toBe("private_gateway_concurrency_full");
+
+    if (first.ok) releasePrivateGatewaySlot(first.leaseId);
+    if (second.ok) releasePrivateGatewaySlot(second.leaseId);
+  });
 });
 
 describe("preparePrivateGateways", () => {
@@ -480,6 +553,74 @@ describe("private gateway route lane", () => {
       model: ALIAS,
       reason: "private gateway ready",
     });
+  });
+
+  it("exempts private gateway from a failing ordinary local gateway probe while ordinary local refuses", async () => {
+    const path = writeCreds([`${BASE_VAR}=http://127.0.0.1:4200/v1`, `${KEY_VAR}=${KEY}`]);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const ordinaryLocal = { harness: "opencode", provider: "local", model: "vllm/local-glm53" };
+    const policy = goPolicy([PRIVATE_GATEWAY_CANDIDATE], {
+      [GATEWAY]: config(path),
+    });
+    policy.localGateway = {
+      healthUrl: "http://127.0.0.1:19999/health",
+      modelsUrl: "http://127.0.0.1:19999/v1/models",
+      timeoutMs: 1000,
+    };
+    policy.candidateGroups = {
+      ...policy.candidateGroups,
+      workers: [PRIVATE_GATEWAY_CANDIDATE, ordinaryLocal],
+    };
+    policy.kinds = {
+      ...policy.kinds,
+      scout: {
+        ...policy.kinds.scout,
+        easy: { effort: "low", candidates: [ordinaryLocal] },
+      },
+    };
+    sandbox.writePolicy(policy);
+
+    const fetchDispatch = async (url: string | URL) => {
+      const target = String(url);
+      if (target.startsWith("http://127.0.0.1:19999/")) {
+        return new Response("down", { status: 503 });
+      }
+      if (target === "http://127.0.0.1:4200/v1/models") {
+        return new Response(JSON.stringify({ data: [{ id: ALIAS }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${target}`);
+    };
+
+    const privateRoute = await withFetchStub(
+      () => run(["route", ...SHIP, "--now", NOW, "--json"]),
+      fetchDispatch,
+    );
+    expect(privateRoute.exitCode).toBe(0);
+    expect(JSON.parse(privateRoute.output)).toMatchObject({ provider: "local", model: ALIAS });
+
+    const privateCheck = await withFetchStub(
+      () => run(["check", "--harness", "opencode", "--model", ALIAS, "--now", NOW, "--json"]),
+      fetchDispatch,
+    );
+    expect(privateCheck.exitCode).toBe(0);
+    expect(JSON.parse(privateCheck.output)).toMatchObject({ allowed: true });
+
+    const ordinaryRoute = await withFetchStub(
+      () => run(["route", "--kind", "scout", "--difficulty", "easy", "--now", NOW, "--json"]),
+      fetchDispatch,
+    );
+    expect(ordinaryRoute.exitCode).toBe(1);
+    expect(ordinaryRoute.output).toContain("local_gateway_unavailable");
+
+    const ordinaryCheck = await withFetchStub(
+      () => run(["check", "--harness", "opencode", "--model", "vllm/local-glm53", "--now", NOW, "--json"]),
+      fetchDispatch,
+    );
+    expect(ordinaryCheck.exitCode).toBe(1);
+    expect(ordinaryCheck.output).toContain("local_gateway_unavailable");
   });
 
   it("keeps sibling lanes healthy when an unused private gateway is unreadable", async () => {
@@ -581,6 +722,39 @@ describe("zero fallback for noFallback private gateways", () => {
     expect(result.output).toContain("private_gateway_credential_invalid");
   });
 
+  it("preserves declared noFallback primary even when preferExpiring is true and a cloud sibling has a future reset", async () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const usagePath = sandbox.writeJson("expiring-usage.json", {
+      schemaVersion: 5,
+      generatedAt: "2026-01-01T00:00:00Z",
+      providers: [
+        {
+          provider: "opencode-go",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "rolling", percentRemaining: 90, resetsAt: "2026-01-01T02:00:00Z" },
+            { id: "weekly", percentRemaining: 90, resetsAt: "2026-01-05T00:00:00Z" },
+          ],
+        },
+      ],
+    });
+    const policy = goPolicy(
+      [PRIVATE_GATEWAY_CANDIDATE, GO_CANDIDATE],
+      { [GATEWAY]: config(path, { noFallback: true }) },
+    );
+    policy.spendPriority = { ...policy.spendPriority, preferExpiring: true };
+    sandbox.writePolicy(policy);
+
+    const result = await withFetchStub(
+      () => run(["route", ...SHIP, "--now", NOW, "--usage-json", usagePath, "--json"]),
+      stubFetch(),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("NO_ELIGIBLE_CANDIDATE");
+    expect(result.output).toContain("private_gateway_credential_invalid");
+  });
+
   it("explain reports selected: null and a redacted reason when the primary is refused", async () => {
     const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
     useMachine({ free: true, busy: 1, total: 2 });
@@ -629,6 +803,154 @@ describe("zero fallback for noFallback private gateways", () => {
       next: null,
     });
     expect(payload.reason).toContain("private_gateway_credential_invalid");
+  });
+
+  it("check clears next on post-selector manual hold refusal for a noFallback private gateway", async () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o600);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const usagePath = usageFixture();
+    const policy = cloneDefault() as Json;
+    policy.candidateGroups = {
+      ...policy.candidateGroups,
+      workers: [PRIVATE_GATEWAY_CANDIDATE, GO_CANDIDATE],
+    };
+    policy.privateGateways = {
+      [GATEWAY]: config(path, { noFallback: true }),
+    };
+    policy.admissionHolds = {
+      holds: {
+        "hold-local": {
+          active: true,
+          target: { provider: "local" },
+          reason: "operator pause on local provider",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    sandbox.writePolicy(policy);
+    const result = await withFetchStub(
+      () => run(["check", "--harness", "opencode", "--model", ALIAS, "--now", NOW, "--usage-json", usagePath, "--json"]),
+      stubFetch(),
+    );
+    expect(result.exitCode).toBe(1);
+    const payload = JSON.parse(result.output) as Json;
+    expect(payload).toMatchObject({
+      allowed: false,
+      code: "OVERRIDE_REFUSED",
+      next: null,
+    });
+    expect(payload.reason).toContain("admission_hold");
+  });
+
+  it("check clears next on post-selector --reserve persistence refusal for a noFallback private gateway", async () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o600);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const usagePath = usageFixture();
+    const policy = cloneDefault() as Json;
+    policy.candidateGroups = {
+      ...policy.candidateGroups,
+      workers: [PRIVATE_GATEWAY_CANDIDATE, GO_CANDIDATE],
+    };
+    policy.privateGateways = {
+      [GATEWAY]: config(path, { noFallback: true }),
+    };
+    sandbox.writePolicy(policy);
+    const result = await withFetchStub(
+      () => run([
+        "check", "--harness", "opencode", "--model", ALIAS, "--reserve", "--task", "t-no-res",
+        "--now", NOW, "--usage-json", usagePath, "--json",
+      ]),
+      stubFetch(),
+    );
+    expect(result.exitCode).toBe(1);
+    const payload = JSON.parse(result.output) as Json;
+    expect(payload).toMatchObject({
+      allowed: false,
+      code: "no_reservation_persisted",
+      next: null,
+    });
+  });
+
+  it("never persists a fallback reservation on route --reserve when a noFallback primary is closed", async () => {
+    const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+    const claudeCand = { harness: "claude", provider: "claude", model: "claude-opus-5-5" };
+    const badEnv = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
+    useMachine({ free: true, busy: 0, total: 2 });
+
+    const usagePath = sandbox.writeJson("dec-usage.json", {
+      schemaVersion: 5,
+      generatedAt: "2026-12-15T10:00:00Z",
+      providers: [
+        {
+          provider: "claude@acct0001",
+          state: { status: "fresh", stale: false },
+          windows: [
+            {
+              id: "weekly",
+              windowSeconds: 604800,
+              resetsAt: "2026-12-21T00:00:00Z",
+              percentUsed: 2,
+              percentRemaining: 98,
+            },
+          ],
+        },
+        {
+          provider: "claude",
+          state: { status: "fresh", stale: false },
+          windows: [
+            {
+              id: "weekly",
+              windowSeconds: 604800,
+              resetsAt: "2026-12-21T00:00:00Z",
+              percentUsed: 2,
+              percentRemaining: 98,
+            },
+          ],
+        },
+      ],
+    });
+
+    const policy = goPolicy([PRIVATE_GATEWAY_CANDIDATE, claudeCand], {
+      [GATEWAY]: config(badEnv, { noFallback: true }),
+    });
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "disable-cap",
+      accounts: {
+        "claude-primary": { provider: "claude", aliases: ["claude@acct0001"] },
+      },
+    };
+    policy.kinds = {
+      ...policy.kinds,
+      scout: {
+        ...policy.kinds.scout,
+        easy: { effort: "low", candidates: [claudeCand] },
+      },
+    };
+    sandbox.writePolicy(policy);
+
+    const refused = await withFetchStub(
+      () => run(["route", ...SHIP, "--reserve", "--task", "t-nofb", "--now", decNow, "--usage-json", usagePath, "--json"]),
+      stubFetch(),
+    );
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain("private_gateway_credential_invalid");
+    expect(Object.keys(loadLedger().reservations)).toHaveLength(0);
+
+    // Prove the same managed fallback reserves cleanly when routed directly.
+    const direct = await withFetchStub(
+      () => run(["route", "--kind", "scout", "--difficulty", "easy", "--reserve", "--task", "t-direct", "--now", decNow, "--usage-json", usagePath, "--json"]),
+      stubFetch(),
+    );
+    expect(direct.exitCode).toBe(0);
+    const directPayload = JSON.parse(direct.output) as Json;
+    expect(typeof directPayload.reservationId).toBe("string");
+    expect(Object.keys(loadLedger().reservations)).toHaveLength(1);
   });
 });
 

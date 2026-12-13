@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:http";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -6,7 +7,13 @@ import { main } from "../src/cli.js";
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { acquirePrivateGatewaySlot, activePrivateGatewaySlots, releasePrivateGatewaySlot } from "../src/private-gateway.js";
-import { buildSeatbeltProfile, canApplySeatbelt, launchPrivateGateway, type LaunchRunner } from "../src/private-gateway-launcher.js";
+import {
+  buildSeatbeltProfile,
+  canApplySeatbelt,
+  defaultLaunchRunner,
+  launchPrivateGateway,
+  type LaunchRunner,
+} from "../src/private-gateway-launcher.js";
 
 let dir = "";
 let savedExitCode: number | undefined;
@@ -138,19 +145,23 @@ describe("buildSeatbeltProfile", () => {
     const allowRw = [join(dir, "sbpl-extra")];
     const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir, cwd, allowRw });
     expect(sbpl).toContain("(version 1)");
-    expect(sbpl).toContain("(allow default)");
-    expect(sbpl).toContain("(deny network-outbound)");
-    expect(sbpl).toContain('(allow network-outbound (remote ip "localhost:*"))');
-    expect(sbpl).not.toContain('(remote ip "localhost:49152")');
+    expect(sbpl).toContain("(deny network*)");
+    expect(sbpl).toContain('(allow network-outbound (remote tcp "localhost:49152"))');
+    expect(sbpl).not.toContain("localhost:*");
+    expect(sbpl).not.toContain("unix-socket");
+    expect(sbpl).toContain("(deny file-write*)");
     expect(sbpl).toContain(`(deny file-read* (subpath "${join(homedir(), ".config", "orca", "secrets")}"))`);
     expect(sbpl).toContain(`(deny file-read* (subpath "${join(homedir(), ".ssh")}"))`);
-    expect(sbpl).toContain(`(deny file-write* (subpath "${homedir()}"))`);
     expect(sbpl).toContain(`(allow file-read* (subpath "${tmpDir}"))`);
     expect(sbpl).toContain(`(allow file-write* (subpath "${tmpDir}"))`);
     expect(sbpl).toContain(`(allow file-read* (subpath "${cwd}"))`);
     expect(sbpl).toContain(`(allow file-write* (subpath "${cwd}"))`);
     expect(sbpl).toContain(`(allow file-read* (subpath "${allowRw[0]}"))`);
     expect(sbpl).toContain(`(allow file-write* (subpath "${allowRw[0]}"))`);
+    // Credential denies must appear after allow rules (Seatbelt last-match-wins).
+    expect(sbpl.lastIndexOf(`(deny file-read* (subpath "${join(homedir(), ".ssh")}"))`)).toBeGreaterThan(
+      sbpl.indexOf(`(allow file-read* (subpath "${cwd}"))`),
+    );
   });
 
   it("escapes quotes in path literals", () => {
@@ -298,6 +309,250 @@ describe("launchPrivateGateway", () => {
     });
   });
 
+  it("fails closed without spawning when platform lacks Seatbelt containment or profile is missing", async () => {
+    const markerPath = join(dir, "should-never-exist.txt");
+    const scriptPath = join(dir, "touch-marker.sh");
+    writeFileSync(scriptPath, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 0\n`, { mode: 0o700 });
+    chmodSync(scriptPath, 0o700);
+
+    const originalDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    try {
+      await expect(
+        defaultLaunchRunner(
+          { bin: scriptPath, args: [], cwd: dir, env: { PATH: process.env.PATH ?? "" }, seatbeltProfile: "(version 1)" },
+          () => undefined,
+        ),
+      ).rejects.toMatchObject({ code: "private_gateway_isolation_unavailable" });
+      expect(existsSync(markerPath)).toBe(false);
+
+      const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+      await expect(
+        launchPrivateGateway({
+          ...baseLaunchArgs(),
+          opencodeBin: scriptPath,
+          fetchImpl: modelsOk as typeof fetch,
+        }),
+      ).rejects.toMatchObject({ code: "private_gateway_isolation_unavailable" });
+      expect(existsSync(markerPath)).toBe(false);
+      expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile() })).toBe(0);
+    } finally {
+      if (originalDesc) Object.defineProperty(process, "platform", originalDesc);
+    }
+
+    await expect(
+      defaultLaunchRunner(
+        { bin: scriptPath, args: [], cwd: dir, env: { PATH: process.env.PATH ?? "" }, seatbeltProfile: null },
+        () => undefined,
+      ),
+    ).rejects.toMatchObject({ code: "private_gateway_isolation_unavailable" });
+    expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it.runIf(canApplySeatbelt())("enforces real Seatbelt network port, secret read, and write boundaries on a live child", async () => {
+    const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-sbpl-cwd-")));
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-sbpl-outside-")));
+    const forbiddenServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" }).end("forbidden-loopback-reached");
+    });
+    await new Promise<void>((resolveListen) => forbiddenServer.listen(0, "127.0.0.1", resolveListen));
+    const forbiddenPort = (forbiddenServer.address() as AddressInfo).port;
+
+    const secretPath = realpathSync(envFile());
+    const scriptPath = join(allowedCwd, "seatbelt-probe.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        `#!${process.execPath}`,
+        `import { readFileSync, writeFileSync } from "node:fs";`,
+        `import { join } from "node:path";`,
+        `const cfg = JSON.parse(readFileSync(process.env.OPENCODE_CONFIG, "utf8"));`,
+        `const opts = cfg.provider["litellm-inkling"].options;`,
+        `const noncePath = opts.apiKey.slice("{file:".length, -1);`,
+        `const nonce = readFileSync(noncePath, "utf8").trim();`,
+        `const report = {};`,
+        `try {`,
+        `  const r = await fetch(opts.baseURL + "/chat/completions", {`,
+        `    method: "POST",`,
+        `    headers: { "content-type": "application/json", authorization: "Bearer " + nonce },`,
+        `    body: JSON.stringify({ model: "orca-inkling-2-mini", messages: [{ role: "user", content: "ping" }] }),`,
+        `  });`,
+        `  report.proxyStatus = r.status;`,
+        `  report.proxyBody = await r.text();`,
+        `} catch (e) { report.proxyErr = e?.cause?.code || e?.code || String(e); }`,
+        `try {`,
+        `  const r = await fetch("http://127.0.0.1:${forbiddenPort}/");`,
+        `  report.forbiddenPort = "reached:" + r.status;`,
+        `} catch (e) { report.forbiddenPort = e?.cause?.code || e?.code || String(e); }`,
+        `try {`,
+        `  readFileSync(${JSON.stringify(secretPath)}, "utf8");`,
+        `  report.secretRead = "allowed";`,
+        `} catch (e) { report.secretRead = e?.code || String(e); }`,
+        `try {`,
+        `  writeFileSync(join(${JSON.stringify(outsideDir)}, "escape.txt"), "nope");`,
+        `  report.outsideWrite = "allowed";`,
+        `} catch (e) { report.outsideWrite = e?.code || String(e); }`,
+        `try {`,
+        `  writeFileSync(join(${JSON.stringify(allowedCwd)}, "allowed.txt"), "ok");`,
+        `  report.allowedWrite = "ok";`,
+        `} catch (e) { report.allowedWrite = e?.code || String(e); }`,
+        `process.stdout.write(JSON.stringify(report));`,
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    chmodSync(scriptPath, 0o700);
+
+    const fetchImpl = async (url: string | URL | Request) => {
+      const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      if (target.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "chatcmpl-sbpl", choices: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const result = await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        cwd: allowedCwd,
+        opencodeBin: scriptPath,
+        fetchImpl: fetchImpl as typeof fetch,
+        resolvePeerPid: () => true,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.exitCode).toBe(0);
+      const report = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+      expect(report.proxyStatus).toBe(200);
+      expect(report.forbiddenPort).toBe("EPERM");
+      expect(report.secretRead).toBe("EPERM");
+      expect(report.outsideWrite).toBe("EPERM");
+      expect(report.allowedWrite).toBe("ok");
+    } finally {
+      forbiddenServer.close();
+      rmSync(allowedCwd, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts upstream 500 error bodies, 200 JSON bodies, and split-chunk 200 SSE streams without leaking sentinels", async () => {
+    const tokenMarker = ["synthetic", "fixture", "marker", "9911"].join("-");
+    const urlMarker = "https://mock-upstream-9911.invalid/v1";
+    writeFileSync(
+      envFile(),
+      `LITELLM_BASE_URL="${urlMarker}"\nLITELLM_INKLING_KEY="${tokenMarker}"\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(envFile(), 0o600);
+
+    let callIndex = 0;
+    const encoder = new TextEncoder();
+    const fetchImpl = async (url: string | URL | Request) => {
+      const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      if (target.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      callIndex += 1;
+      if (callIndex === 1) {
+        return new Response(
+          `upstream failed calling ${urlMarker} with Authorization: Bearer ${tokenMarker}`,
+          { status: 500, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (callIndex === 2) {
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-2",
+            choices: [{ message: { content: `echo ${tokenMarker} and ${urlMarker}` } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // 3rd call: SSE stream where tokenMarker and urlMarker are split across chunks.
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`data: {"delta":"start ${tokenMarker.slice(0, 12)}`));
+          controller.enqueue(encoder.encode(`${tokenMarker.slice(12)} mid ${urlMarker.slice(0, 16)}`));
+          controller.enqueue(encoder.encode(`${urlMarker.slice(16)} end"}\n\n`));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const observedBodies: string[] = [];
+    const runChild: LaunchRunner = async (req, onSpawn) => {
+      onSpawn(process.pid);
+      const parsed = JSON.parse(readFileSync(req.env.OPENCODE_CONFIG, "utf8")) as {
+        provider: Record<string, { options: { baseURL: string; apiKey: string } }>;
+      };
+      const opts = parsed.provider["litellm-inkling"].options;
+      const noncePath = opts.apiKey.slice("{file:".length, -1);
+      const nonce = readFileSync(noncePath, "utf8").trim();
+      const post = () => fetch(`${opts.baseURL}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${nonce}` },
+        body: JSON.stringify({ model: "orca-inkling-2-mini", messages: [{ role: "user", content: "hi" }] }),
+      });
+
+      const r500 = await post();
+      expect(r500.status).toBe(500);
+      const body500 = await r500.text();
+      observedBodies.push(body500);
+      expect(body500).not.toContain("upstream failed calling");
+      expect(body500).not.toContain(tokenMarker);
+      expect(body500).not.toContain(urlMarker);
+
+      const r200Json = await post();
+      expect(r200Json.status).toBe(200);
+      const body200Json = await r200Json.text();
+      observedBodies.push(body200Json);
+      expect(body200Json).not.toContain(tokenMarker);
+      expect(body200Json).not.toContain(urlMarker);
+      expect(body200Json).toContain("[REDACTED]");
+
+      const r200Sse = await post();
+      expect(r200Sse.status).toBe(200);
+      const body200Sse = await r200Sse.text();
+      observedBodies.push(body200Sse);
+      expect(body200Sse).not.toContain(tokenMarker);
+      expect(body200Sse).not.toContain(urlMarker);
+      expect(body200Sse).toContain("[REDACTED]");
+
+      return {
+        exitCode: 0,
+        stdout: `${body500}\n${body200Json}\n${body200Sse}\nchild-echo:${tokenMarker}`,
+        stderr: `err-echo:${urlMarker}`,
+      };
+    };
+
+    const result = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      fetchImpl: fetchImpl as typeof fetch,
+      resolvePeerPid: () => true,
+      runChild,
+    });
+    expect(result.ok).toBe(true);
+    expect(observedBodies).toHaveLength(3);
+    for (const surface of [...observedBodies, result.stdout, result.stderr]) {
+      expect(surface).not.toContain(tokenMarker);
+      expect(surface).not.toContain(urlMarker);
+    }
+  });
+
   it("refuses at capacity and releases its lease when the child fails", async () => {
     const config = loadGatewayConfig();
     const locks = [0, 1].map(() => acquirePrivateGatewaySlot("litellm_inkling", config, { stateFile: stateFile() }));
@@ -407,5 +662,250 @@ describe("launch CLI", () => {
     expect(child.envKeys).not.toContain("OPENCODE_CONFIG");
     expect(child.envKeys).not.toContain("LITELLM_BASE_URL");
     expect(child.envKeys).not.toContain("LITELLM_INKLING_KEY");
+  });
+
+  it("positively scrubs OPENCODE_CONFIG and gateway env vars already present in parent env", async () => {
+    const stubPath = join(dir, "stub-codex-env.mjs");
+    writeFileSync(
+      stubPath,
+      "#!/usr/bin/env node\nconsole.log(JSON.stringify({ env: process.env }));\n",
+    );
+    chmodSync(stubPath, 0o700);
+    rmSync(envFile(), { force: true });
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const prev = {
+      OPENCODE_CONFIG: process.env.OPENCODE_CONFIG,
+      LITELLM_BASE_URL: process.env.LITELLM_BASE_URL,
+      LITELLM_INKLING_KEY: process.env.LITELLM_INKLING_KEY,
+    };
+    const parentEnvValue = ["parent", "fixture", "marker", "001"].join("-");
+    process.env.OPENCODE_CONFIG = "/tmp/parent-opencode-fixture.json";
+    process.env.LITELLM_BASE_URL = "https://parent-url-fixture.invalid/v1";
+    process.env.LITELLM_INKLING_KEY = parentEnvValue;
+    try {
+      const usagePath = usageFile();
+      const result = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--usage-json", usagePath, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(0);
+      const parsed = JSON.parse(result.output.trim()) as { env: Record<string, string> };
+      expect(parsed.env.OPENCODE_CONFIG).toBeUndefined();
+      expect(parsed.env.LITELLM_BASE_URL).toBeUndefined();
+      expect(parsed.env.LITELLM_INKLING_KEY).toBeUndefined();
+      expect(result.output).not.toContain("parent-opencode-fixture");
+      expect(result.output).not.toContain("parent-url-fixture");
+      expect(result.output).not.toContain(parentEnvValue);
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("refuses a manually held sibling candidate without spawning", async () => {
+    const markerPath = join(dir, "held-spawn-marker.txt");
+    const stubPath = join(dir, "stub-held.sh");
+    writeFileSync(stubPath, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 0\n`, { mode: 0o700 });
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.admissionHolds = {
+      holds: {
+        "pause-codex": {
+          active: true,
+          target: { harness: "codex" },
+          reason: "operator pause on codex",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const usagePath = usageFile();
+    const result = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", usagePath, "--now", "1000", "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("admission_hold");
+    expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it("refuses a managed sibling candidate at its daily quota ceiling without spawning", async () => {
+    const markerPath = join(dir, "capped-spawn-marker.txt");
+    const stubPath = join(dir, "stub-capped.sh");
+    writeFileSync(stubPath, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 0\n`, { mode: 0o700 });
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "disable-cap",
+      accounts: {
+        "codex-primary": { provider: "codex", aliases: ["codex@acct0001"] },
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const cappedUsage = join(dir, "capped-usage.json");
+    writeFileSync(cappedUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "2026-12-15T10:00:00Z",
+      machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+      providers: [
+        {
+          provider: "codex",
+          state: { status: "fresh", stale: false },
+          windows: [
+            {
+              id: "weekly",
+              windowSeconds: 604800,
+              resetsAt: "2026-12-21T00:00:00Z",
+              percentUsed: 16,
+              percentRemaining: 84,
+            },
+          ],
+        },
+      ],
+    }));
+
+    const result = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", cappedUsage, "--now", decNow, "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("daily_");
+    expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it("refuses an unavailable ordinary local candidate when llama slots are full or local gateway health fails", async () => {
+    const markerPath = join(dir, "local-spawn-marker.txt");
+    const stubPath = join(dir, "stub-local.sh");
+    writeFileSync(stubPath, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 0\n`, { mode: 0o700 });
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.candidateGroups.workers = [
+      ...policy.candidateGroups.workers,
+      { harness: "opencode", provider: "local", model: "vllm/local-glm53" },
+    ];
+    policy.localGateway = {
+      healthUrl: "http://127.0.0.1:19998/health",
+      modelsUrl: "http://127.0.0.1:19998/v1/models",
+      timeoutMs: 1000,
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    // Case A: llama slots full (even with local gateway healthy).
+    const fullUsage = join(dir, "full-llama-usage.json");
+    writeFileSync(fullUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "1970-01-01T00:16:40.000Z",
+      machine: {
+        agents: 1,
+        loadPerCore: 0.5,
+        memoryFreePct: 60,
+        memoryPressure: "normal",
+        swapUsedPct: 0,
+        suiteSlotFree: true,
+        llamaParallel: 2,
+        llamaSlotsTotal: 2,
+        llamaSlotsBusy: 2,
+        llamaSlotFree: false,
+      },
+      providers: [],
+    }));
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (url: string | URL) => {
+        const target = String(url);
+        if (target.endsWith("/health")) return new Response("ok", { status: 200 });
+        if (target.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "vllm/local-glm53" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`unexpected fetch: ${target}`);
+      }) as typeof fetch;
+
+      const slotsFull = await run([
+        "launch", "--harness", "opencode", "--model", "vllm/local-glm53",
+        "--usage-json", fullUsage, "--now", "1000", "--json",
+      ]);
+      expect(slotsFull.exitCode).toBe(1);
+      expect(slotsFull.output).toContain("llama slots are full");
+      expect(existsSync(markerPath)).toBe(false);
+
+      // Case B: llama slots free, but ordinary local gateway health probe returns 503.
+      globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+      const freeUsage = usageFile();
+      const gwDown = await run([
+        "launch", "--harness", "opencode", "--model", "vllm/local-glm53",
+        "--usage-json", freeUsage, "--now", "1000", "--json",
+      ]);
+      expect(gwDown.exitCode).toBe(1);
+      expect(gwDown.output).toContain("local_gateway_unavailable");
+      expect(existsSync(markerPath)).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("applies afterExpiry policy overrides on sibling launch", async () => {
+    const markerPath = join(dir, "expiry-spawn-marker.txt");
+    const stubPath = join(dir, "stub-expiry.sh");
+    writeFileSync(stubPath, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 0\n`, { mode: 0o700 });
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const afterExpiryNow = String(Math.floor(Date.parse("2027-01-01T10:00:00Z") / 1000));
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.routing.reservePercent = 20;
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "revert-policy",
+      afterExpiry: {
+        routing: { reservePercent: 85 },
+      },
+      accounts: {},
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const postUsage = join(dir, "post-expiry-usage.json");
+    writeFileSync(postUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "2027-01-01T10:00:00Z",
+      machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+      providers: [
+        { provider: "codex", state: { status: "fresh", stale: false }, windows: [{ id: "all", percentRemaining: 80 }] },
+      ],
+    }));
+
+    const result = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", postUsage, "--now", afterExpiryNow, "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("85% reserve");
+    expect(existsSync(markerPath)).toBe(false);
   });
 });
