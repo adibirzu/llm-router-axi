@@ -27,8 +27,32 @@ export const LOCAL_MODEL_UNAVAILABLE = "local_model_unavailable";
 const DEFAULT_TIMEOUT_MS = 3000;
 const MAX_RESPONSE_BYTES = 65_536;
 
-function sanitizeUrlString(raw: string): string {
-  return raw.replace(/\/\/[^/@]+@/g, "//***@");
+/**
+ * A diagnostic label that never carries credentials: scheme and host only —
+ * no userinfo, path, query, or fragment. Refusal details flow into the
+ * `check --force-override` audit row, so AGENTS.md requires them to be
+ * credential-free; a query string or path can carry a secret.
+ */
+function diagnosticLabel(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    // An unparseable target: never echo the raw string (it may carry
+    // credentials in a query the URL parser cannot even classify).
+    return "unparseable target";
+  }
+}
+
+/**
+ * A safe exception diagnostic: the error class and an errno-style code only —
+ * never raw message text, which can carry the URL or response content.
+ */
+function errorDetail(error: unknown): string {
+  const name = error instanceof Error ? error.name : "Error";
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(code)) return `${name} ${code}`;
+  return name;
 }
 
 interface GatewayUrlCheck {
@@ -47,9 +71,9 @@ function validateGatewayUrl(raw: string): GatewayUrlCheck {
   try {
     parsed = new URL(raw);
   } catch {
-    return { ok: false, detail: "invalid URL", safeLabel: sanitizeUrlString(raw) };
+    return { ok: false, detail: "invalid URL", safeLabel: diagnosticLabel(raw) };
   }
-  const safeLabel = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+  const safeLabel = diagnosticLabel(raw);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false, detail: "disallowed scheme", safeLabel };
   }
@@ -82,7 +106,7 @@ async function fetchOk(url: string, timeoutMs: number): Promise<string | null> {
     if (!response.ok) return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} answered ${response.status}`;
     return null;
   } catch (error) {
-    const detail = sanitizeUrlString(error instanceof Error ? error.message : String(error));
+    const detail = errorDetail(error);
     return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} (${detail})`;
   } finally {
     clearTimeout(timer);
@@ -126,7 +150,7 @@ async function fetchModels(url: string, timeoutMs: number): Promise<ModelList> {
     }
     return { refusal: null, ids };
   } catch (error) {
-    const detail = sanitizeUrlString(error instanceof Error ? error.message : String(error));
+    const detail = errorDetail(error);
     return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (${detail})`, ids: new Set() };
   } finally {
     clearTimeout(timer);
@@ -149,7 +173,7 @@ export async function prepareLocalGateway(
   const timeoutMs = configured?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const healthUrl = resolve(env["LLM_ROUTER_LOCAL_HEALTH_URL"], configured?.healthUrl);
   const modelsUrl = resolve(env["LLM_ROUTER_LOCAL_MODELS_URL"], configured?.modelsUrl);
-  const modelsSafeLabel = modelsUrl ? sanitizeUrlString(modelsUrl) : "";
+  const modelsSafeLabel = modelsUrl ? diagnosticLabel(modelsUrl) : "";
 
   const gatewayRefusal = healthUrl ? await fetchOk(healthUrl, timeoutMs) : null;
   let models: ModelList | null = null;
