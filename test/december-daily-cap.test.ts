@@ -9,6 +9,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   admissionHoldRefusal,
   applyAfterExpiry,
+  canonicalAccount,
+  candidatePoolFromPolicy,
   dayKeyFor,
   dayStartUtc,
   loadLedger,
@@ -2228,3 +2230,181 @@ describe("orca-worker-guard arg validation (P3-11)", () => {
     expect(res.stderr).not.toContain("Error:");
   });
 });
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — daily-ceiling hardening (cluster CR-A)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: daily-ceiling hardening (CR-A)", () => {
+  it("CR-A/3: the gate refuses a telemetry document older than the age limit even when its rows say fresh", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    // Rows are fresh-flagged, but the document is an hour old (limit 300s):
+    // a live usage-axi response can look like this, and orca-guard reserves
+    // without the selector's readiness check.
+    const oldDoc = sandbox.writeJson("usage-old-doc.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW - 3600) * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    const result = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", oldDoc, "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(receipt["code"]).toBe("telemetry_stale");
+    expect(holdingReservationsCount()).toBe(0);
+  });
+
+  it("CR-A/2: canonicalAccount resolves account identity even when the ceiling is disabled", () => {
+    const policy = withCeiling(basePolicy(), { ...CEILING, enabled: false }) as unknown as Policy;
+    expect(canonicalAccount(policy, "claude")?.id).toBe("claude-primary");
+    expect(canonicalAccount(policy, "claude@acct0001")?.id).toBe("claude-primary");
+  });
+
+  it("CR-A/2: an account-targeted hold still refuses when the ceiling is disabled", async () => {
+    const policy = withCeiling(basePolicy([CLAUDE_CAND]), { ...CEILING, enabled: false });
+    policy.admissionHolds = {
+      holds: {
+        byAccount: { active: true, target: { accountId: "claude-primary" }, reason: "account hold", noAutoExpiry: true },
+      },
+    };
+    writePolicy(policy);
+    const result = await routeShip(fixture([cappedRow(3)]), ["--json"]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("admission_hold");
+    expect(result.output).toContain("account hold");
+  });
+
+  it("CR-A/5: a same-day cycle keeps its observed peak across reads", async () => {
+    writePolicy(withCeiling(basePolicy([CLAUDE_CAND])));
+    // A daily window starting at the Bucharest day boundary: the whole cycle
+    // is today, so the first observation is exact (case 1).
+    const dayRow = (usedPct: number): Json =>
+      cappedRow(usedPct, { id: "daily", windowSeconds: 86400, resetsAt: "2026-12-16T00:00:00Z" });
+    const first = fixture([dayRow(10)]);
+    await reserveOne(first);
+    // A later, lower reading of the same cycle must not erase the peak.
+    const second = fixture([dayRow(3)]);
+    const again = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", second, "--now", String(NOW), "--json",
+    ]);
+    const receipt = JSON.parse(again.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(receipt["code"]).toBe("daily_ceiling_exceeded");
+  });
+
+  it("CR-A/6: a repeated completion call does not reopen a reconciled reservation", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id = await reserveOne(path);
+    const after = sandbox.writeJson("usage-after-cr6.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 10) * 1000).toISOString(),
+      providers: [cappedRow(9)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id, after, NOW + 10);
+    expect(done).toMatchObject({ status: "reconciled" });
+    // A retry after telemetry went unavailable must keep the terminal result:
+    // re-entering the pending branch would count the hold a second time on
+    // top of the already-folded floor.
+    const staleDoc = sandbox.writeJson("usage-stale-cr6.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW - 600) * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    const retry = await reconcile(id, staleDoc, NOW + 20);
+    expect(retry).toMatchObject({ status: "reconciled" });
+    expect(loadLedger().reservations[id]?.status).toBe("reconciled");
+  });
+
+  it("CR-A/9+25: a sample stamped before the recorded completion keeps the hold; a retry cannot move the boundary", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id = await reserveOne(path);
+    // Stamped one second before the reconcile time: recent, but it cannot
+    // show the completed work.
+    const preCompletion = sandbox.writeJson("usage-pre-completion.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 899) * 1000).toISOString(),
+      providers: [cappedRow(9)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id, preCompletion, NOW + 900);
+    expect(done).toMatchObject({ status: "reconcile_pending" });
+    // A retry with a post-completion sample closes it against the FIRST
+    // recorded completion time, not the retry time.
+    const postCompletion = sandbox.writeJson("usage-post-completion.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 950) * 1000).toISOString(),
+      providers: [cappedRow(9)],
+      machine: HEALTHY_MACHINE,
+    });
+    const retry = await reconcile(id, postCompletion, NOW + 1000);
+    expect(retry).toMatchObject({ status: "reconciled" });
+  });
+
+  it("CR-A/1: reconcile keeps the hold when the telemetry document has no row for the account", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id = await reserveOne(path);
+    // A fresh document that simply carries no claude row: closing the hold
+    // here would zero it without any evidence of the reserved work.
+    const otherRow = sandbox.writeJson("usage-other-account.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 10) * 1000).toISOString(),
+      providers: [fresh("grok", 90)],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id, otherRow, NOW + 10);
+    expect(done).toMatchObject({ status: "reconcile_pending" });
+    expect(loadLedger().reservations[id]?.status).toBe("reconcile_pending");
+  });
+
+  it("CR-A/1: reconcile keeps the hold when a tracked window is absent from the read", async () => {
+    writePolicy(withCeiling(basePolicy()));
+    const path = fixture([cappedRow(3)]);
+    const id = await reserveOne(path);
+    // The row exists and is fresh, but the tracked "weekly" window is gone:
+    // the start snapshot alone must not close the reservation.
+    const noWindow = sandbox.writeJson("usage-no-window.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 10) * 1000).toISOString(),
+      providers: [{
+        provider: "claude@acct0001",
+        state: { status: "fresh", stale: false },
+        windows: [{ id: "monthly", windowSeconds: 2592000, resetsAt: "2027-01-01T00:00:00Z", percentUsed: 9, percentRemaining: 91 }],
+      }],
+      machine: HEALTHY_MACHINE,
+    });
+    const done = await reconcile(id, noWindow, NOW + 10);
+    expect(done).toMatchObject({ status: "reconcile_pending" });
+    expect(loadLedger().reservations[id]?.status).toBe("reconcile_pending");
+  });
+
+  it("CR-A/8: an ambiguous opencode pool match derives the candidate pool, a unique one keeps the declared pool", () => {
+    const policy = basePolicy() as unknown as Policy;
+    // The default workers group declares both opencode-go and free opencode
+    // candidates: the (harness, provider) match is ambiguous, so an unlisted
+    // free model must derive the free pool instead of inheriting the first
+    // declared (paid) pool and being wrongly caught by a paid-pool hold.
+    expect(candidatePoolFromPolicy(policy, "opencode", "opencode", "opencode/unlisted-model")).toBe("opencode");
+    // An exact declared match still resolves through the policy.
+    expect(candidatePoolFromPolicy(policy, "opencode", "opencode", "opencode-go/deepseek-v4.1-flash")).toBe("opencode-go");
+    // A single-pool match is unchanged.
+    expect(candidatePoolFromPolicy(policy, "agy", "agy", undefined)).toBe("gemini");
+  });
+});
+
+/** Reservations still holding budget in the persisted ledger. */
+function holdingReservationsCount(): number {
+  const ledger = loadLedger();
+  return Object.values(ledger.reservations).filter(
+    (reservation) => reservation.status === "active" || reservation.status === "reconcile_pending",
+  ).length;
+}
