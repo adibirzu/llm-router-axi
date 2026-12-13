@@ -677,6 +677,7 @@ export function selectProfiles(params: {
     if (provider === LOCAL_PROVIDER) {
       const slotRefusal = params.localRefusal ?? null;
       const gatewayRefusal = params.localRefusalFor ?? (() => null);
+      const eligibleLocalProfiles: EngineProfile[] = [];
       for (const profile of providerProfiles) {
         const refusal = slotRefusal ?? gatewayRefusal(profile) ?? null;
         const detail = refusal ?? "unmetered local provider";
@@ -689,9 +690,13 @@ export function selectProfiles(params: {
           detail,
           spendPriority: null,
         });
+        if (refusal === null) eligibleLocalProfiles.push(profile);
       }
-      if (slotRefusal === null && !providerProfiles.some((profile) => gatewayRefusal(profile) !== null)) {
-        eligibleProviders.push({ provider, profiles: providerProfiles, telemetry: { provider } });
+      // The group carries the eligible local models even when a sibling is
+      // refused (e.g. the gateway lists one model but not the other); a
+      // shared slot refusal still excludes every local profile.
+      if (slotRefusal === null && eligibleLocalProfiles.length > 0) {
+        eligibleProviders.push({ provider, profiles: eligibleLocalProfiles, telemetry: { provider } });
       }
       continue;
     }
