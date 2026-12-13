@@ -266,6 +266,12 @@ export const POLICY_SCHEMA = {
         "Optional Jev settings. Absent means every Jev hook is disabled.",
     },
     kinds: { $ref: "#/definitions/kinds" },
+    privateGateways: {
+      type: "object",
+      additionalProperties: { $ref: "#/definitions/privateGatewayConfig" },
+      description:
+        "Optional private gateways, keyed by name. Candidates reference one by name via `privateGateway`.",
+    },
     admissionHolds: {
       type: "object",
       additionalProperties: false,
@@ -440,6 +446,12 @@ export const POLICY_SCHEMA = {
         needs: {
           type: "array",
           items: { type: "string", minLength: 1 },
+        },
+        privateGateway: {
+          type: "string",
+          minLength: 1,
+          description:
+            "Name of a `privateGateways` entry this candidate routes through.",
         },
         worktreeOnly: {
           type: "boolean",
@@ -655,6 +667,68 @@ export const POLICY_SCHEMA = {
         architecture: { $ref: "#/definitions/kindLanes" },
         admin: { $ref: "#/definitions/kindLanes" },
       },
+    },
+    privateGatewayConfig: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "alias",
+        "envFile",
+        "baseUrlVar",
+        "apiKeyVar",
+        "maxConcurrent",
+        "noFallback",
+      ],
+      properties: {
+        alias: {
+          type: "string",
+          minLength: 1,
+          description: "Exact model id served by the gateway.",
+        },
+        envFile: {
+          type: "string",
+          minLength: 1,
+          description: "Path (or ~/-rooted path) of the 0600 env file carrying the credentials.",
+        },
+        baseUrlVar: {
+          type: "string",
+          minLength: 1,
+          description: "Variable name inside the env file carrying the base URL.",
+        },
+        apiKeyVar: {
+          type: "string",
+          minLength: 1,
+          description: "Variable name inside the env file carrying the API key.",
+        },
+        backendId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "Optional authoritative shared backend identifier so distinct gateway aliases or URLs targeting the same physical backend share the hard concurrency ceiling.",
+        },
+        requireMode: {
+          const: "0600",
+          description: "Mode the env file must carry; only 0600 is meaningful.",
+        },
+        maxConcurrent: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2,
+          description: "Maximum concurrent leases the gateway may hold at once (hard ceiling 2).",
+        },
+        noFallback: {
+          type: "boolean",
+          description:
+            "When true, the route refuses instead of falling back to another lane.",
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 1,
+          description: "Timeout (ms) for the /models availability check (default 3000).",
+        },
+      },
+      description:
+        "A private gateway: a loopback OpenCode provider backed by an on-box LLM.",
     },
   },
 } as const;

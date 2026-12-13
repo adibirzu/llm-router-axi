@@ -150,6 +150,12 @@ type RouteLaneParams = LaneTarget & {
   state: EngineState;
   now: number;
   home: string;
+  /**
+   * Per-gateway verdicts for the candidates in this lane (`null` = ready,
+   * a string = refused). A candidate without a `privateGateway` never reads
+   * it. Absent means no private-gateway candidate is expected.
+   */
+  privateGatewayRefusals?: ReadonlyMap<string, string | null>;
   /** Persist a daily-ceiling reservation for the admitted candidate. */
   reserve?: boolean;
   /** Task id recorded on the reservation. */
@@ -257,9 +263,16 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
+  const declaredPrimary = routed[0];
+  const declaredPrimaryGateway = declaredPrimary?.candidate.privateGateway;
+  const primaryNoFallback =
+    declaredPrimary !== undefined &&
+    declaredPrimaryGateway !== undefined &&
+    policy.privateGateways?.[declaredPrimaryGateway]?.noFallback === true;
+
   const unknownQuotaAllow = (candidate: Candidate): boolean =>
     candidate.unknownQuota?.allow === true;
-  if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
+  if (!primaryNoFallback && (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring)) {
     // A fenced candidate is already refused: its telemetry is never read, so
     // a malformed row for it cannot break the ranking of the rest. A
     // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
@@ -375,9 +388,17 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     state,
     home,
     localRefusal: llamaSlotRefusal(policy.capacity, gauges),
+    privateGatewayRefusalFor: (profile: EngineProfile) => {
+      if (!profile.privateGateway) return null;
+      if (!params.privateGatewayRefusals || !params.privateGatewayRefusals.has(profile.privateGateway)) {
+        return "private_gateway_unverified";
+      }
+      return params.privateGatewayRefusals.get(profile.privateGateway);
+    },
     ...(params.localGateway ? { localRefusalFor: (profile: EngineProfile) => localGatewayRefusal(params.localGateway as LocalGatewayVerdict, profile) } : {}),
     ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
   };
+  const primary = declaredPrimary;
   let pool = open;
   let report: SelectionReport;
   let reservation: LedgerReservation | undefined;
@@ -401,6 +422,9 @@ export function routeLane(params: RouteLaneParams): RouterResult {
           state,
         };
     if (!report.ok || !report.selected) break;
+    // A noFallback private gateway refuses the route if the primary was not
+    // selected — never persist a daily-ceiling reservation for a fallback.
+    if (primaryNoFallback && report.selected !== primary.profile) break;
     if (!params.reserve) break;
     // Re-gate atomically with the reservation: a racing consumer may have
     // taken the remaining budget after the pre-gate.
@@ -443,6 +467,31 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     ...(reservation ? { reservation } : {}),
     ...(gateSummary ? { dailyCeiling: gateSummary } : {}),
   };
+  // A noFallback private gateway is a route-only binding: a fallback on the
+  // same lane refuses the route outright rather than quietly rerouting to a
+  // different provider. The primary (chain-leading) candidate owns the
+  // refusal when the gateway is refused.
+  if (primaryNoFallback && report.selected !== primary.profile) {
+    const eval0 = result.evaluations.find((item) => item.profile === primary.profile);
+    // Preserve learned cooldown evidence while restoring input LRU/rotation fields on refusal.
+    const preservedState: EngineState = {
+      version: 1,
+      sequence: state.sequence,
+      lastSelected: { ...state.lastSelected },
+      profileLastSelected: { ...state.profileLastSelected },
+      cooldowns: Object.fromEntries(
+        Object.entries(report.state.cooldowns).map(([key, value]) => [key, { ...value }]),
+      ),
+    };
+    result.report = {
+      ok: false,
+      exitCode: 3,
+      reason: eval0?.detail ?? report.reason,
+      evaluations: report.evaluations,
+      state: preservedState,
+    };
+    return result;
+  }
   if (!report.ok || !report.selected) {
     return result;
   }
@@ -489,16 +538,24 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     },
   };
 
-  const selectedIdentity = profileIdentity(report.selected);
-  for (let index = 0; index < routed.length; index++) {
-    if (index === selectedIndex) continue;
-    const route = routed[index];
-    if (!route) continue;
-    if (profileIdentity(route.profile) === selectedIdentity) continue;
-    const evaluation = byProfile.get(route.profile);
-    if (!evaluation?.eligible) continue;
-    decision.fallbacks.push(describe(route));
-    if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
+  const selectedGateway = selectedRoute.candidate.privateGateway;
+  const selectedNoFallback =
+    selectedGateway !== undefined &&
+    policy.privateGateways?.[selectedGateway]?.noFallback === true;
+  // A noFallback private gateway owns the route outright: it never reports
+  // fallback candidates, even when siblings are eligible.
+  if (!selectedNoFallback) {
+    const selectedIdentity = profileIdentity(report.selected);
+    for (let index = 0; index < routed.length; index++) {
+      if (index === selectedIndex) continue;
+      const route = routed[index];
+      if (!route) continue;
+      if (profileIdentity(route.profile) === selectedIdentity) continue;
+      const evaluation = byProfile.get(route.profile);
+      if (!evaluation?.eligible) continue;
+      decision.fallbacks.push(describe(route));
+      if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
+    }
   }
 
   result.decision = decision;

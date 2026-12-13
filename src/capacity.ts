@@ -132,7 +132,7 @@ export function localSlotRefusal(
   quota: QuotaRead,
   profiles: EngineProfile[],
 ): string | null {
-  if (!profiles.some((profile) => profile.provider === LOCAL_PROVIDER)) return null;
+  if (!profiles.some((profile) => profile.provider === LOCAL_PROVIDER && !profile.privateGateway)) return null;
   return llamaSlotRefusal(policy.capacity, mergeGauges(quota));
 }
 

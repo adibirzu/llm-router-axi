@@ -1,8 +1,10 @@
 import { AxiError } from "axi-sdk-js";
 
-import { loadEffectivePolicy } from "../policy/index.js";
+import { loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
+import { preparePrivateGateways } from "../private-gateway.js";
+import type { Candidate, Policy } from "../policy/types.js";
 import type { Family } from "../families.js";
-import type { Policy } from "../policy/types.js";
+import { resolveSeatLane } from "../seats.js";
 import { applyAfterExpiry, cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import { prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
@@ -71,6 +73,8 @@ export async function evaluateDescriptor(
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
+  const laneCandidates = laneCandidatesFor(policy, request);
+  const privateGatewayRefusals = await preparePrivateGateways(policy, laneCandidates);
   const localGateway: LocalGatewayVerdict = await prepareLocalGateway(policy);
 
   const result = withStateLock(() => {
@@ -88,6 +92,7 @@ export async function evaluateDescriptor(
       state,
       now,
       home: homeDir(),
+      privateGatewayRefusals,
     });
     try {
       accept?.(evaluation);
@@ -112,6 +117,30 @@ export async function evaluateDescriptor(
   });
 
   return { policy, result, now };
+}
+
+/**
+ * The lane's candidate list as `routeLane` will resolve it, computed safely:
+ * when the lane cannot be resolved (an unknown seat or kind) the list is
+ * empty, so `routeLane` throws its normal VALIDATION_ERROR.
+ */
+function laneCandidatesFor(policy: Policy, request: DescriptorRequest): Candidate[] {
+  const project = request.project;
+  const projectRule = project && policy.projects && Object.hasOwn(policy.projects, project)
+    ? policy.projects[project]
+    : undefined;
+  const lane = request.seat !== undefined
+    ? resolveSeatLane(policy, request.seat, request.difficulty)
+    : policy.kinds[request.kind]?.[request.difficulty];
+  if (!lane) return [];
+  const candidates = resolveLaneCandidates(policy, {
+    effort: projectRule?.effort ?? lane.effort,
+    candidates: projectRule?.candidateGroup
+      ? [projectRule.candidateGroup]
+      : projectRule?.candidates ?? lane.candidates,
+  });
+  const fence = projectRule?.excludeHarnesses ?? [];
+  return fence.length === 0 ? candidates : candidates.filter((c) => !fence.includes(c.harness));
 }
 
 function laneTarget(request: LaneTarget): LaneTarget {

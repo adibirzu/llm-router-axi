@@ -222,6 +222,6 @@ export function localGatewayRefusal(
   verdict: LocalGatewayVerdict,
   profile: EngineProfile,
 ): string | null {
-  if (profile.provider !== LOCAL_PROVIDER) return null;
+  if (profile.provider !== LOCAL_PROVIDER || profile.privateGateway) return null;
   return verdict.gatewayRefusal ?? verdict.modelRefusal(profile.model);
 }

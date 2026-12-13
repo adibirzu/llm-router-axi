@@ -29,6 +29,12 @@ export interface EngineProfile {
   poolWindows?: string[];
   /** Human pool name used only when a diagnostic must name a multi-window pool. */
   poolLabel?: string;
+  /**
+   * The private gateway this profile routes through (a loopback OpenCode
+   * provider). Stripped from the launch profile like the pricing fields; a
+   * diagnostic may still name it.
+   */
+  privateGateway?: string;
 }
 
 export interface EngineSettings {
@@ -200,7 +206,7 @@ export function classifyEvidence(text: string): string | null {
   return match ? match[0] : null;
 }
 
-/** The launch shape: pricing declarations never reach stdout. */
+/** The launch shape: pricing and gateway declarations never reach stdout. */
 function cleanProfile(profile: EngineProfile): EngineProfile {
   return {
     harness: profile.harness,
@@ -622,6 +628,13 @@ export function selectProfiles(params: {
    */
   localRefusal?: string | null;
   /**
+   * Why a private-gateway local candidate cannot launch right now, or null
+   * when the gateway is ready. Consulted per profile; a profile without a
+   * `privateGateway` never calls it. Omitting the callback or returning
+   * `undefined` fails closed (`private_gateway_unverified`).
+   */
+  privateGatewayRefusalFor?: (profile: EngineProfile) => string | null | undefined;
+  /**
    * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
    * fresh provider telemetry carries no quota figure at all (no numeric
    * window or pool percentage, semantics not `known`) is admitted at cost 0
@@ -679,8 +692,21 @@ export function selectProfiles(params: {
       const gatewayRefusal = params.localRefusalFor ?? (() => null);
       const eligibleLocalProfiles: EngineProfile[] = [];
       for (const profile of providerProfiles) {
-        const refusal = slotRefusal ?? gatewayRefusal(profile) ?? null;
-        const detail = refusal ?? "unmetered local provider";
+        const privateGateway = profile.privateGateway;
+        let refusal: string | null;
+        if (privateGateway) {
+          if (!params.privateGatewayRefusalFor) {
+            refusal = "private_gateway_unverified";
+          } else {
+            const verdict = params.privateGatewayRefusalFor(profile);
+            refusal = verdict === undefined ? "private_gateway_unverified" : verdict;
+          }
+        } else {
+          refusal = slotRefusal ?? gatewayRefusal(profile) ?? null;
+        }
+        const detail = privateGateway
+          ? (refusal ?? "private gateway ready")
+          : (refusal ?? "unmetered local provider");
         evaluations.push({
           profile,
           provider,
@@ -694,8 +720,8 @@ export function selectProfiles(params: {
       }
       // The group carries the eligible local models even when a sibling is
       // refused (e.g. the gateway lists one model but not the other); a
-      // shared slot refusal still excludes every local profile.
-      if (slotRefusal === null && eligibleLocalProfiles.length > 0) {
+      // private-gateway profile is independent of shared local llama slots.
+      if (eligibleLocalProfiles.length > 0) {
         eligibleProviders.push({ provider, profiles: eligibleLocalProfiles, telemetry: { provider } });
       }
       continue;
