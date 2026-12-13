@@ -498,6 +498,8 @@ export function canApplySeatbelt(): boolean {
 
 const SHEBANG_HEADER_BYTES = 512;
 const MAX_SHEBANG_DEPTH = 8;
+const MAX_ENV_PARSE_STEPS = 256;
+const DARWIN_DEFAULT_PATH = "/usr/bin:/bin";
 
 function isExecutableRegularFile(candidate: string): boolean {
   try {
@@ -515,7 +517,8 @@ function resolveExecutablePath(bin: string, cwd: string, pathEnv: string | undef
     const candidate = resolve(cwd, bin);
     return isExecutableRegularFile(candidate) ? candidate : null;
   }
-  for (const dirEntry of (pathEnv ?? "").split(delimiter)) {
+  const searchPath = pathEnv === undefined ? DARWIN_DEFAULT_PATH : pathEnv;
+  for (const dirEntry of searchPath.split(delimiter)) {
     if (dirEntry.length === 0) continue;
     const candidate = resolve(cwd, dirEntry, bin);
     if (isExecutableRegularFile(candidate)) return candidate;
@@ -523,83 +526,250 @@ function resolveExecutablePath(bin: string, cwd: string, pathEnv: string | undef
   return null;
 }
 
+function splitEnvString(raw: string, initialEnv: ReadonlyMap<string, string>): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let hasCurrent = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === undefined) break;
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        const next = raw[i + 1];
+        if (next === "'" || next === "\\") {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        const next = raw[i + 1];
+        i += 1;
+        switch (next) {
+          case "f": current += "\f"; break;
+          case "n": current += "\n"; break;
+          case "r": current += "\r"; break;
+          case "t": current += "\t"; break;
+          case "v": current += "\v"; break;
+          case "#": current += "#"; break;
+          case "$": current += "$"; break;
+          case "_": current += " "; break;
+          case '"': current += '"'; break;
+          case "'": current += "'"; break;
+          case "\\": current += "\\"; break;
+          default: return null;
+        }
+        continue;
+      }
+      if (ch === "$") {
+        if (raw[i + 1] !== "{") return null;
+        const closeIdx = raw.indexOf("}", i + 2);
+        if (closeIdx === -1) return null;
+        const varName = raw.slice(i + 2, closeIdx);
+        if (varName.length === 0) return null;
+        current += initialEnv.get(varName) ?? "";
+        i = closeIdx;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t") {
+      if (hasCurrent) {
+        tokens.push(current);
+        current = "";
+        hasCurrent = false;
+      }
+      continue;
+    }
+    if (ch === "#" && !hasCurrent) {
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasCurrent = true;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) return null;
+      const next = raw[i + 1];
+      i += 1;
+      if (next === "c") {
+        break;
+      }
+      if (next === "_") {
+        if (hasCurrent) {
+          tokens.push(current);
+          current = "";
+          hasCurrent = false;
+        }
+        continue;
+      }
+      hasCurrent = true;
+      switch (next) {
+        case "f": current += "\f"; break;
+        case "n": current += "\n"; break;
+        case "r": current += "\r"; break;
+        case "t": current += "\t"; break;
+        case "v": current += "\v"; break;
+        case "#": current += "#"; break;
+        case "$": current += "$"; break;
+        case '"': current += '"'; break;
+        case "'": current += "'"; break;
+        case "\\": current += "\\"; break;
+        default: return null;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      if (raw[i + 1] !== "{") return null;
+      const closeIdx = raw.indexOf("}", i + 2);
+      if (closeIdx === -1) return null;
+      const varName = raw.slice(i + 2, closeIdx);
+      if (varName.length === 0) return null;
+      current += initialEnv.get(varName) ?? "";
+      hasCurrent = true;
+      i = closeIdx;
+      continue;
+    }
+    current += ch;
+    hasCurrent = true;
+  }
+
+  if (quote !== null) return null;
+  if (hasCurrent) tokens.push(current);
+  return tokens;
+}
+
 function parseEnvTarget(
   args: string[],
-  pathEnv: string | undefined,
-): { target: string; pathEnv: string | undefined } | null {
-  let effectivePath = pathEnv;
+  initialEnv: ReadonlyMap<string, string>,
+): { target: string; searchPath: string | undefined; childEnv: Map<string, string> } | null {
+  const effectiveEnv = new Map<string, string>(initialEnv);
+  let altPath: string | undefined;
   let endOfOptions = false;
+  let steps = 0;
   const queue = [...args];
+
   for (let i = 0; i < queue.length; i += 1) {
+    steps += 1;
+    if (steps > MAX_ENV_PARSE_STEPS) return null;
     const token = queue[i];
     if (token === undefined) break;
+
     if (!endOfOptions) {
       if (token === "--") {
         endOfOptions = true;
         continue;
       }
-      if (token === "-" || token === "-i" || token === "--ignore-environment") {
-        effectivePath = undefined;
-        continue;
-      }
-      if (token === "-S" || token === "--split-string") {
-        continue;
-      }
-      if (token.startsWith("--split-string=")) {
-        const splitTokens = token.slice("--split-string=".length).trim().split(/\s+/).filter(Boolean);
-        queue.splice(i + 1, 0, ...splitTokens);
-        continue;
-      }
-      if (token.startsWith("-S") && token.length > 2) {
-        const splitTokens = token.slice(2).trim().split(/\s+/).filter(Boolean);
-        queue.splice(i + 1, 0, ...splitTokens);
-        continue;
-      }
-      if (token === "-P") {
-        if (i + 1 >= queue.length) return null;
-        effectivePath = queue[i + 1];
-        i += 1;
-        continue;
-      }
-      if (token.startsWith("-P") && token.length > 2) {
-        effectivePath = token.slice(2);
-        continue;
-      }
-      if (
-        token === "-u" ||
-        token === "-C" ||
-        token === "--unset" ||
-        token === "--chdir" ||
-        token === "--block-signal" ||
-        token === "--default-signal" ||
-        token === "--ignore-signal"
-      ) {
-        if (i + 1 >= queue.length) return null;
-        i += 1;
+      if (token === "-") {
+        effectiveEnv.clear();
         continue;
       }
       if (token.startsWith("-") && token.length > 1) {
-        if (!token.startsWith("--") && token.includes("i")) {
-          effectivePath = undefined;
+        if (token.startsWith("--")) return null;
+        for (let j = 1; j < token.length; j += 1) {
+          const opt = token[j];
+          const rest = token.slice(j + 1);
+          if (opt === "i") {
+            effectiveEnv.clear();
+            continue;
+          }
+          if (opt === "v") {
+            continue;
+          }
+          if (opt === "u") {
+            let name: string | undefined;
+            if (rest.length > 0) {
+              name = rest;
+            } else {
+              if (i + 1 >= queue.length) return null;
+              i += 1;
+              name = queue[i];
+            }
+            if (!name || name.includes("=")) return null;
+            effectiveEnv.delete(name);
+            break;
+          }
+          if (opt === "P") {
+            let nextAltPath: string | undefined;
+            if (rest.length > 0) {
+              nextAltPath = rest;
+            } else {
+              if (i + 1 >= queue.length) return null;
+              i += 1;
+              nextAltPath = queue[i];
+            }
+            if (nextAltPath === undefined) return null;
+            altPath = nextAltPath;
+            break;
+          }
+          if (opt === "S") {
+            let splitRaw: string | undefined;
+            if (rest.length > 0) {
+              splitRaw = rest;
+            } else {
+              if (i + 1 >= queue.length) return null;
+              i += 1;
+              splitRaw = queue[i];
+            }
+            if (splitRaw === undefined) return null;
+            const splitTokens = splitEnvString(splitRaw, initialEnv);
+            if (!splitTokens) return null;
+            queue.splice(i + 1, 0, ...splitTokens);
+            break;
+          }
+          return null;
         }
         continue;
       }
     }
-    if (!token.includes("/") && token.includes("=") && !token.startsWith("=")) {
-      if (token.startsWith("PATH=")) {
-        effectivePath = token.slice("PATH=".length);
-      }
+
+    if (token.startsWith("=")) return null;
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0) {
+      endOfOptions = true;
+      const name = token.slice(0, eqIdx);
+      const value = token.slice(eqIdx + 1);
+      effectiveEnv.set(name, value);
       continue;
     }
-    return { target: token, pathEnv: effectivePath };
+
+    return {
+      target: token,
+      searchPath: altPath !== undefined ? altPath : effectiveEnv.get("PATH"),
+      childEnv: effectiveEnv,
+    };
   }
+
   return null;
 }
 
 function validateExecutableHeader(
   execPath: string,
   cwd: string,
-  pathEnv: string | undefined,
+  env: ReadonlyMap<string, string>,
   visited: Set<string>,
   depth: number,
 ): boolean {
@@ -635,10 +805,8 @@ function validateExecutableHeader(
   const nlIdx = head.indexOf("\n");
   const rawFirstLine = nlIdx === -1 ? head.slice(2) : head.slice(2, nlIdx);
   if (rawFirstLine.includes("\0")) return false;
-  const firstLine = rawFirstLine.replace(/\r$/, "").trim();
-  if (firstLine.length === 0) return false;
 
-  const tokens = firstLine.split(/\s+/).filter(Boolean);
+  const tokens = rawFirstLine.split(/[ \t]+/).filter((token) => token.length > 0);
   const interp = tokens[0];
   if (!interp) return false;
 
@@ -648,25 +816,33 @@ function validateExecutableHeader(
   const nextVisited = new Set(visited);
   nextVisited.add(canonical);
 
-  if (!validateExecutableHeader(interpPath, cwd, pathEnv, nextVisited, depth + 1)) {
+  if (!validateExecutableHeader(interpPath, cwd, env, nextVisited, depth + 1)) {
     return false;
   }
 
   if (basename(interpPath) === "env") {
-    const envTarget = parseEnvTarget(tokens.slice(1), pathEnv);
+    const envTarget = parseEnvTarget(tokens.slice(1), env);
     if (!envTarget) return false;
-    const resolvedTarget = resolveExecutablePath(envTarget.target, cwd, envTarget.pathEnv);
+    const resolvedTarget = resolveExecutablePath(envTarget.target, cwd, envTarget.searchPath);
     if (!resolvedTarget) return false;
-    return validateExecutableHeader(resolvedTarget, cwd, envTarget.pathEnv, nextVisited, depth + 1);
+    return validateExecutableHeader(resolvedTarget, cwd, envTarget.childEnv, nextVisited, depth + 1);
   }
 
   return true;
 }
 
-function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | undefined): boolean {
-  const execPath = resolveExecutablePath(bin, cwd, pathEnv);
+function isResolvableExecutable(
+  bin: string,
+  cwd: string,
+  env: Record<string, string | undefined>,
+): boolean {
+  const envMap = new Map<string, string>();
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") envMap.set(key, value);
+  }
+  const execPath = resolveExecutablePath(bin, cwd, envMap.get("PATH"));
   if (!execPath) return false;
-  return validateExecutableHeader(execPath, cwd, pathEnv, new Set<string>(), 0);
+  return validateExecutableHeader(execPath, cwd, envMap, new Set<string>(), 0);
 }
 
 /**
@@ -704,7 +880,7 @@ export function defaultLaunchRunner(
       ),
     );
   }
-  if (!isResolvableExecutable(req.bin, req.cwd, req.env.PATH)) {
+  if (!isResolvableExecutable(req.bin, req.cwd, req.env)) {
     return Promise.resolve({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
   }
   const profile = req.seatbeltProfile;
