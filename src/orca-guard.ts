@@ -23,10 +23,11 @@ import { candidatePoolName, candidateToProfile, loadUsage } from "./usage.js";
  * The narrow managed-start guard in front of `orca orchestration
  * worker-start`: a worker spawn is admitted only when the requested agent is
  * not fenced out of the target project, not under a manual admission hold,
- * and the worker lane's subscription account is inside the daily ceiling. A
- * permitted start is reserved atomically, the real orca binary runs with the
- * exact arguments, and a failed child rolls the reservation back. Every other
- * orca invocation passes through untouched.
+ * and the worker-lane candidate the request names — resolved against the
+ * lane, never the lane head — is inside the daily ceiling. A permitted start
+ * is reserved atomically, the real orca binary runs with the exact arguments,
+ * and a failed child rolls the reservation back. Every other orca invocation
+ * passes through untouched.
  *
  * Usage: orca-worker-guard [--json] [--now <epoch>] [--dry-run] -- <orca args...>
  * The real binary is $ORCA_REAL_BIN (default `orca`).
@@ -66,14 +67,32 @@ function realBin(env: Record<string, string | undefined>): string {
   return configured && configured.length > 0 ? configured : "orca";
 }
 
+/**
+ * Read a flag's value from either spelling: a separate token (`--flag value`)
+ * or the attached form (`--flag=value`). Both must reach the fence, hold and
+ * resolution decisions identically (CodeRabbit CR-G/24) — an attached value
+ * that vanishes here would silently skip the checks the separate token gets.
+ */
 function flagValue(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
-  if (index < 0) return undefined;
-  const next = args[index + 1];
-  if (next === undefined || next.startsWith("--")) {
-    throw new Error(`${name} requires a value`);
+  if (index >= 0) {
+    const next = args[index + 1];
+    if (next === undefined || next.startsWith("--")) {
+      throw new Error(`${name} requires a value`);
+    }
+    return next;
   }
-  return next;
+  const prefix = `${name}=`;
+  for (const arg of args) {
+    if (arg.startsWith(prefix)) {
+      const value = arg.slice(prefix.length);
+      if (value.length === 0) {
+        throw new Error(`${name} requires a value`);
+      }
+      return value;
+    }
+  }
+  return undefined;
 }
 
 interface ParsedGuardArgs {
@@ -305,15 +324,27 @@ export async function guardMainWithExit(
     });
   }
 
-  // The worker lane is the ship/medium lane: its first (primary subscription)
-  // candidate's ceiling verdict gates the spawn; when it is refused, the next
-  // admissible lane is named as the alternative.
+  // The worker lane is the ship/medium lane. The start is gated on the
+  // candidate the request actually names, resolved against the lane — never on
+  // the lane head (CodeRabbit CR-G/23): a request the lane cannot resolve is
+  // refused with the admissible lane named as the alternative, and a resolved
+  // candidate is gated and reserved on its own account.
   const lane = resolveLaneCandidates(policy, policy.kinds.ship.medium);
-  const primary = lane[0];
-  if (primary === undefined) {
+  if (lane.length === 0) {
     return refuse({ reason: "the worker lane is empty" });
   }
-  const verdict = gateCandidate(policy, quota, primary, now, project, localGateway, false);
+  const requested = lane.find(
+    (candidate) => candidate.harness === harness && (model === undefined || candidate.model === model),
+  );
+  if (requested === undefined) {
+    const wanted = agent.length > 0 ? `agent "${agent}"` : "the requested agent";
+    const withModel = model !== undefined ? ` model "${model}"` : "";
+    return refuse({
+      reason: `no candidate in the worker lane matches ${wanted}${withModel}`,
+      next: nextLane(policy, quota, now, project, localGateway),
+    });
+  }
+  const verdict = gateCandidate(policy, quota, requested, now, project, localGateway, false);
   if (verdict.error !== undefined || verdict.gate === undefined || !verdict.gate.ok) {
     return refuse({
       ...(verdict.gate?.code ? { code: verdict.gate.code } : {}),
@@ -321,13 +352,13 @@ export async function guardMainWithExit(
       ...(verdict.gate?.code !== undefined && QUEUEABLE_CODES.has(verdict.gate.code)
         ? { queueRequired: true }
         : {}),
-      next: nextLane(policy, quota, now, project, localGateway, primary),
+      next: nextLane(policy, quota, now, project, localGateway, requested),
     });
   }
   let admitted: LaneVerdict = verdict;
   if (!parsed.dryRun) {
     // Re-gate atomically with the reservation.
-    const reserved = gateCandidate(policy, quota, primary, now, project, localGateway, true);
+    const reserved = gateCandidate(policy, quota, requested, now, project, localGateway, true);
     if (reserved.error !== undefined || reserved.gate === undefined || !reserved.gate.ok) {
       return refuse({
         ...(reserved.gate?.code ? { code: reserved.gate.code } : {}),
@@ -335,7 +366,7 @@ export async function guardMainWithExit(
         ...(reserved.gate?.code !== undefined && QUEUEABLE_CODES.has(reserved.gate.code)
           ? { queueRequired: true }
           : {}),
-        next: nextLane(policy, quota, now, project, localGateway, primary),
+        next: nextLane(policy, quota, now, project, localGateway, requested),
       });
     }
     admitted = reserved;
