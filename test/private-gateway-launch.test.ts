@@ -2484,7 +2484,7 @@ describe("launch CLI", () => {
         enabled: true,
         timezone: "Europe/Bucharest",
         effectiveThrough: "2026-12-31",
-        maxDailyPercent: 25,
+        maxDailyPercent: 30,
         reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
         reservationTtlSeconds: 7200,
         onExpiry: "disable-cap",
@@ -2513,7 +2513,11 @@ describe("launch CLI", () => {
       const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-cwd-")));
       const emptyCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-other-")));
       const otherBinDir = join(allowedCwd, "alt-bin");
+      const badBinDir = join(allowedCwd, "bad-bin");
+      const badBinDir2 = join(allowedCwd, "bad-bin-2");
       mkdirSync(otherBinDir, { recursive: true });
+      mkdirSync(badBinDir, { recursive: true });
+      mkdirSync(badBinDir2, { recursive: true });
       const slotsPath = join(allowedCwd, "slots.json");
 
       const cwdOnlyInterpreter = join(allowedCwd, "fixture-interpreter");
@@ -2532,9 +2536,25 @@ describe("launch CLI", () => {
       writeFileSync(cwdBrokenInterpreter, "#!/nonexistent/missing-interpreter\n", { mode: 0o700 });
       chmodSync(cwdBrokenInterpreter, 0o700);
 
+      const badBrokenInterpreter = join(badBinDir, "order-broken-cwd");
+      writeFileSync(badBrokenInterpreter, "#!/nonexistent/missing-interpreter\n", { mode: 0o700 });
+      chmodSync(badBrokenInterpreter, 0o700);
+
+      const bad2BrokenInterpreter = join(badBinDir2, "order-broken-cwd");
+      writeFileSync(bad2BrokenInterpreter, "#!/nonexistent/missing-interpreter-2\n", { mode: 0o700 });
+      chmodSync(bad2BrokenInterpreter, 0o700);
+
       const altValidInterpreter = join(otherBinDir, "order-broken-cwd");
       writeFileSync(altValidInterpreter, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
       chmodSync(altValidInterpreter, 0o700);
+
+      const cwdNestedEnvBroken = join(allowedCwd, "nested-env-broken");
+      writeFileSync(cwdNestedEnvBroken, "#!/usr/bin/env nonexistent-missing-interp\n", { mode: 0o700 });
+      chmodSync(cwdNestedEnvBroken, 0o700);
+
+      const altNestedEnvValid = join(otherBinDir, "nested-env-broken");
+      writeFileSync(altNestedEnvValid, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
+      chmodSync(altNestedEnvValid, 0o700);
 
       const makeScript = (name: string, shebang: string): string => {
         const scriptPath = join(allowedCwd, name);
@@ -2555,6 +2575,11 @@ describe("launch CLI", () => {
       const orderTrailingPathScript = makeScript("env-order-path-trailing.sh", `#!/usr/bin/env -S PATH=${otherBinDir}: order-interpreter`);
       const orderLeadingAltBrokenScript = makeScript("env-order-alt-leading-broken.sh", `#!/usr/bin/env -S -P :${otherBinDir} order-broken-cwd`);
       const orderTrailingAltBrokenScript = makeScript("env-order-alt-trailing-broken.sh", `#!/usr/bin/env -S -P ${otherBinDir}: order-broken-cwd`);
+      const orderLeadingPathBrokenScript = makeScript("env-order-path-leading-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin order-broken-cwd");
+      const orderBadAltPathBrokenScript = makeScript("env-order-path-bad-alt-broken.sh", "#!/usr/bin/env -S PATH=bad-bin:alt-bin order-broken-cwd");
+      const orderTrailingPathBrokenScript = makeScript("env-order-path-trailing-broken.sh", "#!/usr/bin/env -S PATH=alt-bin: order-broken-cwd");
+      const orderAllBrokenPathScript = makeScript("env-order-path-all-broken.sh", "#!/usr/bin/env -S PATH=:bad-bin-2 order-broken-cwd");
+      const orderNestedEnvBrokenScript = makeScript("env-order-path-nested-env-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin nested-env-broken");
 
       const origFetch = globalThis.fetch;
       const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
@@ -2671,6 +2696,78 @@ describe("launch CLI", () => {
             expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
           },
           {
+            label: "order PATH=:alt-bin falls back past broken cwd to alt",
+            bin: orderLeadingPathBrokenScript,
+            opencodeBinForProfile: orderLeadingPathBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order PATH=bad-bin:alt-bin falls back past broken bad-bin to alt",
+            bin: orderBadAltPathBrokenScript,
+            opencodeBinForProfile: orderBadAltPathBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order PATH=alt-bin: resolves valid alt before broken cwd",
+            bin: orderTrailingPathBrokenScript,
+            opencodeBinForProfile: orderTrailingPathBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order PATH=:bad-bin-2 refuses when all candidates have missing shebang interpreters",
+            bin: orderAllBrokenPathScript,
+            opencodeBinForProfile: orderAllBrokenPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+          {
+            label: "order PATH=:alt-bin stops on broken nested env shebang without falling back to alt",
+            bin: orderNestedEnvBrokenScript,
+            opencodeBinForProfile: orderNestedEnvBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+          {
+            label: "bare bin with PATH=:alt-bin falls back past broken cwd to alt",
+            bin: "order-broken-cwd",
+            opencodeBinForProfile: altValidInterpreter,
+            cwd: allowedCwd,
+            pathEnv: ":alt-bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "bare bin with PATH=bad-bin:alt-bin falls back past broken bad-bin to alt",
+            bin: "order-broken-cwd",
+            opencodeBinForProfile: altValidInterpreter,
+            cwd: allowedCwd,
+            pathEnv: "bad-bin:alt-bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "bare bin with PATH=:bad-bin-2 refuses when all candidates have missing shebang interpreters",
+            bin: "order-broken-cwd",
+            opencodeBinForProfile: cwdBrokenInterpreter,
+            cwd: allowedCwd,
+            pathEnv: ":bad-bin-2",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+          {
+            label: "bare bin with PATH=:alt-bin stops on broken nested env shebang without falling back to alt",
+            bin: "nested-env-broken",
+            opencodeBinForProfile: cwdNestedEnvBroken,
+            cwd: allowedCwd,
+            pathEnv: ":alt-bin",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+          {
             label: "explicit cwd bare bin with PATH=''",
             bin: "fixture-interpreter",
             opencodeBinForProfile: cwdOnlyInterpreter,
@@ -2734,6 +2831,7 @@ describe("launch CLI", () => {
           ["t-priv-empty-path", emptyPathScript],
           ["t-priv-leading-empty-path", leadingEmptyPathScript],
           ["t-priv-leading-empty-altpath", leadingEmptyAltPathScript],
+          ["t-priv-path-fallback", orderLeadingPathBrokenScript],
         ];
         const expectedActiveTasks: string[] = [];
         for (const [taskId, script] of cliScripts) {
@@ -2750,6 +2848,29 @@ describe("launch CLI", () => {
             stderrSpy.mockRestore();
           }
           expectedActiveTasks.push(taskId);
+          expect(
+            Object.values(loadLedger().reservations).filter((r) => r.status === "active").map((r) => r.taskId),
+          ).toEqual(expectedActiveTasks);
+          expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+        }
+
+        // CLI private launch refusal regressions: -P :alt stop-on-first, all-broken PATH,
+        // and broken nested env shebang all fail closed, cancel only their own reservation,
+        // and release gateway slots.
+        const cliRefusedScripts: Array<readonly [string, string]> = [
+          ["t-priv-altpath-stop-broken", orderLeadingAltBrokenScript],
+          ["t-priv-path-all-broken", orderAllBrokenPathScript],
+          ["t-priv-path-nested-env-broken", orderNestedEnvBrokenScript],
+        ];
+        for (const [taskId, script] of cliRefusedScripts) {
+          process.env.LLM_ROUTER_OPENCODE_BIN = script;
+          const refusedCliRes = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", taskId,
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(refusedCliRes.exitCode).toBe(1);
+          expect(refusedCliRes.output).toContain("LAUNCH_SPAWN_FAILED");
           expect(
             Object.values(loadLedger().reservations).filter((r) => r.status === "active").map((r) => r.taskId),
           ).toEqual(expectedActiveTasks);
