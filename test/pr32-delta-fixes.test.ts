@@ -22,6 +22,7 @@ import {
   ledgerPath,
   loadLedger,
   measureAccountDaily,
+  reclaimLockFile,
   reconcileReservation,
   withLedgerLock,
   type CanonicalAccount,
@@ -320,6 +321,19 @@ if (mode === "reclaimer") {
     const finalCounter = JSON.parse(readFileSync(counterFile, "utf8")) as { entered: number };
     expect(finalCounter.entered).toBe(20);
   }, 30_000);
+
+  it("never reclaims a live owner's lock even when the OS reuses the exact (dev, ino)", () => {
+    const dir = dirname(ledgerPath());
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, "reused-inode.lock");
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "live-successor", at: Date.now() }));
+    const st = statSync(lock);
+    // Simulate a stale reclaimer calling reclaimLockFile with the exact same
+    // (dev, ino) after Linux ext4/tmpfs reused a freed inode for a live successor.
+    expect(reclaimLockFile(lock, { dev: st.dev, ino: st.ino })).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(lock, "utf8")).toContain("live-successor");
+  });
 });
 
 // ---------------------------------------------------------------------------

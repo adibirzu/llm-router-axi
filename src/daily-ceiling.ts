@@ -264,7 +264,14 @@ function withLockControl<T>(path: string, fn: () => T): T {
     if (info === null) continue;
     if (isReclaimable(info)) {
       const again = inspectLockFile(ctlPath);
-      if (again && again.dev === info.dev && again.ino === info.ino && isReclaimable(again)) {
+      if (
+        again &&
+        again.dev === info.dev &&
+        again.ino === info.ino &&
+        again.token === info.token &&
+        again.mtimeMs === info.mtimeMs &&
+        isReclaimable(again)
+      ) {
         try {
           unlinkSync(ctlPath);
         } catch {
@@ -295,14 +302,22 @@ function withLockControl<T>(path: string, fn: () => T): T {
   }
 }
 
-function reclaimLockFileUnlocked(path: string, inspected: { dev: number; ino: number }): boolean {
+function reclaimLockFileUnlocked(
+  path: string,
+  inspected: { dev: number; ino: number; token?: unknown; mtimeMs?: number },
+): boolean {
   const cur = inspectLockFile(path);
   if (cur === null) return false;
+  // Never unlink a lock owned by a live process, even if the OS (e.g. Linux
+  // ext4/tmpfs) immediately reused the freed inode number for a successor.
+  if (cur.state === "alive") return false;
   if (cur.dev !== inspected.dev || cur.ino !== inspected.ino) {
     // A successor now owns the pathname: leave it completely untouched so the
     // pathname is never vacated during an active holder's critical section.
     return false;
   }
+  if (inspected.token !== undefined && cur.token !== inspected.token) return false;
+  if (inspected.mtimeMs !== undefined && cur.mtimeMs !== inspected.mtimeMs) return false;
   try {
     unlinkSync(path);
     return true;
@@ -313,11 +328,15 @@ function reclaimLockFileUnlocked(path: string, inspected: { dev: number; ino: nu
 
 /**
  * Remove the lockfile at `path` only when it is still the exact inspected
- * inode, serialized under the lock's control primitive so the pathname is
- * never vacated or renamed aside while a successor owns it. Returns whether
- * the inspected lock itself was removed.
+ * inode AND not owned by a live process, serialized under the lock's control
+ * primitive so the pathname is never vacated or renamed aside while a
+ * successor owns it (even under Linux inode reuse). Returns whether the
+ * inspected lock itself was removed.
  */
-export function reclaimLockFile(path: string, inspected: { dev: number; ino: number }): boolean {
+export function reclaimLockFile(
+  path: string,
+  inspected: { dev: number; ino: number; token?: unknown; mtimeMs?: number },
+): boolean {
   return withLockControl(path, () => reclaimLockFileUnlocked(path, inspected));
 }
 
@@ -375,7 +394,15 @@ export function withLedgerLock<T>(fn: () => T): T {
       if (info === null) {
         return tryCreatePopulatedLock(path, payload);
       }
-      if (isReclaimable(info) && reclaimLockFileUnlocked(path, { dev: info.dev, ino: info.ino })) {
+      if (
+        isReclaimable(info) &&
+        reclaimLockFileUnlocked(path, {
+          dev: info.dev,
+          ino: info.ino,
+          ...(info.token !== undefined ? { token: info.token } : {}),
+          mtimeMs: info.mtimeMs,
+        })
+      ) {
         return tryCreatePopulatedLock(path, payload);
       }
       return null;
