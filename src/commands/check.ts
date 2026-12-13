@@ -11,13 +11,13 @@ import {
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
-import { localGatewayRefusal, prepareLocalGateway } from "../local-gateway.js";
+import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { loadEffectivePolicy, stateDir } from "../policy/index.js";
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
-import { selectProfiles, type CandidateEvaluation, type EngineProfile } from "../selector.js";
+import { selectProfiles, type CandidateEvaluation, type EngineProfile, type QuotaRead } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { candidatePoolName, candidateToProfile, loadUsage } from "../usage.js";
 
@@ -82,6 +82,70 @@ interface CheckPayload {
   next: LaunchCandidate | null;
   reservationId?: string;
   reservedPercent?: number;
+}
+
+export interface ExplicitAdmissionGateInput {
+  policy: Policy;
+  candidate: Candidate;
+  profile: EngineProfile;
+  quota: QuotaRead;
+  localGateway: LocalGatewayVerdict;
+  now: number;
+  project?: string;
+  reserve?: boolean;
+  taskId?: string;
+}
+
+export interface ExplicitAdmissionGateResult {
+  eligible: boolean;
+  reason?: string;
+  refusalCode?: string;
+  reservation?: LedgerReservation;
+}
+
+/**
+ * Shared post-selector explicit admission gates reused by `check` and sibling
+ * `launch`: manual admission holds, ordinary local gateway health/model check,
+ * and the managed daily quota ceiling (plus `--reserve` persistence check).
+ */
+export function evaluateExplicitAdmissionGates(
+  input: ExplicitAdmissionGateInput,
+): ExplicitAdmissionGateResult {
+  const { policy, candidate, profile, quota, localGateway, now, project, reserve = false, taskId } = input;
+  const hold = candidateHoldRefusal(policy, candidate, profile);
+  if (hold) {
+    return { eligible: false, reason: hold };
+  }
+  const gwRefusal = localGatewayRefusal(localGateway, profile);
+  if (gwRefusal) {
+    return { eligible: false, reason: gwRefusal };
+  }
+  const gate = gateDailyAdmission({
+    policy,
+    quota,
+    profile,
+    now,
+    ...(project !== undefined ? { project } : {}),
+    reserve,
+    ...(taskId !== undefined ? { taskId } : {}),
+  });
+  if (!gate.ok) {
+    return { eligible: false, reason: `${gate.code} (${gate.detail})` };
+  }
+  if (reserve && gate.reservation) {
+    return { eligible: true, reservation: gate.reservation };
+  }
+  if (reserve) {
+    // --reserve promises a persisted hold: an unmanaged account or inactive
+    // ceiling must fail closed instead of returning allowed: true with no id.
+    return {
+      eligible: false,
+      refusalCode: "no_reservation_persisted",
+      reason:
+        "no_reservation_persisted (the requested override is outside the daily ceiling's managed scope; --reserve needs an enabled ceiling and a managed account)",
+    };
+  }
+  return { eligible: true };
 }
 
 export async function checkCommand(args: string[]): Promise<string> {
@@ -235,41 +299,23 @@ export async function checkCommand(args: string[]): Promise<string> {
   let reservation: LedgerReservation | undefined;
   let refusalCode: string | undefined;
   if (eligible) {
-    const hold = candidateHoldRefusal(policy, chain[0] as Candidate, requestedProfile);
-    if (hold) {
-      eligible = false;
-      reason = hold;
-    }
-  }
-  if (eligible) {
-    const gwRefusal = localGatewayRefusal(localGateway, requestedProfile);
-    if (gwRefusal) {
-      eligible = false;
-      reason = gwRefusal;
-    }
-  }
-  if (eligible) {
-    const gate = gateDailyAdmission({
+    const gated = evaluateExplicitAdmissionGates({
       policy,
-      quota,
+      candidate: chain[0] as Candidate,
       profile: requestedProfile,
+      quota,
+      localGateway,
       now,
       ...(project !== undefined ? { project } : {}),
       reserve,
       ...(taskId !== undefined ? { taskId } : {}),
     });
-    if (!gate.ok) {
+    if (!gated.eligible) {
       eligible = false;
-      reason = `${gate.code} (${gate.detail})`;
-    } else if (reserve && gate.reservation) {
-      reservation = gate.reservation;
-    } else if (reserve) {
-      // --reserve promises a persisted hold: an unmanaged account or inactive
-      // ceiling must fail closed instead of returning allowed: true with no id.
-      eligible = false;
-      refusalCode = "no_reservation_persisted";
-      reason =
-        "no_reservation_persisted (the requested override is outside the daily ceiling's managed scope; --reserve needs an enabled ceiling and a managed account)";
+      if (gated.reason) reason = gated.reason;
+      if (gated.refusalCode) refusalCode = gated.refusalCode;
+    } else if (gated.reservation) {
+      reservation = gated.reservation;
     }
   }
 
@@ -279,13 +325,14 @@ export async function checkCommand(args: string[]): Promise<string> {
   let next = nextIndex >= 0
     ? launchCandidate(policy, openPairs[nextIndex + 1]!.candidate, openPairs[nextIndex + 1]!.profile)
     : null;
-  // A noFallback private gateway owns the override outright: when the
-  // requested candidate is refused, there is no `next` to point at.
+  // A noFallback private gateway owns the override outright: when final
+  // admission fails (selector, manual hold, daily ceiling, or --reserve),
+  // there is no `next` to point at.
   const chain0Gateway = chain[0]?.privateGateway;
   if (
     chain0Gateway !== undefined &&
     policy.privateGateways?.[chain0Gateway]?.noFallback === true &&
-    !requestedEvaluation.eligible
+    !eligible
   ) {
     next = null;
   }

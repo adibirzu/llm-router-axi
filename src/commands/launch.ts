@@ -3,15 +3,18 @@ import { spawn } from "node:child_process";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { capacityVerdict } from "../capacity.js";
+import { evaluateGauges, localSlotRefusal, mergeGauges } from "../capacity.js";
+import { applyAfterExpiry } from "../daily-ceiling.js";
+import { localGatewayRefusal, prepareLocalGateway } from "../local-gateway.js";
+import { countHarnessWorkers } from "../machine.js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import type { Candidate, Policy } from "../policy/types.js";
 import { launchPrivateGateway, PrivateGatewayLaunchError } from "../private-gateway-launcher.js";
 import { toon } from "../render.js";
 import { selectProfiles, type EngineProfile } from "../selector.js";
-import { homeDir, loadState } from "../state.js";
+import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { candidateToProfile, loadUsage } from "../usage.js";
-import { overrideChain } from "./check.js";
+import { evaluateExplicitAdmissionGates, overrideChain } from "./check.js";
 
 const LAUNCH_FLAGS: FlagSpec[] = [
   { name: "--harness", value: "name", description: "Explicit harness override to spawn" },
@@ -167,8 +170,9 @@ export async function launchCommand(args: string[]): Promise<string> {
       "Run `llm-router-axi policy validate` for the full issue list",
     ]);
   }
+  const policy = applyAfterExpiry(read.policy, now);
 
-  const chain = overrideChain(read.policy, harness as string, model as string);
+  const chain = overrideChain(policy, harness as string, model as string);
   if (chain.length === 0) {
     throw new AxiError(
       `launch is not represented in policy: harness=${harness as string} model=${model as string}`,
@@ -179,7 +183,7 @@ export async function launchCommand(args: string[]): Promise<string> {
   const requested = chain[0] as Candidate;
 
   if (requested.privateGateway) {
-    const gwConfig = read.policy.privateGateways?.[requested.privateGateway];
+    const gwConfig = policy.privateGateways?.[requested.privateGateway];
     if (!gwConfig) {
       process.exitCode = 1;
       return refuse(jsonFlag, {
@@ -222,31 +226,68 @@ export async function launchCommand(args: string[]): Promise<string> {
 
   const quota = loadUsage({
     ...(usageJsonPath ? { usageJson: usageJsonPath } : {}),
-    maxAgeSeconds: read.policy.routing.telemetryMaxAgeSeconds,
+    maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
+  const localGateway = await prepareLocalGateway(policy);
   const settings = {
-    reservePercent: read.policy.routing.reservePercent,
-    telemetryMaxAgeSeconds: read.policy.routing.telemetryMaxAgeSeconds,
-    cooldownSeconds: read.policy.routing.cooldownSeconds,
+    reservePercent: policy.routing.reservePercent,
+    telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
+    cooldownSeconds: policy.routing.cooldownSeconds,
   };
-  const profile = toProfile(read.policy, requested, quota);
-  const evaluated = selectProfiles({
-    profiles: [profile],
-    quota,
-    settings,
-    now,
-    state: loadState(),
-    home: homeDir(),
-    ranks: [0],
+  const profile = toProfile(policy, requested, quota);
+  const localRefusal = localSlotRefusal(policy, quota, [profile]);
+  const gauges = mergeGauges(quota);
+  const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
+  if (requested.unknownQuota?.allow === true) {
+    unknownQuota.set(profile, {
+      maxConcurrent: requested.unknownQuota.maxConcurrent,
+      runningWorkers: countHarnessWorkers(gauges, profile.harness),
+    });
+  }
+  const evaluated = withStateLock(() => {
+    const state = loadState();
+    const selected = selectProfiles({
+      profiles: [profile],
+      quota,
+      settings,
+      now,
+      state,
+      home: homeDir(),
+      ranks: [0],
+      localRefusal,
+      localRefusalFor: (item) => localGatewayRefusal(localGateway, item),
+      ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
+    });
+    saveState({ ...state, cooldowns: selected.state.cooldowns });
+    return selected;
   });
   const evaluation = evaluated.evaluations[0];
-  const capacity = capacityVerdict(read.policy, quota);
-  if (!evaluation.eligible || !capacity.ok) {
+  const capacity = evaluateGauges(policy, gauges);
+
+  let eligible = evaluation.eligible && capacity.ok;
+  let reason = evaluation.eligible
+    ? (capacity.ok ? evaluation.detail : (capacity.reasons[0] ?? "route refused by machine capacity"))
+    : evaluation.detail;
+
+  if (eligible) {
+    const gated = evaluateExplicitAdmissionGates({
+      policy,
+      candidate: requested,
+      profile,
+      quota,
+      localGateway,
+      now,
+      reserve: false,
+    });
+    if (!gated.eligible) {
+      eligible = false;
+      if (gated.reason) reason = gated.reason;
+    }
+  }
+
+  if (!eligible) {
     process.exitCode = 1;
-    const reason = evaluation.eligible
-      ? (capacity.reasons[0] ?? "route refused by machine capacity")
-      : evaluation.detail;
     return refuse(jsonFlag, {
       allowed: false,
       code: "LAUNCH_REFUSED",
@@ -260,7 +301,7 @@ export async function launchCommand(args: string[]): Promise<string> {
   }
 
   const bin = process.env.LLM_ROUTER_HARNESS_BIN || requested.harness;
-  const env = cleanEnv(read.policy);
+  const env = cleanEnv(policy);
   const child = spawn(bin, childArgs, {
     cwd: cwd ?? process.cwd(),
     env,

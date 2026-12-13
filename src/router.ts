@@ -263,9 +263,16 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     });
   }
 
+  const declaredPrimary = routed[0];
+  const declaredPrimaryGateway = declaredPrimary?.candidate.privateGateway;
+  const primaryNoFallback =
+    declaredPrimary !== undefined &&
+    declaredPrimaryGateway !== undefined &&
+    policy.privateGateways?.[declaredPrimaryGateway]?.noFallback === true;
+
   const unknownQuotaAllow = (candidate: Candidate): boolean =>
     candidate.unknownQuota?.allow === true;
-  if (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring) {
+  if (!primaryNoFallback && (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring)) {
     // A fenced candidate is already refused: its telemetry is never read, so
     // a malformed row for it cannot break the ranking of the rest. A
     // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
@@ -388,12 +395,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     ...(params.localGateway ? { localRefusalFor: (profile: EngineProfile) => localGatewayRefusal(params.localGateway as LocalGatewayVerdict, profile) } : {}),
     ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
   };
-  const primary = routed[0];
-  const primaryGateway = primary?.candidate.privateGateway;
-  const primaryNoFallback =
-    primary !== undefined &&
-    primaryGateway !== undefined &&
-    policy.privateGateways?.[primaryGateway]?.noFallback === true;
+  const primary = declaredPrimary;
   let pool = open;
   let report: SelectionReport;
   let reservation: LedgerReservation | undefined;

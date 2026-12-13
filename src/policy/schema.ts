@@ -707,7 +707,8 @@ export const POLICY_SCHEMA = {
         maxConcurrent: {
           type: "integer",
           minimum: 1,
-          description: "Maximum concurrent leases the gateway may hold at once.",
+          maximum: 2,
+          description: "Maximum concurrent leases the gateway may hold at once (hard ceiling 2).",
         },
         noFallback: {
           type: "boolean",

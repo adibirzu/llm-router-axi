@@ -33,6 +33,7 @@ import type { AddressInfo } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import {
   acquirePrivateGatewaySlot,
   activePrivateGatewaySlots,
@@ -176,43 +177,40 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   const lines: string[] = [
     "(version 1)",
     "(allow default)",
-    "(deny network-outbound)",
-    "(allow network-outbound (local unix-socket))",
-    "(allow network-outbound (remote unix-socket))",
-    '(allow network-outbound (remote ip "localhost:*"))',
+    // Deny all network activity (inbound, outbound, and Unix sockets) by
+    // default, then punch only the per-launch loopback TCP proxy port.
+    "(deny network*)",
   ];
+
+  if (
+    typeof opts.proxyPort === "number" &&
+    Number.isInteger(opts.proxyPort) &&
+    opts.proxyPort > 0 &&
+    opts.proxyPort <= 65535
+  ) {
+    lines.push(`(allow network-outbound (remote tcp "localhost:${opts.proxyPort}"))`);
+  }
+
+  // Deny all filesystem writes globally by default; only explicitly required
+  // scratch/workspace paths and /dev/null are re-opened below.
+  lines.push("(deny file-write*)");
+  lines.push('(allow file-write* (literal "/dev/null"))');
 
   // Home roots that must never leak into the child: homedir() plus the
   // account home from userInfo(). Each root is expanded with realpath rules.
   const roots = resolveHomeRoots();
   const expandedRoots = roots.flatMap((r) => expandPaths(r));
 
-  // Read-deny every home subpath that must never leak into the child.
-  const homeSubpaths: string[][] = [
-    [".config", "orca", "secrets"],
-    [".config", "opencode"],
-    [".local", "share", "opencode"],
-    [".ssh"],
-    [".aws"],
-    [".orca"],
-    [".config", "llm-router-axi"],
-    [".claude"],
-    [".codex"],
-    [".config", "gh"],
+  // Deny sibling workspace trees BEFORE allowPaths so only the explicitly
+  // requested cwd/allowRw workspace is opened, not sibling repos.
+  const workspaceSubpaths: string[][] = [
     ["orca", "workspaces"],
     ["dev"],
   ];
   for (const root of expandedRoots) {
-    for (const parts of homeSubpaths) {
+    for (const parts of workspaceSubpaths) {
       lines.push(`(deny file-read* (subpath "${escapeSbplPath(join(root, ...parts))}"))`);
     }
-  }
-
-  // Broad write-deny on the home tree (expanded roots).
-  for (const root of expandedRoots) {
-    lines.push(`(deny file-write* (subpath "${escapeSbplPath(root)}"))`);
-    lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(root, "orca", "workspaces"))}"))`);
-    lines.push(`(deny file-write* (subpath "${escapeSbplPath(join(root, "dev"))}"))`);
   }
 
   // Allowed paths and their read-metadata ancestor chain.
@@ -243,9 +241,28 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     }
   }
 
-  // Final hard deny for explicit secret dirs. Emitting these last is load-bearing:
-  // Seatbelt last-match-wins, so an ancestor tmpDir/cwd/allowRw allow rule cannot
-  // be turned into a bypass for these paths.
+  // Final hard deny for sensitive home credential dirs AND explicit secret dirs.
+  // Emitting these last is load-bearing: Seatbelt uses last-match-wins, so an
+  // ancestor tmpDir/cwd/allowRw allow rule can never expose credentials.
+  const secretHomeSubpaths: string[][] = [
+    [".config", "orca", "secrets"],
+    [".config", "opencode"],
+    [".local", "share", "opencode"],
+    [".ssh"],
+    [".aws"],
+    [".orca"],
+    [".config", "llm-router-axi"],
+    [".claude"],
+    [".codex"],
+    [".config", "gh"],
+  ];
+  for (const root of expandedRoots) {
+    for (const parts of secretHomeSubpaths) {
+      const target = escapeSbplPath(join(root, ...parts));
+      lines.push(`(deny file-read* (subpath "${target}"))`);
+      lines.push(`(deny file-write* (subpath "${target}"))`);
+    }
+  }
   for (const secretDir of opts.secretDirs ?? []) {
     for (const p of expandPaths(secretDir)) {
       lines.push(`(deny file-read* (subpath "${escapeSbplPath(p)}"))`);
@@ -276,41 +293,56 @@ export function canApplySeatbelt(): boolean {
 /* ----------------------------------------------------------------------- */
 
 /**
- * Default child spawn. On darwin the child is ALWAYS launched through
- * `/usr/bin/sandbox-exec` with the supplied Seatbelt profile; no flag or env
- * var is ever added to disable Seatbelt. On non-darwin the child is spawned
- * directly. `onSpawn` fires immediately after the spawn attempt.
+ * Default child spawn. Fails CLOSED whenever macOS Seatbelt (`/usr/bin/sandbox-exec`)
+ * is unavailable, on non-darwin platforms lacking enforced containment, or when
+ * no Seatbelt profile is supplied. Never executes the child directly unsandboxed.
  */
 export function defaultLaunchRunner(
   req: SpawnedLaunchRequest,
   onSpawn: (pid: number) => void,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (process.platform !== "darwin") {
+    return Promise.reject(
+      new PrivateGatewayLaunchError(
+        "private_gateway_isolation_unavailable",
+        "private gateway child isolation requires macOS Seatbelt (/usr/bin/sandbox-exec); refusing to launch unsandboxed",
+      ),
+    );
+  }
+  if (!req.seatbeltProfile || req.seatbeltProfile.trim().length === 0) {
+    return Promise.reject(
+      new PrivateGatewayLaunchError(
+        "private_gateway_isolation_unavailable",
+        "private gateway child isolation requires a non-empty Seatbelt profile; refusing to launch unsandboxed",
+      ),
+    );
+  }
+  if (!canApplySeatbelt()) {
+    return Promise.reject(
+      new PrivateGatewayLaunchError(
+        "private_gateway_isolation_unavailable",
+        "macOS Seatbelt (/usr/bin/sandbox-exec) is unavailable; refusing to launch unsandboxed",
+      ),
+    );
+  }
+  const profile = req.seatbeltProfile;
   return new Promise((resolvePromise) => {
-    let child;
-    if (process.platform === "darwin") {
-      child = spawn(
-        "/usr/bin/sandbox-exec",
-        ["-f", "/dev/fd/3", req.bin, ...req.args],
-        {
-          stdio: ["ignore", "pipe", "pipe", "pipe"],
-          cwd: req.cwd,
-          env: req.env,
-        },
-      );
-      const fd3 = child.stdio[3] as Writable | undefined;
-      if (fd3) {
-        fd3.once("error", () => {
-          // Seatbelt profile write failed — the child will surface its own
-          // exit code via the close event below.
-        });
-        fd3.end(req.seatbeltProfile ?? "(version 1)(allow default)\n");
-      }
-    } else {
-      child = spawn(req.bin, req.args, {
-        stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(
+      "/usr/bin/sandbox-exec",
+      ["-f", "/dev/fd/3", req.bin, ...req.args],
+      {
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
         cwd: req.cwd,
         env: req.env,
+      },
+    );
+    const fd3 = child.stdio[3] as Writable | undefined;
+    if (fd3) {
+      fd3.once("error", () => {
+        // Seatbelt profile write failed — the child will surface its own
+        // exit code via the close event below.
       });
+      fd3.end(profile);
     }
 
     if (child.pid !== undefined) onSpawn(child.pid);
@@ -351,7 +383,92 @@ interface ProxyContext {
   proxyPort: number;
   baseUrl: string;
   apiKey: string;
+  secretNeedles: string[];
   fetchImpl: typeof fetch | undefined;
+}
+
+const REDACTED_MARKER = "[REDACTED]";
+
+/** Collect all secret literals (longest first) that must never reach child traffic or output. */
+function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: string): string[] {
+  const raw = new Set<string>();
+  const add = (value: string | undefined): void => {
+    if (typeof value === "string" && value.length > 0) raw.add(value);
+  };
+  add(apiKey);
+  add(apiKey.trim());
+  try {
+    add(encodeURIComponent(apiKey));
+  } catch {
+    // ignore encoding edge cases
+  }
+  const trimmedUrl = baseUrl.trim();
+  add(trimmedUrl);
+  add(trimmedUrl.replace(/\/+$/, ""));
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.origin && parsed.origin !== "null") add(parsed.origin);
+    if (parsed.username) add(parsed.username);
+    if (parsed.password) add(parsed.password);
+  } catch {
+    // ignore invalid URL
+  }
+  add(localNonce);
+  return [...raw].sort((a, b) => b.length - a.length);
+}
+
+/** Replace every secret needle in `text` with `[REDACTED]`. */
+function redactSecrets(text: string, needles: string[]): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let out = text;
+  for (const needle of needles) {
+    if (out.includes(needle)) out = out.split(needle).join(REDACTED_MARKER);
+  }
+  return out;
+}
+
+/** Longest suffix of `text` that is a proper prefix of any needle (for chunk-boundary safety). */
+function pendingSecretPrefixLength(text: string, needles: string[]): number {
+  let maxKeep = 0;
+  for (const needle of needles) {
+    const limit = Math.min(text.length, needle.length - 1);
+    for (let len = limit; len > maxKeep; len--) {
+      if (text.endsWith(needle.slice(0, len))) {
+        maxKeep = len;
+        break;
+      }
+    }
+  }
+  return maxKeep;
+}
+
+/**
+ * Chunk-boundary-safe streaming secret redactor. Flushes immediately whenever
+ * the trailing text cannot be a prefix of any secret (zero SSE latency in the
+ * common case), while holding back partial secret prefixes across chunks.
+ */
+function createSecretRedactor(needles: string[]): {
+  push: (chunk: string) => string;
+  flush: () => string;
+} {
+  let pending = "";
+  return {
+    push(chunk: string): string {
+      const combined = redactSecrets(pending + chunk, needles);
+      const keep = pendingSecretPrefixLength(combined, needles);
+      if (keep === 0) {
+        pending = "";
+        return combined;
+      }
+      pending = combined.slice(combined.length - keep);
+      return combined.slice(0, combined.length - keep);
+    },
+    flush(): string {
+      const remaining = redactSecrets(pending, needles);
+      pending = "";
+      return remaining;
+    },
+  };
 }
 
 /** Synchronously pause for `ms` milliseconds (no async sleep-and-lose-the-stack). */
@@ -580,6 +697,12 @@ async function handleProxyRequest(
   }
 
   const fetchImpl = ctx.fetchImpl ?? fetch;
+  const upstreamAbort = new AbortController();
+  const onDownstreamClose = () => {
+    if (!res.writableEnded) upstreamAbort.abort();
+  };
+  res.once("close", onDownstreamClose);
+
   let upstream: Response;
   try {
     upstream = await fetchImpl(`${ctx.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
@@ -590,8 +713,10 @@ async function handleProxyRequest(
         Authorization: `Bearer ${ctx.apiKey}`,
       },
       body: rawBody,
+      signal: upstreamAbort.signal,
     });
   } catch {
+    res.removeListener("close", onDownstreamClose);
     // Upstream unreachable — respond generically without leaking URL or key.
     if (!res.headersSent) writePlain(res, 502);
     res.end();
@@ -599,7 +724,30 @@ async function handleProxyRequest(
   }
 
   const status = upstream.status;
+  if (status < 200 || status >= 300) {
+    res.removeListener("close", onDownstreamClose);
+    // Map non-2xx upstream responses to a generic safe error without relaying
+    // raw upstream error bodies (which can echo credentials or internal URLs).
+    try { await upstream.body?.cancel(); } catch { /* ignore */ }
+    const safeStatus = status >= 400 && status <= 599 ? status : 502;
+    try {
+      res.writeHead(safeStatus, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          error: {
+            message: `upstream gateway error (status ${safeStatus})`,
+            type: "upstream_error",
+          },
+        }),
+      );
+    } catch {
+      try { res.destroy(); } catch { /* ignore */ }
+    }
+    return;
+  }
+
   const contentType = upstream.headers.get("content-type") ?? "application/json";
+  const decoder = new StringDecoder("utf8");
+  const redactor = createSecretRedactor(ctx.secretNeedles);
   try {
     res.writeHead(status, {
       "content-type": contentType,
@@ -608,15 +756,37 @@ async function handleProxyRequest(
     if (upstream.body) {
       type UpstreamWebStream = Parameters<typeof Readable.fromWeb>[0];
       const nodeStream = Readable.fromWeb(upstream.body as UpstreamWebStream);
-      await new Promise<void>((resolvePipe, rejectPipe) => {
-        nodeStream.once("error", () => rejectPipe(new Error("upstream body stream failed")));
-        nodeStream.once("end", () => resolvePipe());
-        nodeStream.on("data", (chunk: Buffer) => { res.write(chunk); });
-      });
+      const onAbortStream = () => { nodeStream.destroy(); };
+      upstreamAbort.signal.addEventListener("abort", onAbortStream, { once: true });
+      try {
+        await new Promise<void>((resolvePipe, rejectPipe) => {
+          nodeStream.once("error", () => rejectPipe(new Error("upstream body stream failed")));
+          nodeStream.once("close", () => resolvePipe());
+          nodeStream.once("end", () => resolvePipe());
+          nodeStream.on("data", (chunk: Buffer) => {
+            if (res.destroyed || res.writableEnded) return;
+            const scrubbed = redactor.push(decoder.write(chunk));
+            if (scrubbed.length > 0 && !res.write(scrubbed)) {
+              nodeStream.pause();
+              res.once("drain", () => {
+                if (!nodeStream.destroyed) nodeStream.resume();
+              });
+            }
+          });
+        });
+      } finally {
+        upstreamAbort.signal.removeEventListener("abort", onAbortStream);
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        const tail = redactor.push(decoder.end()) + redactor.flush();
+        if (tail.length > 0) res.write(tail);
+      }
     }
-    res.end();
+    if (!res.destroyed && !res.writableEnded) res.end();
   } catch {
     try { res.destroy(); } catch { /* ignore */ }
+  } finally {
+    res.removeListener("close", onDownstreamClose);
   }
 }
 
@@ -641,8 +811,19 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   const creds = loadPrivateGatewayCredentials(config);
   if (!creds.ok) throw new PrivateGatewayLaunchError(creds.code, creds.reason);
 
-  // Step B — concurrency lease.
-  const slotOpts = opts.stateFile ? { stateFile: opts.stateFile } : {};
+  // Step A.5 — fail closed before leasing/proxying when real execution lacks containment.
+  if (!opts.runChild && !canApplySeatbelt()) {
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_isolation_unavailable",
+      "private gateway child isolation requires macOS Seatbelt (/usr/bin/sandbox-exec); refusing to launch unsandboxed",
+    );
+  }
+
+  // Step B — concurrency lease (keyed by canonical backend identity, hard max 2).
+  const slotOpts = {
+    ...(opts.stateFile ? { stateFile: opts.stateFile } : {}),
+    baseUrl: creds.baseUrl,
+  };
   const slot = acquirePrivateGatewaySlot(opts.gatewayName, config, slotOpts);
   if (!slot.ok) throw new PrivateGatewayLaunchError(slot.code, slot.reason);
 
@@ -650,15 +831,20 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   let tmpDir: string | undefined;
   let proxy: Server | undefined;
   let proxyListening = false;
+  let secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, "");
   let runState: {
     proxyPort: number;
     activeSlotsDuringRun: number;
     child: ChildOutcome;
   } | undefined;
 
+  let cleanupError: unknown;
   try {
-    // Step C — verify the gateway actually serves the alias.
-    const check = await verifyPrivateGatewayModel(config, opts.fetchImpl);
+    // Step C — verify the exact credential snapshot the proxy will use.
+    const check = await verifyPrivateGatewayModel(config, opts.fetchImpl, {
+      baseUrl: creds.baseUrl,
+      apiKey: creds.apiKey,
+    });
     if (!check.ok) throw new PrivateGatewayLaunchError(check.code, check.reason);
 
     // Step D — isolated tree + one-shot nonce.
@@ -670,6 +856,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     }
     const noncePath = join(tmpDir, "nonce.key");
     const localNonce = randomBytes(32).toString("hex");
+    secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, localNonce);
     writeFileSync(noncePath, localNonce, { mode: 0o600 });
     chmodSync(noncePath, 0o600);
 
@@ -683,6 +870,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       proxyPort: 0,
       baseUrl: creds.baseUrl,
       apiKey: creds.apiKey,
+      secretNeedles,
       fetchImpl: opts.fetchImpl,
     };
     proxy = createServer((req, res) => {
@@ -811,17 +999,44 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     runState = {
       proxyPort: resolvedPort,
       activeSlotsDuringRun,
-      child,
+      child: {
+        exitCode: child.exitCode,
+        stdout: redactSecrets(child.stdout, secretNeedles),
+        stderr: redactSecrets(child.stderr, secretNeedles),
+      },
     };
-  } finally {
-    releasePrivateGatewaySlot(slotLeaseId, slotOpts);
-    if (proxy && proxyListening) {
-      proxy.closeAllConnections?.();
-      await new Promise<void>((resolveClose) => {
-        proxy!.close(() => resolveClose());
-      });
+  } catch (error) {
+    if (error instanceof PrivateGatewayLaunchError) {
+      throw new PrivateGatewayLaunchError(error.code, redactSecrets(error.message, secretNeedles));
     }
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+    const safeMsg = error instanceof Error ? redactSecrets(error.message, secretNeedles) : "private gateway launch failed";
+    throw new PrivateGatewayLaunchError("private_gateway_unavailable", safeMsg);
+  } finally {
+    try {
+      releasePrivateGatewaySlot(slotLeaseId, slotOpts);
+    } catch (error) {
+      cleanupError = error;
+    }
+    if (proxy && proxyListening) {
+      try {
+        proxy.closeAllConnections?.();
+        await new Promise<void>((resolveClose) => {
+          proxy!.close(() => resolveClose());
+        });
+      } catch (error) {
+        if (cleanupError === undefined) cleanupError = error;
+      }
+    }
+    if (tmpDir) {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch (error) {
+        if (cleanupError === undefined) cleanupError = error;
+      }
+    }
+  }
+  if (cleanupError !== undefined) {
+    throw cleanupError;
   }
 
   const activeSlotsAfter = activePrivateGatewaySlots(opts.gatewayName, slotOpts);

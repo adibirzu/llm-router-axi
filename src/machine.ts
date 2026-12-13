@@ -732,12 +732,16 @@ function psSnapshots(): { comm: string | null; argv: string | null; live: boolea
 export function measureMachine(): MachineGauges {
   const fixture = readMachineFixture();
   const llama = probeLlamaSlots();
+  const swap =
+    fixture?.swapUsedPct != null && fixture?.swapouts != null
+      ? { swapUsedPct: fixture.swapUsedPct, swapouts: fixture.swapouts }
+      : probeSwapValues();
   const measured: MachineGauges = {
     agents: envNumber("LLM_ROUTER_FLEET_AGENTS") ?? null,
-    loadPerCore: probeLoadPerCore(),
-    memoryFreePct: probeMemoryFreePct(),
-    memoryPressure: probeMemoryPressure(),
-    ...probeSwapValues(),
+    loadPerCore: fixture?.loadPerCore ?? probeLoadPerCore(),
+    memoryFreePct: fixture?.memoryFreePct ?? probeMemoryFreePct(),
+    memoryPressure: fixture?.memoryPressure ?? probeMemoryPressure(),
+    ...swap,
     suiteSlotFree: envBool("LLM_ROUTER_SUITE_SLOT") ?? null,
     suiteCount: envNumber("LLM_ROUTER_SUITE_COUNT") ?? null,
     llamaParallel: llama.llamaParallel,
@@ -745,7 +749,15 @@ export function measureMachine(): MachineGauges {
     llamaSlotsBusy: llama.llamaSlotsBusy,
     llamaSlotFree: llama.llamaSlotFree,
   };
-  if (measured.agents === null) {
+  const hasReplayedPs = Boolean(
+    process.env["LLM_ROUTER_MACHINE_PS_COMM"] && process.env["LLM_ROUTER_MACHINE_PS_ARGV"],
+  );
+  const fixtureSuppliesFleet =
+    fixture !== null &&
+    !hasReplayedPs &&
+    fixture.agents != null &&
+    (fixture.suiteCount != null || fixture.suiteSlotFree != null);
+  if (measured.agents === null && !fixtureSuppliesFleet) {
     const { comm, argv, live } = psSnapshots();
     // A replayed snapshot is from another moment (possibly another host), so
     // its own pids must be counted exactly as captured; only a live reading

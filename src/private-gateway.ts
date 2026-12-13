@@ -9,14 +9,27 @@
  * The credentials never enter the process environment and no raw key or URL
  * is ever carried in a result: every failure is redacted by design.
  */
-import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { stateDir } from "./policy/index.js";
 import type { Candidate, Policy, PrivateGatewayConfig } from "./policy/types.js";
 import { withStateLock } from "./state.js";
+
+/** Hard runtime concurrency ceiling for private gateways regardless of config. */
+export const MAX_PRIVATE_GATEWAY_CONCURRENT = 2;
 
 export type GatewayCredentialLoad =
   | { ok: true; baseUrl: string; apiKey: string }
@@ -115,30 +128,47 @@ function parseEnvFile(text: string): Map<string, string> | null {
 export function loadPrivateGatewayCredentials(config: PrivateGatewayConfig): GatewayCredentialLoad {
   const path = resolveEnvFilePath(config.envFile);
 
-  let stat;
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
   try {
-    stat = lstatSync(path);
-  } catch {
+    fd = openSync(path, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      return credentialFailure("env file must be a regular file");
+    }
     return credentialFailure("env file is missing or unreadable");
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    return credentialFailure("env file must be a regular file");
-  }
-  const uid = process.getuid?.();
-  if (stat.uid !== uid) {
-    return credentialFailure("env file is not owned by this user");
-  }
-  const requireMode = config.requireMode ?? "0600";
-  if (requireMode === "0600" && (stat.mode & 0o777) !== 0o600) {
-    return credentialFailure("env file must be mode 0600");
   }
 
-  let values: Map<string, string> | null;
+  let rawText: string;
   try {
-    values = parseEnvFile(readFileSync(path, "utf8"));
-  } catch {
-    return credentialFailure("env file is missing or unreadable");
+    let stat;
+    try {
+      stat = fstatSync(fd);
+    } catch {
+      return credentialFailure("env file is missing or unreadable");
+    }
+    if (!stat.isFile()) {
+      return credentialFailure("env file must be a regular file");
+    }
+    const uid = process.getuid?.();
+    if (uid !== undefined && stat.uid !== uid) {
+      return credentialFailure("env file is not owned by this user");
+    }
+    const requireMode = config.requireMode ?? "0600";
+    if (requireMode === "0600" && (stat.mode & 0o7777) !== 0o600) {
+      return credentialFailure("env file must be mode 0600");
+    }
+    try {
+      rawText = readFileSync(fd, "utf8");
+    } catch {
+      return credentialFailure("env file is missing or unreadable");
+    }
+  } finally {
+    closeSync(fd);
   }
+
+  const values = parseEnvFile(rawText);
   if (values === null) {
     return credentialFailure("env file has an unrecognized or malformed line");
   }
@@ -169,8 +199,11 @@ export function loadPrivateGatewayCredentials(config: PrivateGatewayConfig): Gat
 export async function verifyPrivateGatewayModel(
   config: PrivateGatewayConfig,
   fetchImpl: typeof fetch = globalThis.fetch,
+  preloadedCreds?: { baseUrl: string; apiKey: string },
 ): Promise<VerifyGatewayModelResult> {
-  const creds = loadPrivateGatewayCredentials(config);
+  const creds = preloadedCreds
+    ? { ok: true as const, baseUrl: preloadedCreds.baseUrl, apiKey: preloadedCreds.apiKey }
+    : loadPrivateGatewayCredentials(config);
   if (!creds.ok) return creds;
 
   const unavailable = (reason: string): VerifyGatewayModelResult => ({ ok: false, code: "private_gateway_unavailable", reason });
@@ -231,11 +264,68 @@ function extractModelIds(data: unknown): string[] | null {
 interface SlotLease {
   leaseId: string;
   gateway: string;
+  backend?: string;
   pid: number;
   acquiredAt: number;
 }
 
-type SlotsOpts = { stateFile?: string };
+type SlotsOpts = { stateFile?: string; config?: PrivateGatewayConfig; baseUrl?: string };
+
+/** Normalize an upstream gateway base URL into a canonical endpoint identity (no userinfo/query/hash). */
+export function canonicalPrivateGatewayBackend(baseUrl: string): string {
+  const parsed = new URL(baseUrl.trim());
+  const protocol = parsed.protocol.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost === "localhost" || rawHost === "::1" || rawHost === "[::1]" ? "127.0.0.1" : rawHost;
+  const isDefaultPort =
+    (protocol === "http:" && parsed.port === "80") ||
+    (protocol === "https:" && parsed.port === "443");
+  const port = parsed.port && !isDefaultPort ? `:${parsed.port}` : "";
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return `${protocol}//${host}${port}${pathname}`;
+}
+
+function backendKeyFromUrl(baseUrl: string): string {
+  const canonical = canonicalPrivateGatewayBackend(baseUrl);
+  const digest = createHash("sha256").update(canonical).digest("hex").slice(0, 32);
+  return `backend:${digest}`;
+}
+
+function resolveBackendKey(gatewayName: string, config?: PrivateGatewayConfig, opts?: SlotsOpts): string | null {
+  if (opts?.baseUrl) {
+    try {
+      return backendKeyFromUrl(opts.baseUrl);
+    } catch {
+      return `gateway:${gatewayName}`;
+    }
+  }
+  const effectiveConfig = config ?? opts?.config;
+  if (effectiveConfig) {
+    const creds = loadPrivateGatewayCredentials(effectiveConfig);
+    if (creds.ok) {
+      try {
+        return backendKeyFromUrl(creds.baseUrl);
+      } catch {
+        return `gateway:${gatewayName}`;
+      }
+    }
+    return `gateway:${gatewayName}`;
+  }
+  return null;
+}
+
+function effectiveMaxConcurrent(configured: number): number {
+  if (!Number.isFinite(configured)) return 1;
+  return Math.max(1, Math.min(MAX_PRIVATE_GATEWAY_CONCURRENT, Math.floor(configured)));
+}
+
+function leaseMatchesTarget(lease: SlotLease, gatewayName: string, backendKey: string | null): boolean {
+  if (backendKey !== null) {
+    if (lease.backend !== undefined) return lease.backend === backendKey;
+    return lease.gateway === gatewayName;
+  }
+  return lease.gateway === gatewayName;
+}
 
 function slotsFilePath(opts?: SlotsOpts): string {
   return opts?.stateFile ?? process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE ?? join(stateDir(), "private-gateway-slots.json");
@@ -255,9 +345,13 @@ function readSlots(path: string): SlotLease[] {
       typeof (entry as SlotLease).gateway === "string" &&
       Number.isInteger((entry as SlotLease).pid)
     ) {
+      const backend = typeof (entry as SlotLease).backend === "string" && (entry as SlotLease).backend!.length > 0
+        ? (entry as SlotLease).backend
+        : undefined;
       leases.push({
         leaseId: (entry as SlotLease).leaseId,
         gateway: (entry as SlotLease).gateway,
+        ...(backend ? { backend } : {}),
         pid: (entry as SlotLease).pid,
         acquiredAt: typeof (entry as SlotLease).acquiredAt === "number" ? (entry as SlotLease).acquiredAt : 0,
       });
@@ -305,37 +399,41 @@ export function pruneStaleSlots(opts?: SlotsOpts): number {
   }, path);
 }
 
-/** Number of live leases active for `gatewayName` (after pruning dead PIDs). */
+/** Number of live leases active for `gatewayName` or its canonical backend (after pruning dead PIDs). */
 export function activePrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts): number {
   const path = slotsFilePath(opts);
+  const backendKey = resolveBackendKey(gatewayName, opts?.config, opts);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    return leases.filter((lease) => lease.gateway === gatewayName).length;
+    return leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey)).length;
   }, path);
 }
 
-/** Acquire a lease on `gatewayName`, or refuse when the gateway is at capacity. */
+/** Acquire a lease on `gatewayName`'s canonical backend, or refuse when at capacity (hard max 2). */
 export function acquirePrivateGatewaySlot(
   gatewayName: string,
   config: PrivateGatewayConfig,
   opts?: SlotsOpts,
 ): AcquireSlotResult {
   const path = slotsFilePath(opts);
+  const backendKey = resolveBackendKey(gatewayName, config, opts) ?? `gateway:${gatewayName}`;
+  const maxConcurrent = effectiveMaxConcurrent(config.maxConcurrent);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    const active = leases.filter((lease) => lease.gateway === gatewayName).length;
-    if (active >= config.maxConcurrent) {
+    const active = leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey)).length;
+    if (active >= maxConcurrent) {
       return {
         ok: false as const,
         code: "private_gateway_concurrency_full" as const,
-        reason: `private gateway "${gatewayName}" is at capacity (${active} of ${config.maxConcurrent} slots active)`,
+        reason: `private gateway "${gatewayName}" is at capacity (${active} of ${maxConcurrent} slots active)`,
         active,
-        maxConcurrent: config.maxConcurrent,
+        maxConcurrent,
       };
     }
     const lease: SlotLease = {
       leaseId: `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`,
       gateway: gatewayName,
+      backend: backendKey,
       pid: process.pid,
       acquiredAt: Math.floor(Date.now() / 1000),
     };
@@ -345,7 +443,7 @@ export function acquirePrivateGatewaySlot(
       ok: true as const,
       leaseId: lease.leaseId,
       active: active + 1,
-      maxConcurrent: config.maxConcurrent,
+      maxConcurrent,
     };
   }, path);
 }
@@ -395,8 +493,8 @@ export async function preparePrivateGateways(
       verdicts.set(key, result.code);
       continue;
     }
-    const active = activePrivateGatewaySlots(key);
-    if (active >= config.maxConcurrent) {
+    const active = activePrivateGatewaySlots(key, { config });
+    if (active >= effectiveMaxConcurrent(config.maxConcurrent)) {
       verdicts.set(key, "private_gateway_concurrency_full");
       continue;
     }
