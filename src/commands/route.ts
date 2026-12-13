@@ -85,9 +85,27 @@ examples:
   llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
-function cancelReservation(reservationId: string | undefined, now: number): void {
-  if (!reservationId) return;
-  reconcileReservation({ reservationId, outcome: "cancelled", now });
+/**
+ * Cancel a reservation without ever throwing: a cleanup failure must not
+ * replace the refusal or error the command is already reporting. Returns a
+ * warning naming the remaining hold for an operator retry, or null when the
+ * hold is gone (or there was none to cancel).
+ */
+function cancelReservation(
+  reservationId: string | undefined,
+  now: number,
+  reconcile: typeof reconcileReservation = reconcileReservation,
+): string | null {
+  if (!reservationId) return null;
+  try {
+    const result = reconcile({ reservationId, outcome: "cancelled", now });
+    if (!result.ok) {
+      return `reservation ${reservationId} was not released: ${result.detail ?? result.status}; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+    }
+    return null;
+  } catch (err) {
+    return `reservation ${reservationId} could not be released (${err instanceof Error ? err.message : String(err)}); retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+  }
 }
 
 /** Refusal details emitted by the december gates (holds, gateway, ceiling). */
@@ -98,6 +116,8 @@ export interface RouteDeps {
   fetchImpl?: FetchImpl;
   /** Shadow total budget and per-attempt classify timeout in ms (test seam). */
   timeoutMs?: number;
+  /** Test seam: replaces the ledger reconcile used for reservation cleanup. */
+  reconcileImpl?: typeof reconcileReservation;
 }
 
 export async function routeCommand(args: string[], deps: RouteDeps = {}): Promise<string> {
@@ -143,7 +163,12 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
         try {
           mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
         } catch (err) {
-          cancelReservation(routed.reservation?.reservationId, descriptor.now ?? Math.floor(Date.now() / 1000));
+          const warning = cancelReservation(
+            routed.reservation?.reservationId,
+            descriptor.now ?? Math.floor(Date.now() / 1000),
+            deps.reconcileImpl,
+          );
+          if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
           throw err;
         }
       }
@@ -176,13 +201,13 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     }
 
     if (!result.report.ok || !result.decision) {
-      cancelReservation(result.reservation?.reservationId, evaluation.now);
-      return renderRefusal(result);
+      const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      return renderRefusal(result, warning);
     }
 
     if (!result.capacity.ok) {
-      cancelReservation(result.reservation?.reservationId, evaluation.now);
-      return renderCapacityRefusal(result);
+      const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      return renderCapacityRefusal(result, warning);
     }
 
     if (booleans.has("--flags")) {
@@ -195,7 +220,8 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       return flags;
     }
   } catch (err) {
-    cancelReservation(result.reservation?.reservationId, evaluation.now);
+    const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+    if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
     throw err;
   }
   const withReservation = result.reservation
@@ -252,7 +278,7 @@ function spawnFlags(result: RouterResult, mcp: McpPlan | undefined): string {
   return [...parts, ...(mcp?.harnessFlags ?? [])].join(" ");
 }
 
-function renderRefusal(result: RouterResult): string {
+function renderRefusal(result: RouterResult, cleanupWarning?: string | null): string {
   process.exitCode = 1;
   return toon(
     {
@@ -260,6 +286,7 @@ function renderRefusal(result: RouterResult): string {
       code: "NO_ELIGIBLE_CANDIDATE",
       reason: result.report.reason ?? "no eligible candidate",
       queueRequired: true,
+      ...(cleanupWarning ? { cleanupWarning } : {}),
     },
     { candidates: tabular(candidateRows(result)) },
     { capacity: result.capacity },
@@ -270,13 +297,14 @@ function renderRefusal(result: RouterResult): string {
   );
 }
 
-function renderCapacityRefusal(result: RouterResult): string {
+function renderCapacityRefusal(result: RouterResult, cleanupWarning?: string | null): string {
   process.exitCode = 1;
   return toon(
     {
       error: "route refused by machine capacity",
       code: "CAPACITY_REFUSED",
       reasons: result.capacity.reasons,
+      ...(cleanupWarning ? { cleanupWarning } : {}),
     },
     { capacity: result.capacity },
     helpBlock([

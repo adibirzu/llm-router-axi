@@ -348,9 +348,18 @@ export async function guardMainWithExit(
     // spawned) must not be reported as an admitted start.
     const exitCode = spawned.status === 0 ? 0 : (spawned.status ?? 1);
     if (exitCode !== 0) {
+      // The child failed: attempt the rollback, but the child's failure is
+      // the fact to report. A cleanup throw must never replace the receipt
+      // with a generic error, and "released" is only claimed when the ledger
+      // confirmed the cancellation.
+      let cleanup = "not_attempted";
       if (reservation) {
-        // The child failed: roll the reservation back so the budget is freed.
-        reconcileReservation({ reservationId: reservation.reservationId, outcome: "cancelled", now });
+        try {
+          const result = reconcileReservation({ reservationId: reservation.reservationId, outcome: "cancelled", now });
+          cleanup = result.ok ? "released" : "failed";
+        } catch {
+          cleanup = "failed";
+        }
       }
       return {
         output: emit(parsed.json, {
@@ -358,7 +367,13 @@ export async function guardMainWithExit(
           agent,
           harness,
           childExitCode: exitCode,
-          reason: `orca worker-start failed with exit ${exitCode}`,
+          ...(reservation
+            ? { reservationId: reservation.reservationId, reservationCleanup: cleanup }
+            : {}),
+          reason:
+            cleanup === "failed" && reservation
+              ? `orca worker-start failed with exit ${exitCode}; reservation ${reservation.reservationId} could not be released — retry with: llm-router-axi reconcile --reservation ${reservation.reservationId} --outcome cancelled`
+              : `orca worker-start failed with exit ${exitCode}`,
         }),
         exitCode,
       };

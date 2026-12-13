@@ -64,6 +64,13 @@ export interface AdmitOutcome {
   reservation?: LedgerReservation;
   capacity?: CapacityVerdict;
   gate?: GateResult;
+  /** Set when a refusal's reservation could not be released; names the hold. */
+  cleanupWarning?: string;
+}
+
+export interface AdmitDeps {
+  /** Test seam: replaces the ledger reconcile used for reservation cleanup. */
+  reconcileImpl?: typeof reconcileReservation;
 }
 
 const QUEUEABLE_CODES = new Set([
@@ -89,7 +96,7 @@ function notRepresented(harness: string, model: string | undefined): AdmitOutcom
   };
 }
 
-export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> {
+export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Promise<AdmitOutcome> {
   const now = request.now ?? Math.floor(Date.now() / 1000);
   const rawPolicy = request.policy ?? (() => {
     const read = loadEffectivePolicy();
@@ -213,23 +220,41 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
   // receipt says `reserved: false` while the budget stays held (the same
   // class route.ts guards with cancelReservation).
   const reservationId = gate.reservation?.reservationId;
-  const releaseReservation = (): void => {
-    if (reservationId === undefined) return;
-    reconcileReservation({ reservationId, outcome: "cancelled", now });
+  // Cleanup never throws: a refusal (or the original error) must survive a
+  // failed cancellation, and the warning names the remaining hold so the
+  // operator can retry the release.
+  const releaseReservation = (): string | null => {
+    if (reservationId === undefined) return null;
+    try {
+      const result = (deps?.reconcileImpl ?? reconcileReservation)({ reservationId, outcome: "cancelled", now });
+      if (!result.ok) {
+        return `reservation ${reservationId} was not released: ${result.detail ?? result.status}; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+      }
+      return null;
+    } catch (err) {
+      return `reservation ${reservationId} could not be released (${err instanceof Error ? err.message : String(err)}); retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+    }
   };
 
   try {
     const localGateway = await prepareLocalGateway(policy);
     const gateway = localGatewayRefusal(localGateway, profile);
     if (gateway) {
-      releaseReservation();
-      return { ...refuse(undefined, gateway, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+      const warning = releaseReservation();
+      return {
+        ...refuse(undefined, gateway, false),
+        ...(warning ? { cleanupWarning: warning } : {}),
+        next: await nextLane(policy, alternatives, quota, now, request.project),
+      };
     }
 
     const capacity = capacityVerdict(policy, quota);
     if (!capacity.ok) {
-      releaseReservation();
-      return refuse(undefined, capacity.reasons[0] ?? "route refused by machine capacity", false);
+      const warning = releaseReservation();
+      return {
+        ...refuse(undefined, capacity.reasons[0] ?? "route refused by machine capacity", false),
+        ...(warning ? { cleanupWarning: warning } : {}),
+      };
     }
 
     const localRefusal = localSlotRefusal(policy, quota, [profile]);
@@ -250,8 +275,12 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
     });
     if (!selection.ok) {
       const evaluation = selection.evaluations[0];
-      releaseReservation();
-      return { ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+      const warning = releaseReservation();
+      return {
+        ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false),
+        ...(warning ? { cleanupWarning: warning } : {}),
+        next: await nextLane(policy, alternatives, quota, now, request.project),
+      };
     }
 
     return {
@@ -265,7 +294,8 @@ export async function admitLaunch(request: AdmitRequest): Promise<AdmitOutcome> 
       gate,
     };
   } catch (err) {
-    releaseReservation();
+    const warning = releaseReservation();
+    if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
     throw err;
   }
 }

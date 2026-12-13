@@ -114,19 +114,32 @@ export async function reserveCommand(args: string[]): Promise<string> {
     reserve: true,
   });
 
+  // Exit 0 promises a persisted reservation the caller can reconcile, so the
+  // receipt reports the hold itself — not mere admission. A disabled ceiling
+  // or an unmanaged account admits without writing one; that is an explicit
+  // nonzero result, never a silent success with no id.
+  const persisted = outcome.reservation !== undefined;
   const payload: Record<string, unknown> = {
-    reserved: outcome.allowed,
+    reserved: persisted,
     harness: outcome.requested.harness,
     ...(outcome.requested.model ? { model: outcome.requested.model } : {}),
     ...(outcome.reservation
       ? { reservationId: outcome.reservation.reservationId, reservedPercent: outcome.reservation.reservedPercent }
       : {}),
+    ...(outcome.cleanupWarning ? { cleanupWarning: outcome.cleanupWarning } : {}),
     ...(outcome.code ? { code: outcome.code } : {}),
     reason: outcome.reason,
     ...(outcome.next ? { next: outcome.next } : {}),
     queueRequired: outcome.queueRequired,
   };
-  if (!outcome.allowed) process.exitCode = 1;
+  if (!outcome.allowed) {
+    process.exitCode = 1;
+  } else if (!persisted) {
+    process.exitCode = 1;
+    payload["code"] = "no_reservation_persisted";
+    payload["reason"] =
+      "admission eligible but no reservation was persisted (daily ceiling inactive or account unmanaged); nothing to reconcile";
+  }
   if (booleans.has("--json")) return JSON.stringify(payload, null, 2);
   return toon(payload);
 }

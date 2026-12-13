@@ -1827,8 +1827,14 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
       "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
       "--now", String(CAP_ROLLED), "--usage-json", hot, "--json",
     ]);
-    expect(reserveOk.exitCode).toBe(0);
-    expect(JSON.parse(reserveOk.output)["reserved"]).toBe(true);
+    // Post-expiry the ceiling is inactive: admission succeeds without a hold,
+    // so the receipt reports that explicitly (CR-F/26) instead of promising a
+    // reservation that does not exist. The 99% pre-expiry reserve is still
+    // not what refuses this call — the receipt carries no ceiling code.
+    expect(reserveOk.exitCode).toBe(1);
+    const reserveOkReceipt = JSON.parse(reserveOk.output) as Json;
+    expect(reserveOkReceipt["reserved"]).toBe(false);
+    expect(reserveOkReceipt["code"]).toBe("no_reservation_persisted");
   });
 
   it("daily-status applies afterExpiry.routing.telemetryMaxAgeSeconds after CAP_ROLLED", async () => {
