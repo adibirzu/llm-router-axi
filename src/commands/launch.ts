@@ -178,29 +178,60 @@ function normalizeChildExitCode(code: number | null | undefined): number {
   return code;
 }
 
+const GIT_DISCOVERY_ENV_KEYS = new Set<string>([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+]);
+
+function cleanGitDiscoveryEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !GIT_DISCOVERY_ENV_KEYS.has(key)) env[key] = value;
+  }
+  return env;
+}
+
 /**
  * Verify that `dir` sits inside an isolated linked git worktree (not a non-git
- * directory, bare repo, submodule, or primary checkout).
+ * directory, bare repo, submodule, or primary checkout). Strips inherited Git
+ * repository/worktree discovery env overrides and confirms the linked worktree's
+ * canonical toplevel actually contains the canonical `dir`.
  */
 function isIsolatedWorktree(dir: string): boolean {
   if (!existsSync(dir)) return false;
+  let canonicalDir: string;
+  try {
+    canonicalDir = realpathSync(resolve(dir));
+  } catch {
+    return false;
+  }
   const result = spawnSync(
     "git",
-    ["-C", dir, "rev-parse", "--is-inside-work-tree", "--git-dir", "--git-common-dir"],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    ["-C", canonicalDir, "rev-parse", "--is-inside-work-tree", "--git-dir", "--git-common-dir", "--show-toplevel"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: cleanGitDiscoveryEnv() },
   );
   if (result.status !== 0) return false;
   const lines = result.stdout.trim().split(/\r?\n/);
-  if (lines.length < 3 || lines[0]?.trim() !== "true") return false;
+  if (lines.length < 4 || lines[0]?.trim() !== "true") return false;
   const rawGitDir = lines[1]?.trim() ?? "";
   const rawCommonDir = lines[2]?.trim() ?? "";
-  if (rawGitDir.length === 0 || rawCommonDir.length === 0) return false;
+  const rawTopLevel = lines[3]?.trim() ?? "";
+  if (rawGitDir.length === 0 || rawCommonDir.length === 0 || rawTopLevel.length === 0) return false;
   try {
-    const gitDir = realpathSync(resolve(dir, rawGitDir));
-    const commonDir = realpathSync(resolve(dir, rawCommonDir));
+    const gitDir = realpathSync(resolve(canonicalDir, rawGitDir));
+    const commonDir = realpathSync(resolve(canonicalDir, rawCommonDir));
+    const topLevel = realpathSync(resolve(canonicalDir, rawTopLevel));
     if (gitDir === commonDir) return false;
     const worktreesRoot = `${join(commonDir, "worktrees")}${sep}`;
-    return gitDir.startsWith(worktreesRoot);
+    if (!gitDir.startsWith(worktreesRoot)) return false;
+    const topLevelPrefix = topLevel.endsWith(sep) ? topLevel : `${topLevel}${sep}`;
+    return canonicalDir === topLevel || canonicalDir.startsWith(topLevelPrefix);
   } catch {
     return false;
   }
@@ -542,10 +573,27 @@ export async function launchCommand(args: string[]): Promise<string> {
         ...(allowRw.length > 0 ? { allowRw } : {}),
         args: boundChildArgs,
       });
+      if (!res.spawned) {
+        releaseReservationOnFailure();
+        process.exitCode = 1;
+        return refuse(jsonFlag, {
+          allowed: false,
+          code: "LAUNCH_SPAWN_FAILED",
+          reason: `failed to spawn harness executable for ${requested.harness}`,
+          requested: {
+            harness: profile.harness,
+            provider: profile.provider,
+            ...(profile.model ? { model: profile.model } : {}),
+          },
+        });
+      }
       if (reservationId !== undefined && reservedPercent !== undefined) {
         process.stderr.write(
           `llm-router-axi: reservationId=${reservationId} reservedPercent=${reservedPercent}\n`,
         );
+      }
+      if (res.cleanupWarning) {
+        process.stderr.write(`llm-router-axi: ${res.cleanupWarning}\n`);
       }
       process.exitCode = normalizeChildExitCode(res.exitCode);
       if (res.stderr.length > 0) process.stderr.write(res.stderr);

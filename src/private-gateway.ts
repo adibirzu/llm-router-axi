@@ -334,6 +334,14 @@ export function canonicalPrivateGatewayBackend(baseUrl: string): string {
   return `${protocol}//${host}${port}${pathname}`;
 }
 
+function isExplicitBackendKey(key: string | null | undefined): boolean {
+  return typeof key === "string" && key.startsWith("backend-id:");
+}
+
+function isUrlBackendKey(key: string | null | undefined): boolean {
+  return typeof key === "string" && key.startsWith("backend:");
+}
+
 function backendKeyFromUrl(baseUrl: string): string {
   const canonical = canonicalPrivateGatewayBackend(baseUrl);
   const digest = createHash("sha256").update(canonical).digest("hex").slice(0, 32);
@@ -343,6 +351,28 @@ function backendKeyFromUrl(baseUrl: string): string {
 function backendKeyFromId(backendId: string): string {
   const digest = createHash("sha256").update(backendId.trim()).digest("hex").slice(0, 32);
   return `backend-id:${digest}`;
+}
+
+function resolveUrlBackendKey(config?: PrivateGatewayConfig, opts?: SlotsOpts): string | null {
+  if (opts?.baseUrl) {
+    try {
+      return backendKeyFromUrl(opts.baseUrl);
+    } catch {
+      return null;
+    }
+  }
+  const effectiveConfig = config ?? opts?.config;
+  if (effectiveConfig) {
+    const creds = loadPrivateGatewayCredentials(effectiveConfig);
+    if (creds.ok) {
+      try {
+        return backendKeyFromUrl(creds.baseUrl);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 function resolveBackendKey(gatewayName: string, config?: PrivateGatewayConfig, opts?: SlotsOpts): string | null {
@@ -410,22 +440,80 @@ function createLegacyBackendResolver(opts?: SlotsOpts): (legacyGateway: string) 
   };
 }
 
+function createTargetUrlMatcher(
+  backendKey: string | null,
+  config: PrivateGatewayConfig | undefined,
+  opts: SlotsOpts | undefined,
+  resolveLegacy: (legacyGateway: string) => string | null,
+): (urlKey: string) => boolean {
+  let ownUrlResolved = false;
+  let ownUrlKey: string | null = null;
+  let siblingUrls: Set<string> | null = null;
+  return (urlKey: string): boolean => {
+    if (!ownUrlResolved) {
+      ownUrlResolved = true;
+      ownUrlKey = resolveUrlBackendKey(config, opts);
+    }
+    if (ownUrlKey !== null && urlKey === ownUrlKey) return true;
+    if (!isExplicitBackendKey(backendKey)) return false;
+    if (siblingUrls === null) {
+      siblingUrls = new Set<string>();
+      const gateways = configuredGateways(opts);
+      if (gateways) {
+        for (const [name, cfg] of Object.entries(gateways)) {
+          if (resolveLegacy(name) !== backendKey) continue;
+          const siblingUrlKey = resolveUrlBackendKey(cfg);
+          if (siblingUrlKey !== null) siblingUrls.add(siblingUrlKey);
+        }
+      }
+    }
+    return siblingUrls.has(urlKey);
+  };
+}
+
 function leaseMatchesTarget(
   lease: SlotLease,
   gatewayName: string,
   backendKey: string | null,
   resolveLegacyBackend: (legacyGateway: string) => string | null,
+  matchesTargetUrl: (urlKey: string) => boolean,
 ): boolean {
   const leaseBackend = lease.backendId ?? lease.backend;
-  if (backendKey !== null) {
-    if (leaseBackend !== undefined) return leaseBackend === backendKey;
+  if (backendKey === null) {
+    return lease.gateway === gatewayName;
+  }
+  if (leaseBackend !== undefined && leaseBackend === backendKey) {
+    return true;
+  }
+  // Two distinct explicit authoritative backend IDs are definitively separate backends.
+  if (isExplicitBackendKey(backendKey) && isExplicitBackendKey(leaseBackend)) {
+    return false;
+  }
+  // When targeting an explicit backendId, account for previous-format URL-keyed
+  // (`backend:<hash>`), gateway-fallback (`gateway:<name>`), and keyless legacy rows.
+  if (isExplicitBackendKey(backendKey)) {
+    if (lease.gateway === gatewayName) return true;
+    if (isUrlBackendKey(leaseBackend) && matchesTargetUrl(leaseBackend as string)) return true;
+    const legacyKey = resolveLegacyBackend(lease.gateway);
+    // Fail closed when a still-live non-authoritative row's gateway is renamed
+    // or absent from policy so one physical backend can never exceed <= 2.
+    return legacyKey === null ? true : legacyKey === backendKey;
+  }
+  if (leaseBackend === undefined) {
     if (lease.gateway === gatewayName) return true;
     const legacyKey = resolveLegacyBackend(lease.gateway);
     // Fail closed when a still-live legacy row lacks backendId and cannot be
     // proven to target a different backend, so legacy rows never bypass <= 2.
     return legacyKey === null ? true : legacyKey === backendKey;
   }
-  return lease.gateway === gatewayName;
+  // Reverse mixed-version case: live lease already carries explicit backend-id:,
+  // while caller has not configured backendId yet.
+  if (isExplicitBackendKey(leaseBackend)) {
+    if (lease.gateway === gatewayName) return true;
+    const legacyKey = resolveLegacyBackend(lease.gateway);
+    return legacyKey !== null && legacyKey === backendKey;
+  }
+  return false;
 }
 
 function slotsFilePath(opts?: SlotsOpts): string {
@@ -452,11 +540,11 @@ function readSlots(path: string): SlotLease[] {
       const rawBackend = typeof (entry as SlotLease).backend === "string" && (entry as SlotLease).backend!.length > 0
         ? (entry as SlotLease).backend
         : undefined;
-      const resolvedBackend = rawBackendId ?? rawBackend;
       leases.push({
         leaseId: (entry as SlotLease).leaseId,
         gateway: (entry as SlotLease).gateway,
-        ...(resolvedBackend ? { backendId: resolvedBackend, backend: resolvedBackend } : {}),
+        ...(rawBackendId ? { backendId: rawBackendId } : {}),
+        ...(rawBackend ? { backend: rawBackend } : {}),
         pid: (entry as SlotLease).pid,
         acquiredAt: typeof (entry as SlotLease).acquiredAt === "number" ? (entry as SlotLease).acquiredAt : 0,
       });
@@ -509,9 +597,12 @@ export function activePrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts)
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, opts?.config, opts);
   const resolveLegacy = createLegacyBackendResolver(opts);
+  const matchesTargetUrl = createTargetUrlMatcher(backendKey, opts?.config, opts, resolveLegacy);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    return leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy)).length;
+    return leases.filter((lease) =>
+      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, matchesTargetUrl),
+    ).length;
   }, path);
 }
 
@@ -524,20 +615,39 @@ export function acquirePrivateGatewaySlot(
   const path = slotsFilePath(opts);
   const backendKey = resolveBackendKey(gatewayName, config, opts) ?? `gateway:${gatewayName}`;
   const resolveLegacy = createLegacyBackendResolver(opts);
+  const matchesTargetUrl = createTargetUrlMatcher(backendKey, config, opts, resolveLegacy);
   const maxConcurrent = effectiveMaxConcurrent(config.maxConcurrent);
   return withStateLock(() => {
     const leases = pruneAndRead(path);
-    // Migrate still-live legacy leases that lack backendId when their gateway resolves.
+    // Migrate still-live legacy or previous-format URL-keyed leases when their
+    // gateway or URL resolves unambiguously to an authoritative backend identity.
     for (const entry of leases) {
-      if (!entry.backendId && !entry.backend) {
+      const existingKey = entry.backendId ?? entry.backend;
+      if (!existingKey) {
         const migrated = entry.gateway === gatewayName ? backendKey : resolveLegacy(entry.gateway);
+        if (migrated !== null) {
+          entry.backendId = migrated;
+          entry.backend = migrated;
+        }
+      } else if (!isExplicitBackendKey(existingKey) && isExplicitBackendKey(backendKey)) {
+        let migrated: string | null = null;
+        if (entry.gateway === gatewayName) {
+          migrated = backendKey;
+        } else if (isUrlBackendKey(existingKey) && matchesTargetUrl(existingKey)) {
+          migrated = backendKey;
+        } else {
+          const resolved = resolveLegacy(entry.gateway);
+          if (isExplicitBackendKey(resolved)) migrated = resolved;
+        }
         if (migrated !== null) {
           entry.backendId = migrated;
           entry.backend = migrated;
         }
       }
     }
-    const active = leases.filter((lease) => leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy)).length;
+    const active = leases.filter((lease) =>
+      leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, matchesTargetUrl),
+    ).length;
     if (active >= maxConcurrent) {
       return {
         ok: false as const,

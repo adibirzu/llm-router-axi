@@ -19,8 +19,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -35,7 +37,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -67,10 +69,17 @@ export interface SpawnedLaunchRequest {
   seatbeltProfile: string | null;
 }
 
+export interface LaunchRunnerResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  spawned?: boolean;
+}
+
 export type LaunchRunner = (
   req: SpawnedLaunchRequest,
   onSpawn: (pid: number) => void,
-) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+) => Promise<LaunchRunnerResult>;
 
 export type PeerPidResolver = (
   clientPort: number,
@@ -106,6 +115,7 @@ export interface LaunchPrivateGatewayOptions {
 
 export interface LaunchPrivateGatewayResult {
   ok: boolean;
+  spawned: boolean;
   exitCode: number;
   leaseId: string;
   proxyPort: number;
@@ -113,6 +123,7 @@ export interface LaunchPrivateGatewayResult {
   activeSlotsAfter: number;
   stdout: string;
   stderr: string;
+  cleanupWarning?: string;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -485,15 +496,37 @@ export function canApplySeatbelt(): boolean {
 /* Child runner                                                            */
 /* ----------------------------------------------------------------------- */
 
+function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | undefined): boolean {
+  const checkFile = (candidate: string): boolean => {
+    try {
+      if (!statSync(candidate).isFile()) return false;
+      accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (bin.includes("/") || bin.includes("\\")) {
+    return checkFile(resolve(cwd, bin));
+  }
+  for (const dirEntry of (pathEnv ?? "").split(delimiter)) {
+    if (dirEntry.length === 0) continue;
+    if (checkFile(join(dirEntry, bin))) return true;
+  }
+  return false;
+}
+
 /**
  * Default child spawn. Fails CLOSED whenever macOS Seatbelt (`/usr/bin/sandbox-exec`)
  * is unavailable, on non-darwin platforms lacking enforced containment, or when
  * no Seatbelt profile is supplied. Never executes the child directly unsandboxed.
+ * Reports `spawned: false` cleanly when the target executable fails to spawn so
+ * pre-spawn failures remain distinct from actual child exits.
  */
 export function defaultLaunchRunner(
   req: SpawnedLaunchRequest,
   onSpawn: (pid: number) => void,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+): Promise<{ spawned: boolean; exitCode: number; stdout: string; stderr: string }> {
   if (process.platform !== "darwin") {
     return Promise.reject(
       new PrivateGatewayLaunchError(
@@ -518,6 +551,9 @@ export function defaultLaunchRunner(
       ),
     );
   }
+  if (!isResolvableExecutable(req.bin, req.cwd, req.env.PATH)) {
+    return Promise.resolve({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
+  }
   const profile = req.seatbeltProfile;
   return new Promise((resolvePromise) => {
     const child = spawn(
@@ -533,7 +569,7 @@ export function defaultLaunchRunner(
     if (fd3) {
       fd3.once("error", () => {
         // Seatbelt profile write failed — the child will surface its own
-        // exit code via the close event below.
+        // error or exit code via the event handlers below.
       });
       fd3.end(profile);
     }
@@ -542,7 +578,6 @@ export function defaultLaunchRunner(
 
     let stdout = "";
     let stderr = "";
-    let spawnFailed = false;
     let settled = false;
 
     const stdoutDecoder = new TextDecoder("utf-8");
@@ -556,13 +591,21 @@ export function defaultLaunchRunner(
       childStderr.on("data", (chunk: Buffer) => { stderr += stderrDecoder.decode(chunk, { stream: true }); });
     }
 
-    child.once("error", () => { spawnFailed = true; });
+    child.once("error", () => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
+    });
     child.once("close", (code) => {
       if (settled) return;
       settled = true;
       stdout += stdoutDecoder.decode();
       stderr += stderrDecoder.decode();
-      resolvePromise({ exitCode: spawnFailed ? 1 : (code ?? 1), stdout, stderr });
+      if (code === 71 && stdout.length === 0 && /^sandbox-exec: execvp\(\) of /.test(stderr)) {
+        resolvePromise({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
+        return;
+      }
+      resolvePromise({ spawned: true, exitCode: code ?? 1, stdout, stderr });
     });
   });
 }
@@ -1052,6 +1095,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   const slotOpts = {
     ...(opts.stateFile ? { stateFile: opts.stateFile } : {}),
     ...(opts.gateways ? { gateways: opts.gateways } : {}),
+    config,
     baseUrl: creds.baseUrl,
   };
   let slot;
@@ -1074,6 +1118,10 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   } | undefined;
 
   let cleanupError: unknown;
+  const postRunWarnings: string[] = [];
+  const addPostRunWarning = (warning: string): void => {
+    if (!postRunWarnings.includes(warning)) postRunWarnings.push(warning);
+  };
   try {
     // Step C — verify the exact credential snapshot the proxy will use.
     const check = await verifyPrivateGatewayModel(config, opts.fetchImpl, {
@@ -1223,11 +1271,18 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       (pid) => { proxyCtx.spawnedPid = pid; },
     );
 
-    let activeSlotsDuringRun: number;
+    if (child.spawned === false) {
+      throw new PrivateGatewayLaunchError(
+        "LAUNCH_SPAWN_FAILED",
+        "failed to spawn private gateway child executable",
+      );
+    }
+
+    let activeSlotsDuringRun = -1;
     try {
       activeSlotsDuringRun = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
     } catch {
-      throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway slot state is unavailable");
+      addPostRunWarning("private gateway slot state is unavailable");
     }
     runState = {
       proxyPort: resolvedPort,
@@ -1268,23 +1323,24 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       }
     }
   }
-  if (cleanupError !== undefined) {
-    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway cleanup failed");
-  }
-
-  let activeSlotsAfter: number;
-  try {
-    activeSlotsAfter = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
-  } catch {
-    throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway slot state is unavailable");
-  }
   if (!runState) {
     // The try block either completed or threw through the finally. Reaching
     // here without a result is a programming error, not an expected path.
     throw new PrivateGatewayLaunchError("private_gateway_unavailable", "launch did not produce a result");
   }
+  if (cleanupError !== undefined) {
+    addPostRunWarning("private gateway cleanup failed");
+  }
+
+  let activeSlotsAfter = -1;
+  try {
+    activeSlotsAfter = activePrivateGatewaySlots(opts.gatewayName, slotOpts);
+  } catch {
+    addPostRunWarning("private gateway slot state is unavailable");
+  }
   return {
     ok: runState.child.exitCode === 0,
+    spawned: true,
     exitCode: runState.child.exitCode,
     leaseId: slotLeaseId,
     proxyPort: runState.proxyPort,
@@ -1292,5 +1348,6 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     activeSlotsAfter,
     stdout: runState.child.stdout,
     stderr: runState.child.stderr,
+    ...(postRunWarnings.length > 0 ? { cleanupWarning: postRunWarnings.join("; ") } : {}),
   };
 }
