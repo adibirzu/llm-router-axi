@@ -42,6 +42,8 @@ type Json = Record<string, unknown>;
 const CLAUDE_CAND = { harness: "claude", provider: "claude", model: "claude-opus-5-5" };
 const LOCAL_CAND = { harness: "opencode", provider: "local", model: "vllm/local-glm53" };
 const AGY_CAND = { harness: "agy", provider: "agy", pool: "gemini" };
+/** A codex candidate for tests that put codex in a policy lane. */
+const GUARD_CODEX_CAND = { harness: "codex", provider: "codex", model: "gpt-5.6" };
 
 const CEILING: Json = {
   enabled: true,
@@ -947,7 +949,18 @@ type GuardSpawn = (bin: string, args: string[]) => { status: number | null };
 
 const WORKER_START = [
   "orchestration", "worker-start",
-  "--agent", "codex", "--model", "gpt-6.2-sol",
+  "--agent", "claude", "--model", "claude-opus-5-5",
+  "--repo", "/tmp/proj/cyb-sec", "--task", "t-7",
+];
+
+/**
+ * A codex start for hold/fence tests: the guard policy's worker lane need not
+ * declare codex, and the hold or project fence fires before candidate
+ * resolution either way (CR-G/23).
+ */
+const CODEX_WORKER_START = [
+  "orchestration", "worker-start",
+  "--agent", "codex",
   "--repo", "/tmp/proj/cyb-sec", "--task", "t-7",
 ];
 
@@ -1029,7 +1042,9 @@ describe("orca-worker-guard", () => {
     writePolicy(policy);
     await withGuardEnv(async () => {
       const log: SpawnRecord[] = [];
-      const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      // The hold targets the requested codex harness: it fires before the
+      // lane resolution ever looks at which candidate the start would run.
+      const output = await guardMain(["--json", "--now", String(NOW), "--", ...CODEX_WORKER_START], guardDeps(log));
       expect(log).toHaveLength(0);
       const parsed = JSON.parse(output) as Json;
       expect(parsed).toMatchObject({ allowed: false, code: "admission_hold" });
@@ -1060,7 +1075,7 @@ describe("orca-worker-guard", () => {
       const log: SpawnRecord[] = [];
       const output = await guardMain(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
       const parsed = JSON.parse(output) as Json;
-      expect(parsed).toMatchObject({ allowed: true, agent: "codex", harness: "codex" });
+      expect(parsed).toMatchObject({ allowed: true, agent: "claude", harness: "claude" });
       expect(typeof parsed["reservationId"]).toBe("string");
       expect(log).toEqual([{ bin: "/mock/orca", args: WORKER_START }]);
     });
@@ -1872,6 +1887,9 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
       };
     }
     const policy = guardPolicy();
+    // The lane declares codex so the post-expiry start resolves to its own
+    // candidate (CR-G/23): the fence refusal still fires before resolution.
+    (policy.candidateGroups as Json)["guard-lane"] = [CLAUDE_CAND, GUARD_CODEX_CAND, LOCAL_CAND];
     (policy.projects as Json)["cyb-sec"] = { excludeHarnesses: ["codex"] };
     withCeiling(policy, { ...CEILING, onExpiry: "revert-policy", afterExpiry: { projects: { "cyb-sec": {} } } });
     writePolicy(policy);
@@ -1883,11 +1901,11 @@ describe("applyAfterExpiry parity across commands (P2-5)", () => {
     });
     await withGuardEnv(async () => {
       const log: SpawnRecord[] = [];
-      const refused = await guardMainWithExit(["--json", "--now", String(CAP_LAST), "--", ...WORKER_START], guardDeps(log));
+      const refused = await guardMainWithExit(["--json", "--now", String(CAP_LAST), "--", ...CODEX_WORKER_START], guardDeps(log));
       expect(refused.exitCode).toBe(1);
       expect(refused.output).toContain("codex is excluded");
       expect(log).toHaveLength(0);
-      const ok = await guardMainWithExit(["--json", "--now", String(CAP_ROLLED), "--", ...WORKER_START], guardDeps(log));
+      const ok = await guardMainWithExit(["--json", "--now", String(CAP_ROLLED), "--", ...CODEX_WORKER_START], guardDeps(log));
       expect(ok.exitCode).toBe(0);
       expect(JSON.parse(ok.output)["allowed"]).toBe(true);
       expect(log).toHaveLength(1);
@@ -2834,5 +2852,152 @@ describe("CodeRabbit Major fixes: reservation lifecycle & cleanup tolerance (CR-
     expect(outcome.allowed).toBe(false);
     expect(outcome.reason).toContain("agent ceiling");
     expect(outcome.cleanupWarning).toContain("could not be released");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — guard request resolution & attached flags (cluster CR-G)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: guard request resolution & attached flags (CR-G)", () => {
+  function spawnLog(): { log: string[][]; deps: { spawn: (bin: string, args: string[]) => { status: number | null } } } {
+    const log: string[][] = [];
+    return {
+      log,
+      deps: {
+        spawn: (_bin: string, args: string[]) => {
+          log.push(args);
+          return { status: 0 };
+        },
+      },
+    };
+  }
+
+  it("CR-G/24: attached --agent= and --repo= values get the same fence decision as separate tokens", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const { log, deps } = spawnLog();
+      // RED: flagValue reads only the separate-token form, so the attached
+      // values vanish and the cyb-sec agy fence never applies.
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent=agy", `--repo=${sandbox.dir()}/cyb-sec`],
+        deps,
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(String(parsed["reason"])).toContain("agy is excluded for project cyb-sec");
+    });
+  });
+
+  it("CR-G/23: an agent the worker lane cannot resolve is refused, not charged to the lane head", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const { log, deps } = spawnLog();
+      // RED: the guard gates and reserves the first lane candidate (claude)
+      // even though the request names codex, which the lane does not declare.
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "codex", "--model", "gpt-5.6", "--repo", "/tmp/proj/cyb-sec"],
+        deps,
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(String(parsed["reason"])).toContain("no candidate");
+      expect(parsed["next"]).toMatchObject({ harness: "claude" });
+    });
+  });
+
+  it("CR-G/23: a model the requested candidate does not declare is refused", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    writePolicy(guardPolicy());
+    process.env.LLM_ROUTER_USAGE_CACHE = guardCache([cappedRow(3)]);
+    await withGuardEnv(async () => {
+      const { log, deps } = spawnLog();
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "claude", "--model", "gpt-9.9"],
+        deps,
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(String(parsed["reason"])).toContain("no candidate");
+    });
+  });
+
+  it("CR-G/23: the gate charges the requested candidate, not the lane head", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    // Local first: the lane head is unmanaged and would admit under the old
+    // behavior even though the requested claude account is capped.
+    writePolicy(withCeiling(basePolicy([LOCAL_CAND, CLAUDE_CAND])));
+    process.env.LLM_ROUTER_USAGE_CACHE = sandbox.writeJson("guard-cr-g-claude.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(12), localRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
+    await withGuardEnv(async () => {
+      const { log, deps } = spawnLog();
+      // RED: lane[0] (local, unmanaged) is gated, so the capped claude
+      // account never refuses the start.
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "claude", "--model", "claude-opus-5-5"],
+        deps,
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(parsed["code"]).toBe("daily_ceiling_exceeded");
+      expect(parsed["next"]).toMatchObject({ harness: "opencode", provider: "local" });
+    });
+  });
+
+  it("CR-G/23: a declared codex candidate is gated on its own account, not the lane head", async () => {
+    const { guardMain } = await import("../src/orca-guard.js");
+    const policy = withCeiling(basePolicy([CLAUDE_CAND, GUARD_CODEX_CAND]), {
+      ...CEILING,
+      accounts: {
+        ...CEILING.accounts,
+        "codex-primary": { provider: "codex", aliases: ["codex@acct0001"] },
+      },
+    });
+    writePolicy(policy);
+    const codexCapped: Json = {
+      provider: "codex@acct0001",
+      state: { status: "fresh", stale: false },
+      windows: [
+        {
+          id: "weekly",
+          windowSeconds: 604800,
+          resetsAt: "2026-12-21T00:00:00Z",
+          percentUsed: 12,
+          percentRemaining: 88,
+        },
+      ],
+    };
+    process.env.LLM_ROUTER_USAGE_CACHE = sandbox.writeJson("guard-cr-g-codex.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3), codexCapped],
+      machine: HEALTHY_MACHINE,
+    });
+    await withGuardEnv(async () => {
+      const { log, deps } = spawnLog();
+      // RED: the lane head (healthy claude) is gated and admits, so the
+      // capped codex account never refuses the start it would run.
+      const output = await guardMain(
+        ["--json", "--now", String(NOW), "--", "orchestration", "worker-start", "--agent", "codex", "--model", "gpt-5.6"],
+        deps,
+      );
+      expect(log).toHaveLength(0);
+      const parsed = JSON.parse(output) as Json;
+      expect(parsed["allowed"]).toBe(false);
+      expect(parsed["code"]).toBe("daily_ceiling_exceeded");
+      expect(parsed["next"]).toMatchObject({ harness: "claude" });
+    });
   });
 });
