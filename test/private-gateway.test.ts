@@ -1,11 +1,12 @@
-import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, constants as fsConstants, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { loadLedger } from "../src/daily-ceiling.js";
 import { stateDir, validatePolicy } from "../src/policy/index.js";
-import type { PrivateGatewayConfig } from "../src/policy/types.js";
+import type { Policy, PrivateGatewayConfig } from "../src/policy/types.js";
 import {
   acquirePrivateGatewaySlot,
   activePrivateGatewaySlots,
@@ -16,6 +17,9 @@ import {
   preparePrivateGateways,
   verifyPrivateGatewayModel,
 } from "../src/private-gateway.js";
+import { routeLane } from "../src/router.js";
+import { emptyState, selectProfiles } from "../src/selector.js";
+import { loadState } from "../src/state.js";
 import { cloneDefault, fresh, NOW, run, usage, useSandbox } from "./helpers.js";
 
 type Json = Record<string, any>;
@@ -995,5 +999,294 @@ describe("buildPrivateGatewayLaunchSpec", () => {
     expect(serialized).not.toContain("/work/repo-wt");
     expect(spec.cwd).toBe("/work/repo");
     expect(spec.worktreePath).toBe("/work/repo-wt");
+  });
+});
+
+describe("credential loader hardening, single snapshot, authoritative backend identity, and selector/check refusals", () => {
+  it("fails closed when O_NOFOLLOW or process.getuid is unavailable, passes O_NONBLOCK, and handles closeSync errors safely", () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`]);
+    const cfg = config(path);
+
+    // 1. Missing O_NOFOLLOW fails closed instead of falling back to 0.
+    const noFollowRes = (loadPrivateGatewayCredentials as (c: PrivateGatewayConfig, d?: Record<string, unknown>) => unknown)(cfg, {
+      openFlags: { O_RDONLY: fsConstants.O_RDONLY, O_NOFOLLOW: undefined, O_NONBLOCK: fsConstants.O_NONBLOCK },
+    });
+    expect(noFollowRes).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+
+    // 2. Missing process.getuid fails closed instead of skipping ownership verification.
+    const noUidRes = (loadPrivateGatewayCredentials as (c: PrivateGatewayConfig, d?: Record<string, unknown>) => unknown)(cfg, {
+      getuid: undefined,
+    });
+    expect(noUidRes).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+
+    // 3. O_NONBLOCK is passed in openSync flags when available.
+    const observedFlags: number[] = [];
+    const opened = (loadPrivateGatewayCredentials as (c: PrivateGatewayConfig, d?: Record<string, unknown>) => unknown)(cfg, {
+      openSync: (p: string, flags: number) => {
+        observedFlags.push(flags);
+        throw Object.assign(new Error("stop"), { code: "EACCES" });
+      },
+    });
+    expect(opened).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+    expect(observedFlags).toHaveLength(1);
+    if (typeof fsConstants.O_NONBLOCK === "number" && fsConstants.O_NONBLOCK !== 0) {
+      expect((observedFlags[0]! & fsConstants.O_NONBLOCK) !== 0).toBe(true);
+    }
+
+    // 4. closeSync failure in finally returns a typed generic error instead of throwing raw OS error.
+    const closeErr = (loadPrivateGatewayCredentials as (c: PrivateGatewayConfig, d?: Record<string, unknown>) => unknown)(cfg, {
+      closeSync: () => {
+        throw new Error(`EIO: raw close error on ${path} with ${KEY}`);
+      },
+    });
+    expect(closeErr).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+    expect(JSON.stringify(closeErr)).not.toContain(KEY);
+    expect(JSON.stringify(closeErr)).not.toContain(path);
+  });
+
+  it("rejects a FIFO (named pipe) without blocking", () => {
+    const fifoPath = join(sandbox.dir(), "creds.fifo");
+    const mk = spawnSync("mkfifo", ["-m", "600", fifoPath]);
+    if (mk.status !== 0) return; // skip only if mkfifo is absent
+    // Run inside a bounded subprocess so a missing O_NONBLOCK fails fast instead of hanging the runner.
+    const probe = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "-e",
+        `import { loadPrivateGatewayCredentials } from "./src/private-gateway.ts";
+         const res = loadPrivateGatewayCredentials(${JSON.stringify(config(fifoPath))});
+         process.stdout.write(JSON.stringify(res));`,
+      ],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    expect(probe.signal).toBeNull();
+    expect(probe.status).toBe(0);
+    const result = JSON.parse(probe.stdout) as Json;
+    expect(result).toMatchObject({ ok: false, code: "private_gateway_credential_invalid" });
+  });
+
+  it("uses one credential snapshot in preparePrivateGateways for both probe and lease counting (no TOCTOU)", async () => {
+    const envPath = join(sandbox.dir(), "toctou.env");
+    const urlA = "http://127.0.0.1:4301/v1";
+    const urlB = "http://127.0.0.1:4302/v1";
+    writeFileSync(envPath, `${BASE_VAR}=${urlA}\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+    chmodSync(envPath, 0o600);
+
+    const cfg = config(envPath);
+    // Saturate backend urlA (2 active leases).
+    const s1 = acquirePrivateGatewaySlot(GATEWAY, cfg);
+    const s2 = acquirePrivateGatewaySlot(GATEWAY, cfg);
+    expect(s1.ok && s2.ok).toBe(true);
+
+    const policy = goPolicy([PRIVATE_GATEWAY_CANDIDATE], { [GATEWAY]: cfg });
+    try {
+      const verdicts = await preparePrivateGateways(policy, [PRIVATE_GATEWAY_CANDIDATE as Json], {
+        fetchImpl: (async () => {
+          // Mutate envFile between /models probe and lease counting to point at empty urlB.
+          writeFileSync(envPath, `${BASE_VAR}=${urlB}\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+          chmodSync(envPath, 0o600);
+          return new Response(JSON.stringify({ data: [{ id: ALIAS }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }) as typeof fetch,
+      });
+      // Must count slots against the probed snapshot (urlA -> full), NOT reread urlB!
+      expect(verdicts.get(GATEWAY)).toBe("private_gateway_concurrency_full");
+    } finally {
+      if (s1.ok) releasePrivateGatewaySlot(s1.leaseId);
+      if (s2.ok) releasePrivateGatewaySlot(s2.leaseId);
+    }
+  });
+
+  it("shares the <= 2 cap via authoritative backendId across distinct URLs and counts still-live legacy leases lacking backendId", async () => {
+    const envA = join(sandbox.dir(), "dist-a.env");
+    const envB = join(sandbox.dir(), "dist-b.env");
+    writeFileSync(envA, `${BASE_VAR}=http://127.0.0.1:4401/v1\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+    chmodSync(envA, 0o600);
+    writeFileSync(envB, `${BASE_VAR}=http://127.0.0.1:4402/v1\n${KEY_VAR}=${KEY}\n`, { mode: 0o600 });
+    chmodSync(envB, 0o600);
+
+    const cfgA = config(envA, { backendId: "shared-physical-box" });
+    const cfgB = config(envB, { backendId: "shared-physical-box" });
+
+    // Schema must accept backendId.
+    const policy = goPolicy(
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "alias-b" }],
+      { "alias-a": cfgA, "alias-b": cfgB },
+    );
+    expect(validatePolicy(policy)).toMatchObject({ ok: true });
+
+    // 1. Seed a still-live legacy lease lacking backend/backendId under alias-a.
+    const slotsPath = join(stateDir(), "private-gateway-slots.json");
+    mkdirSync(dirname(slotsPath), { recursive: true });
+    writeFileSync(slotsPath, JSON.stringify({
+      version: 1,
+      leases: [
+        { leaseId: "legacy-live-1", gateway: "alias-a", pid: process.pid, acquiredAt: 1000 },
+      ],
+    }, null, 2));
+
+    // 2. alias-b (different URL, same authoritative backendId) must see the legacy alias-a lease (active=1),
+    //    allow 1 more lease (active=2), and refuse a 3rd lease!
+    const activeBefore = (activePrivateGatewaySlots as (g: string, o?: Record<string, unknown>) => number)("alias-b", {
+      config: cfgB,
+      policy,
+    });
+    expect(activeBefore).toBe(1);
+
+    const second = (acquirePrivateGatewaySlot as (g: string, c: PrivateGatewayConfig, o?: Record<string, unknown>) => ReturnType<typeof acquirePrivateGatewaySlot>)(
+      "alias-b",
+      cfgB,
+      { policy },
+    );
+    expect(second.ok).toBe(true);
+    if (second.ok) expect(second.active).toBe(2);
+
+    const third = (acquirePrivateGatewaySlot as (g: string, c: PrivateGatewayConfig, o?: Record<string, unknown>) => ReturnType<typeof acquirePrivateGatewaySlot>)(
+      "alias-b",
+      cfgB,
+      { policy },
+    );
+    expect(third).toMatchObject({ ok: false, code: "private_gateway_concurrency_full", maxConcurrent: 2 });
+
+    // preparePrivateGateways must also observe the saturated shared backendId.
+    const verdicts = await preparePrivateGateways(
+      policy,
+      [{ ...PRIVATE_GATEWAY_CANDIDATE, privateGateway: "alias-b" } as Json],
+      { fetchImpl: stubFetch() as typeof fetch },
+    );
+    expect(verdicts.get("alias-b")).toBe("private_gateway_concurrency_full");
+
+    if (second.ok) releasePrivateGatewaySlot(second.leaseId);
+    releasePrivateGatewaySlot("legacy-live-1");
+  });
+
+  it("preserves cooldown updates while restoring input LRU/rotation state on noFallback route refusal", async () => {
+    const badPath = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const claudeCand = { harness: "claude", provider: "claude", model: "claude-opus-5-5" };
+    const usagePath = sandbox.writeJson("lru-cooldown-usage.json", {
+      schemaVersion: 5,
+      generatedAt: "2026-01-01T00:00:00Z",
+      providers: [
+        {
+          provider: "opencode-go",
+          state: { status: "fresh", stale: false },
+          windows: [{ id: "rolling", percentRemaining: 90 }],
+        },
+        {
+          provider: "claude",
+          state: { status: "error", stale: false, error: "HTTP 429 rate_limit exceeded" },
+          windows: [],
+        },
+      ],
+    });
+    const policy = goPolicy(
+      [PRIVATE_GATEWAY_CANDIDATE, GO_CANDIDATE, claudeCand],
+      { [GATEWAY]: config(badPath, { noFallback: true }) },
+    );
+    sandbox.writePolicy(policy);
+
+    const initialState = loadState();
+    expect(initialState.sequence).toBe(0);
+    expect(initialState.lastSelected).toEqual({});
+    expect(initialState.profileLastSelected).toEqual({});
+
+    const refused = await withFetchStub(
+      () => run(["route", ...SHIP, "--now", NOW, "--usage-json", usagePath, "--json"]),
+      stubFetch(),
+    );
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain("private_gateway_credential_invalid");
+
+    const afterState = loadState();
+    // Rotation/LRU must remain untouched on refusal.
+    expect(afterState.sequence).toBe(0);
+    expect(afterState.lastSelected).toEqual({});
+    expect(afterState.profileLastSelected).toEqual({});
+    // Learned telemetry cooldown evidence must still be preserved!
+    expect(afterState.cooldowns["claude"]).toBeDefined();
+    expect(afterState.cooldowns["claude"]!.until).toBeGreaterThan(Number(NOW));
+  });
+
+  it("fails closed in selectProfiles and routeLane when a privateGateway candidate lacks an explicit ready verdict", () => {
+    const profile = {
+      harness: "opencode",
+      provider: "local",
+      model: ALIAS,
+      privateGateway: GATEWAY,
+    };
+    const settings = { reservePercent: 20, telemetryMaxAgeSeconds: 300, cooldownSeconds: 1800 };
+    const emptyQuota = { available: false as const, error: "none" };
+
+    // 1. selectProfiles with no privateGatewayRefusalFor callback must fail closed.
+    const noCallback = selectProfiles({
+      profiles: [profile],
+      quota: emptyQuota,
+      settings,
+      now: Number(NOW),
+      state: emptyState(),
+      home: "",
+      ranks: [0],
+    });
+    expect(noCallback.ok).toBe(false);
+    expect(noCallback.evaluations[0]?.eligible).toBe(false);
+    expect(noCallback.evaluations[0]?.detail).toContain("private_gateway_");
+
+    // 2. selectProfiles with callback returning undefined must fail closed.
+    const undefCallback = selectProfiles({
+      profiles: [profile],
+      quota: emptyQuota,
+      settings,
+      now: Number(NOW),
+      state: emptyState(),
+      home: "",
+      ranks: [0],
+      privateGatewayRefusalFor: (() => undefined) as unknown as (p: typeof profile) => string | null,
+    });
+    expect(undefCallback.ok).toBe(false);
+    expect(undefCallback.evaluations[0]?.eligible).toBe(false);
+
+    // 3. routeLane with omitted privateGatewayRefusals map must fail closed.
+    const policy = goPolicy([PRIVATE_GATEWAY_CANDIDATE], {
+      [GATEWAY]: config(join(sandbox.dir(), "missing.env")),
+    }) as Policy;
+    const routed = routeLane({
+      policy,
+      kind: "ship",
+      difficulty: "medium",
+      quota: emptyQuota,
+      state: emptyState(),
+      now: Number(NOW),
+      home: "",
+    });
+    expect(routed.report.ok).toBe(false);
+    expect(routed.decision).toBeUndefined();
+  });
+
+  it("does not suggest launching next in human-readable check TOON output when next is null", async () => {
+    const path = writeCreds([`${BASE_VAR}=${BASE_URL}`, `${KEY_VAR}=${KEY}`], 0o644);
+    useMachine({ free: true, busy: 0, total: 2 });
+    const usagePath = usageFixture();
+    const policy = cloneDefault() as Json;
+    policy.candidateGroups = {
+      ...policy.candidateGroups,
+      workers: [PRIVATE_GATEWAY_CANDIDATE, GO_CANDIDATE],
+    };
+    policy.privateGateways = {
+      [GATEWAY]: config(path, { noFallback: true }),
+    };
+    sandbox.writePolicy(policy);
+
+    const result = await withFetchStub(
+      () => run(["check", "--harness", "opencode", "--model", ALIAS, "--now", NOW, "--usage-json", usagePath]),
+      stubFetch(),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("next: null");
+    expect(result.output).not.toContain("Launch the returned next candidate instead");
   });
 });

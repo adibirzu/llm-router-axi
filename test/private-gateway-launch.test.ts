@@ -1,9 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:http";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { main } from "../src/cli.js";
+import { loadLedger } from "../src/daily-ceiling.js";
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { acquirePrivateGatewaySlot, activePrivateGatewaySlots, releasePrivateGatewaySlot } from "../src/private-gateway.js";
@@ -12,6 +14,7 @@ import {
   canApplySeatbelt,
   defaultLaunchRunner,
   launchPrivateGateway,
+  PrivateGatewayLaunchError,
   type LaunchRunner,
 } from "../src/private-gateway-launcher.js";
 
@@ -162,6 +165,8 @@ describe("buildSeatbeltProfile", () => {
     expect(sbpl.lastIndexOf(`(deny file-read* (subpath "${join(homedir(), ".ssh")}"))`)).toBeGreaterThan(
       sbpl.indexOf(`(allow file-read* (subpath "${cwd}"))`),
     );
+    // Explicit deny-by-default filesystem read baseline.
+    expect(sbpl).toContain("(deny file-read*)");
   });
 
   it("escapes quotes in path literals", () => {
@@ -173,7 +178,8 @@ describe("buildSeatbeltProfile", () => {
 
   it("keeps denying real account secrets and explicit secretDirs when HOME is overridden", () => {
     const savedHome = process.env.HOME;
-    process.env.HOME = join(dir, "alt-home");
+    const altHome = mkdtempSync(join(tmpdir(), "llm-router-alt-home-"));
+    process.env.HOME = altHome;
     try {
       const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir: dir, cwd: dir, allowRw: [dir], secretDirs: [join(dir, "custom-secrets")] });
       expect(sbpl).toContain(`(deny file-read* (subpath "${join(userInfo().homedir, ".config", "orca", "secrets")}"))`);
@@ -184,6 +190,7 @@ describe("buildSeatbeltProfile", () => {
     } finally {
       if (savedHome === undefined) delete process.env.HOME;
       else process.env.HOME = savedHome;
+      rmSync(altHome, { recursive: true, force: true });
     }
   });
 });
@@ -623,7 +630,7 @@ describe("launch CLI", () => {
     expect(result.output).toContain("private_gateway_credential_invalid");
   });
 
-  it("exits 1 when the gateway is at capacity", async () => {
+  it("exits 1 when the gateway is at capacity (respecting platform fail-closed isolation ordering)", async () => {
     const config = loadGatewayConfig();
     const first = acquirePrivateGatewaySlot("litellm_inkling", config);
     const second = acquirePrivateGatewaySlot("litellm_inkling", config);
@@ -635,10 +642,61 @@ describe("launch CLI", () => {
         "--usage-json", usagePath, "--now", "1000", "--json",
       ]);
       expect(result.exitCode).toBe(1);
-      expect(result.output).toContain("private_gateway_concurrency_full");
+      const expectedCode = canApplySeatbelt()
+        ? "private_gateway_concurrency_full"
+        : "private_gateway_isolation_unavailable";
+      expect(result.output).toContain(expectedCode);
     } finally {
       if (first.ok) releasePrivateGatewaySlot(first.leaseId);
       if (second.ok) releasePrivateGatewaySlot(second.leaseId);
+    }
+  });
+
+  it("refuses with private_gateway_isolation_unavailable before leasing on Linux even when slots are full", async () => {
+    const config = loadGatewayConfig();
+    const first = acquirePrivateGatewaySlot("litellm_inkling", config);
+    const second = acquirePrivateGatewaySlot("litellm_inkling", config);
+    expect(first.ok && second.ok).toBe(true);
+    const originalDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    try {
+      const usagePath = usageFile();
+      const result = await run([
+        "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+        "--usage-json", usagePath, "--now", "1000", "--json",
+      ]);
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("private_gateway_isolation_unavailable");
+    } finally {
+      if (originalDesc) Object.defineProperty(process, "platform", originalDesc);
+      if (first.ok) releasePrivateGatewaySlot(first.leaseId);
+      if (second.ok) releasePrivateGatewaySlot(second.leaseId);
+    }
+  });
+
+  it("enforces private_gateway_concurrency_full with an explicit runner fixture on any platform", async () => {
+    const config = loadGatewayConfig();
+    const first = acquirePrivateGatewaySlot("litellm_inkling", config, { stateFile: stateFile() });
+    const second = acquirePrivateGatewaySlot("litellm_inkling", config, { stateFile: stateFile() });
+    expect(first.ok && second.ok).toBe(true);
+    const originalDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    try {
+      let spawned = 0;
+      await expect(
+        launchPrivateGateway({
+          ...baseLaunchArgs(),
+          runChild: async () => {
+            spawned += 1;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toMatchObject({ code: "private_gateway_concurrency_full" });
+      expect(spawned).toBe(0);
+    } finally {
+      if (originalDesc) Object.defineProperty(process, "platform", originalDesc);
+      if (first.ok) releasePrivateGatewaySlot(first.leaseId, { stateFile: stateFile() });
+      if (second.ok) releasePrivateGatewaySlot(second.leaseId, { stateFile: stateFile() });
     }
   });
 
@@ -907,5 +965,666 @@ describe("launch CLI", () => {
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain("85% reserve");
     expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it("applies shared admission gates (manual hold, global spawn capacity, project fence, afterExpiry, --reserve) to private launch while exempting ordinary llama slots", async () => {
+    // 1. Manual hold on local provider refuses private launch before credential/isolation/lease.
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.admissionHolds = {
+      holds: {
+        "pause-local": {
+          active: true,
+          target: { provider: "local" },
+          reason: "operator pause on local provider",
+          noAutoExpiry: true,
+        },
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+    const held = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(held.exitCode).toBe(1);
+    expect(held.output).toContain("admission_hold");
+
+    // 2. Global spawn capacity refusal (agents >= agentCeiling) refuses private launch.
+    delete policy.admissionHolds;
+    writeFileSync(policyPath(), JSON.stringify(policy));
+    const fullFleetUsage = join(dir, "full-fleet-usage.json");
+    writeFileSync(fullFleetUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "1970-01-01T00:16:40.000Z",
+      machine: { agents: 999, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+      providers: [],
+    }));
+    const capRefused = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", fullFleetUsage, "--now", "1000", "--json",
+    ]);
+    expect(capRefused.exitCode).toBe(1);
+    expect(capRefused.output).toContain("agent ceiling");
+
+    // 3. Project harness fence refuses private launch.
+    policy.projects = {
+      ...(policy.projects ?? {}),
+      "no-opencode": { excludeHarnesses: ["opencode"] },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+    const fenced = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--project", "no-opencode", "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(fenced.exitCode).toBe(1);
+    expect(fenced.output).toContain("excluded for project no-opencode");
+
+    // 4. --reserve fails closed with no_reservation_persisted when outside managed daily ceiling scope.
+    const unreserved = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--reserve", "--task", "t-priv-res", "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(unreserved.exitCode).toBe(1);
+    expect(unreserved.output).toContain("no_reservation_persisted");
+
+    // 5. Ordinary llama slot occupancy + failing ordinary local gateway do NOT refuse private launch admission.
+    policy.localGateway = {
+      healthUrl: "http://127.0.0.1:19997/health",
+      modelsUrl: "http://127.0.0.1:19997/v1/models",
+      timeoutMs: 1000,
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+    chmodSync(envFile(), 0o644); // make launcher fail at credential step *after* shared admission passes
+    const fullLlamaUsage = join(dir, "full-llama-priv.json");
+    writeFileSync(fullLlamaUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "1970-01-01T00:16:40.000Z",
+      machine: {
+        agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal",
+        swapUsedPct: 0, suiteSlotFree: true, llamaParallel: 2, llamaSlotsTotal: 2,
+        llamaSlotsBusy: 2, llamaSlotFree: false,
+      },
+      providers: [],
+    }));
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    try {
+      const privExempt = await run([
+        "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+        "--usage-json", fullLlamaUsage, "--now", "1000", "--json",
+      ]);
+      expect(privExempt.exitCode).toBe(1);
+      expect(privExempt.output).toContain("private_gateway_credential_invalid");
+      expect(privExempt.output).not.toContain("llama slots");
+      expect(privExempt.output).not.toContain("local_gateway_unavailable");
+    } finally {
+      globalThis.fetch = origFetch;
+      chmodSync(envFile(), 0o600);
+    }
+  });
+
+  it("supports --project, --reserve, and --task on sibling launch and releases the reservation on spawn failure", async () => {
+    const stubPath = join(dir, "stub-codex-res.mjs");
+    writeFileSync(stubPath, "#!/usr/bin/env node\nconsole.log(JSON.stringify({ ok: true }));\n", { mode: 0o700 });
+    chmodSync(stubPath, 0o700);
+
+    const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "disable-cap",
+      accounts: {
+        "codex-primary": { provider: "codex", aliases: ["codex@acct0001"] },
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const healthyDecUsage = join(dir, "healthy-dec-usage.json");
+    writeFileSync(healthyDecUsage, JSON.stringify({
+      schemaVersion: 5,
+      generatedAt: "2026-12-15T10:00:00Z",
+      machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+      providers: [
+        {
+          provider: "codex",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+          ],
+        },
+      ],
+    }));
+
+    // 1. Spawn failure (non-existent binary) cleans up the persisted reservation.
+    process.env.LLM_ROUTER_HARNESS_BIN = join(dir, "nonexistent-harness-bin");
+    const spawnFail = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--reserve", "--task", "t-spawn-fail",
+      "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+    ]);
+    expect(spawnFail.exitCode).toBe(1);
+    const activeAfterFail = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+    expect(activeAfterFail).toHaveLength(0);
+
+    // 2. Successful spawn retains the active reservation tagged with --task.
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+    const ok = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--reserve", "--task", "t-spawn-ok",
+      "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+    ]);
+    expect(ok.exitCode).toBe(0);
+    const activeAfterOk = Object.values(loadLedger().reservations).filter((r) => r.status === "active");
+    expect(activeAfterOk).toHaveLength(1);
+    expect(activeAfterOk[0]?.taskId).toBe("t-spawn-ok");
+  });
+
+  it("binds the admitted model via native CLI model flag and rejects conflicting caller model args", async () => {
+    const markerPath = join(dir, "conflict-marker.txt");
+    const stubPath = join(dir, "stub-codex-model.mjs");
+    writeFileSync(
+      stubPath,
+      `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "ran");\nconsole.log(JSON.stringify({ argv: process.argv.slice(2) }));\n`,
+      { mode: 0o700 },
+    );
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    // 1. Conflicting --model, -m, --model=..., and -c model=... must fail closed with exit 2 without spawning.
+    for (const conflictArgs of [
+      ["--model", "gpt-4o"],
+      ["--model=gpt-4o"],
+      ["-m", "gpt-4o"],
+      ["-c", "model=gpt-4o"],
+    ]) {
+      const res = await run([
+        "launch", "--harness", "codex", "--model", "gpt-5.6",
+        "--usage-json", usageFile(), "--now", "1000", "--", ...conflictArgs,
+      ]);
+      expect(res.exitCode).toBe(2);
+      expect(existsSync(markerPath)).toBe(false);
+    }
+
+    // 2. Normal launch binds --model gpt-5.6 into the spawned child's argv.
+    const ok = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", usageFile(), "--now", "1000", "--", "probe-arg",
+    ]);
+    expect(ok.exitCode).toBe(0);
+    const child = JSON.parse(ok.output.trim()) as { argv: string[] };
+    expect(child.argv).toEqual(["--model", "gpt-5.6", "probe-arg"]);
+  });
+
+  it("resolves inline gateway bindings in kind, project, and seat lanes and fails closed on ambiguous bindings", async () => {
+    const inlineCandidate = {
+      harness: "opencode",
+      provider: "local",
+      model: "orca-inkling-2-mini",
+      privateGateway: "litellm_inkling",
+    };
+
+    // Case A: inline in kind lane only (not in candidateGroups).
+    const kindPolicy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    kindPolicy.candidateGroups.workers = [{ harness: "codex", provider: "codex", model: "gpt-5.6" }];
+    kindPolicy.kinds.ship.medium.candidates = [inlineCandidate];
+    writeFileSync(policyPath(), JSON.stringify(kindPolicy));
+    chmodSync(envFile(), 0o644);
+    const fromKind = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(fromKind.exitCode).toBe(1);
+    expect(fromKind.output).toContain("private_gateway_credential_invalid");
+
+    // Case B: inline in project lane only.
+    const projPolicy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    projPolicy.kinds.ship.medium.candidates = ["workers"];
+    projPolicy.projects = { "inkling-proj": { candidates: [inlineCandidate] } };
+    writeFileSync(policyPath(), JSON.stringify(projPolicy));
+    const fromProj = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(fromProj.exitCode).toBe(1);
+    expect(fromProj.output).toContain("private_gateway_credential_invalid");
+
+    // Case C: inline in seat lane only.
+    const seatPolicy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    seatPolicy.projects = {};
+    seatPolicy.seats = { worker: { effort: "medium", candidates: [inlineCandidate] } };
+    writeFileSync(policyPath(), JSON.stringify(seatPolicy));
+    const fromSeat = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(fromSeat.exitCode).toBe(1);
+    expect(fromSeat.output).toContain("private_gateway_credential_invalid");
+
+    // Case D: ambiguous bindings for the same (harness, model) fail closed with exit 2 on both check and launch.
+    const ambigPolicy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    ambigPolicy.privateGateways = {
+      litellm_inkling: loadGatewayConfig(),
+      litellm_inkling_b: { ...loadGatewayConfig(), envFile: join(dir, "secrets", "inkling-b.env") },
+    };
+    ambigPolicy.kinds.ship.medium.candidates = [inlineCandidate];
+    ambigPolicy.seats = {
+      worker: {
+        effort: "medium",
+        candidates: [{ ...inlineCandidate, privateGateway: "litellm_inkling_b" }],
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(ambigPolicy));
+    const ambigLaunch = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(ambigLaunch.exitCode).toBe(2);
+    expect(ambigLaunch.output.toLowerCase()).toContain("ambiguous");
+
+    const ambigCheck = await run([
+      "check", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(ambigCheck.exitCode).toBe(2);
+    expect(ambigCheck.output.toLowerCase()).toContain("ambiguous");
+    chmodSync(envFile(), 0o600);
+  });
+
+  it("enforces worktreeOnly on effective cwd for both ordinary and private launch paths", async () => {
+    const markerPath = join(dir, "wt-marker.txt");
+    const stubPath = join(dir, "stub-wt.mjs");
+    writeFileSync(
+      stubPath,
+      `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "ran");\nconsole.log("ok");\n`,
+      { mode: 0o700 },
+    );
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.candidateGroups.workers = [
+      { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "litellm_inkling", worktreeOnly: true },
+      { harness: "codex", provider: "codex", model: "gpt-5.6", worktreeOnly: true },
+    ];
+    policy.kinds.ship.medium.candidates = ["workers"];
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    // 1. Non-git directory is refused on both ordinary and private launch.
+    const nonGitDir = join(dir, "non-git-cwd");
+    mkdirSync(nonGitDir, { recursive: true });
+    const ordNonGit = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--cwd", nonGitDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(ordNonGit.exitCode).toBe(1);
+    expect(ordNonGit.output).toContain("WORKTREE_REQUIRED");
+    expect(existsSync(markerPath)).toBe(false);
+
+    const privNonGit = await run([
+      "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+      "--cwd", nonGitDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(privNonGit.exitCode).toBe(1);
+    expect(privNonGit.output).toContain("WORKTREE_REQUIRED");
+
+    // 2. Primary git checkout (not a linked worktree) is also refused; linked git worktree is admitted.
+    const repoDir = join(dir, "main-repo");
+    const linkedWtDir = join(dir, "linked-wt");
+    mkdirSync(repoDir, { recursive: true });
+    expect(spawnSync("git", ["init", "-q", repoDir]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "config", "user.email", "test@example.invalid"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "config", "user.name", "Test"]).status).toBe(0);
+    writeFileSync(join(repoDir, "README.md"), "hi\n");
+    expect(spawnSync("git", ["-C", repoDir, "add", "README.md"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]).status).toBe(0);
+    expect(spawnSync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt-branch", linkedWtDir]).status).toBe(0);
+
+    const ordMainRepo = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--cwd", repoDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(ordMainRepo.exitCode).toBe(1);
+    expect(ordMainRepo.output).toContain("WORKTREE_REQUIRED");
+    expect(existsSync(markerPath)).toBe(false);
+
+    const ordLinkedWt = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--cwd", linkedWtDir, "--usage-json", usageFile(), "--now", "1000", "--json",
+    ]);
+    expect(ordLinkedWt.exitCode).toBe(0);
+    expect(existsSync(markerPath)).toBe(true);
+  });
+
+  it("forwards child-side --help after -- and keeps launch --help and non-zero child exit codes consistent", async () => {
+    const stubPath = join(dir, "stub-codex-help.mjs");
+    writeFileSync(
+      stubPath,
+      `#!/usr/bin/env node\nif (process.argv.includes("--exit-7")) process.exit(7);\nconsole.log(JSON.stringify({ childHelpReceived: process.argv.includes("--help"), argv: process.argv.slice(2) }));\n`,
+      { mode: 0o700 },
+    );
+    chmodSync(stubPath, 0o700);
+    process.env.LLM_ROUTER_HARNESS_BIN = stubPath;
+
+    // 1. Router help before -- still returns LAUNCH_HELP.
+    const routerHelp = await run(["launch", "--help"]);
+    expect(routerHelp.exitCode).toBe(0);
+    expect(routerHelp.output).toContain("usage: llm-router-axi launch");
+    expect(routerHelp.output).toContain("--reserve");
+    expect(routerHelp.output).toContain("--project");
+    expect(routerHelp.output).not.toContain("no usage or capacity gate runs");
+
+    // 2. Child-side --help after -- is forwarded to child, NOT swallowed by router help.
+    const childHelp = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", usageFile(), "--now", "1000", "--", "--help",
+    ]);
+    expect(childHelp.exitCode).toBe(0);
+    expect(childHelp.output).not.toContain("usage: llm-router-axi launch");
+    const parsed = JSON.parse(childHelp.output.trim()) as { childHelpReceived: boolean; argv: string[] };
+    expect(parsed.childHelpReceived).toBe(true);
+    expect(parsed.argv).toEqual(["--model", "gpt-5.6", "--help"]);
+
+    // 3. Non-zero child exit code is forwarded verbatim (consistent with private gateway and LAUNCH_HELP).
+    const exit7 = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", usageFile(), "--now", "1000", "--", "--exit-7",
+    ]);
+    expect(exit7.exitCode).toBe(7);
+  });
+
+  it("decodes multibyte UTF-8 characters split across stdout and stderr chunks without corruption", async () => {
+    const splitScript = join(dir, "split-utf8.mjs");
+    // Write a 4-byte emoji (🚀 = F0 9F 9A 80) and 3-byte euro (€ = E2 82 AC) split mid-sequence across separate writes.
+    writeFileSync(
+      splitScript,
+      [
+        `#!${process.execPath}`,
+        `const bytes = Buffer.from("ok:🚀€!", "utf8");`,
+        `const mid = 5; // splits right inside the 4-byte 🚀 sequence`,
+        `process.stdout.write(bytes.subarray(0, mid));`,
+        `process.stderr.write(bytes.subarray(0, mid));`,
+        `setTimeout(() => {`,
+        `  process.stdout.write(bytes.subarray(mid));`,
+        `  process.stderr.write(bytes.subarray(mid));`,
+        `}, 25);`,
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    chmodSync(splitScript, 0o700);
+
+    // 1. Sibling launch path (runs on both Linux and macOS).
+    process.env.LLM_ROUTER_HARNESS_BIN = splitScript;
+    const sibling = await run([
+      "launch", "--harness", "codex", "--model", "gpt-5.6",
+      "--usage-json", usageFile(), "--now", "1000",
+    ]);
+    expect(sibling.exitCode).toBe(0);
+    expect(sibling.output).toContain("ok:🚀€!");
+    expect(sibling.output).not.toContain("\uFFFD");
+
+    // 2. Private-gateway defaultLaunchRunner path (macOS real Seatbelt).
+    if (canApplySeatbelt()) {
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-utf8-cwd-")));
+      const scriptInCwd = join(allowedCwd, "split-utf8.mjs");
+      writeFileSync(scriptInCwd, readFileSync(splitScript, "utf8"), { mode: 0o700 });
+      chmodSync(scriptInCwd, 0o700);
+      try {
+        const sbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: scriptInCwd,
+        });
+        const res = await defaultLaunchRunner(
+          {
+            bin: scriptInCwd,
+            args: [],
+            cwd: allowedCwd,
+            env: { PATH: process.env.PATH ?? "" },
+            seatbeltProfile: sbpl,
+          },
+          () => undefined,
+        );
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toBe("ok:🚀€!");
+        expect(res.stderr).toBe("ok:🚀€!");
+        expect(res.stdout).not.toContain("\uFFFD");
+        expect(res.stderr).not.toContain("\uFFFD");
+      } finally {
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe("hardened workspace bounds, proxy boundaries, and error shaping", () => {
+  it("rejects overly broad workspace/allowRw roots including /, HOME, symlinks to HOME, sibling containers, and secret dirs", async () => {
+    const symlinkToHome = join(dir, "link-to-home");
+    symlinkSync(homedir(), symlinkToHome);
+    const badRoots = [
+      "/",
+      homedir(),
+      symlinkToHome,
+      join(homedir(), "orca", "workspaces"),
+      join(homedir(), "dev"),
+      join(homedir(), ".ssh"),
+      join(homedir(), ".config"),
+      dirname(envFile()),
+    ];
+    for (const badRoot of badRoots) {
+      expect(() =>
+        buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: join(dir, "sbpl-tmp"),
+          cwd: join(dir, "sbpl-cwd"),
+          allowRw: [badRoot],
+          secretDirs: [dirname(envFile())],
+        }),
+      ).toThrow(PrivateGatewayLaunchError);
+    }
+
+    let spawnCalls = 0;
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+    await expect(
+      launchPrivateGateway({
+        ...baseLaunchArgs(),
+        cwd: homedir(),
+        fetchImpl: modelsOk as typeof fetch,
+        runChild: async () => {
+          spawnCalls += 1;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toMatchObject({ code: "private_gateway_invalid_workspace" });
+    expect(spawnCalls).toBe(0);
+  });
+
+  it.runIf(canApplySeatbelt())("denies reading arbitrary files outside cwd/tmpDir and listing HOME under real Seatbelt", async () => {
+    const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-sbpl-read-ok-")));
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-sbpl-read-no-")));
+    writeFileSync(join(outsideDir, "outside-data.txt"), "must-not-be-readable");
+    const scriptPath = join(allowedCwd, "read-boundary-probe.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        `#!${process.execPath}`,
+        `import { readdirSync, readFileSync } from "node:fs";`,
+        `import { join } from "node:path";`,
+        `const report = {};`,
+        `try { readFileSync(join(${JSON.stringify(outsideDir)}, "outside-data.txt"), "utf8"); report.outsideRead = "allowed"; } catch (e) { report.outsideRead = e?.code || String(e); }`,
+        `try { readdirSync(${JSON.stringify(homedir())}); report.homeRead = "allowed"; } catch (e) { report.homeRead = e?.code || String(e); }`,
+        `process.stdout.write(JSON.stringify(report));`,
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    chmodSync(scriptPath, 0o700);
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+    try {
+      const result = await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        cwd: allowedCwd,
+        opencodeBin: scriptPath,
+        fetchImpl: modelsOk as typeof fetch,
+        resolvePeerPid: () => true,
+      });
+      expect(result.exitCode).toBe(0);
+      const report = JSON.parse(result.stdout.trim()) as Record<string, string>;
+      expect(report.outsideRead).toBe("EPERM");
+      expect(report.homeRead).toBe("EPERM");
+    } finally {
+      rmSync(allowedCwd, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits canonical safe Content-Type headers on 2xx proxy responses and keeps abort active through non-2xx cancel()", async () => {
+    let call = 0;
+    let non2xxSignalAbortedDuringCancel = false;
+    let releaseCancel!: () => void;
+    const cancelStarted = new Promise<void>((r) => {
+      releaseCancel = r;
+    });
+
+    const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      if (target.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      call += 1;
+      if (call === 1) {
+        return new Response(JSON.stringify({ choices: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8; x-debug=https://upstream.invalid/leak" },
+        });
+      }
+      if (call === 2) {
+        return new Response("data: {}\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream; x-secret=mock-gateway-key-001" },
+        });
+      }
+      if (call === 3) {
+        return new Response("{}", {
+          status: 200,
+          headers: { "content-type": "text/html; x-evil=1" },
+        });
+      }
+      // Call 4: non-2xx response whose body.cancel() waits for downstream close to trigger upstreamAbort.
+      const signal = init?.signal;
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          releaseCancel();
+          return new Promise<void>((resolveCancel) => {
+            if (signal?.aborted) {
+              non2xxSignalAbortedDuringCancel = true;
+              resolveCancel();
+              return;
+            }
+            const timer = setTimeout(resolveCancel, 300);
+            signal?.addEventListener("abort", () => {
+              non2xxSignalAbortedDuringCancel = true;
+              clearTimeout(timer);
+              resolveCancel();
+            }, { once: true });
+          });
+        },
+      });
+      return new Response(stream, { status: 502, headers: { "content-type": "text/plain" } });
+    };
+
+    const runChild: LaunchRunner = async (req, onSpawn) => {
+      onSpawn(process.pid);
+      const parsed = JSON.parse(readFileSync(req.env.OPENCODE_CONFIG, "utf8")) as {
+        provider: Record<string, { options: { baseURL: string; apiKey: string } }>;
+      };
+      const opts = parsed.provider["litellm-inkling"].options;
+      const noncePath = opts.apiKey.slice("{file:".length, -1);
+      const nonce = readFileSync(noncePath, "utf8").trim();
+      const post = (signal?: AbortSignal) => fetch(`${opts.baseURL}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${nonce}` },
+        body: JSON.stringify({ model: "orca-inkling-2-mini", messages: [{ role: "user", content: "hi" }] }),
+        ...(signal ? { signal } : {}),
+      });
+
+      const r1 = await post();
+      expect(r1.headers.get("content-type")).toBe("application/json");
+      await r1.text();
+
+      const r2 = await post();
+      expect(r2.headers.get("content-type")).toBe("text/event-stream");
+      await r2.text();
+
+      const r3 = await post();
+      expect(r3.headers.get("content-type")).toBe("application/json");
+      await r3.text();
+
+      // Call 4: abort client request as soon as upstream body.cancel() begins.
+      const clientAbort = new AbortController();
+      const pending = post(clientAbort.signal).catch(() => undefined);
+      await cancelStarted;
+      clientAbort.abort();
+      await pending;
+      // Allow server-side close handler to fire.
+      await new Promise((r) => setTimeout(r, 30));
+
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      fetchImpl: fetchImpl as typeof fetch,
+      resolvePeerPid: () => true,
+      runChild,
+    });
+    expect(non2xxSignalAbortedDuringCancel).toBe(true);
+  });
+
+  it("shapes slot acquisition and state errors into bounded public errors without leaking filesystem paths", async () => {
+    const secretMarkerPath = join(dir, "internal-secret-slots-path", "slots.json");
+    mkdirSync(dirname(secretMarkerPath), { recursive: true });
+    writeFileSync(secretMarkerPath, JSON.stringify({ version: 1, leases: "not-an-array" }));
+
+    let caught: unknown;
+    try {
+      await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        stateFile: secretMarkerPath,
+        runChild: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+    expect(String((caught as Error).message)).not.toContain("internal-secret-slots-path");
+    expect(String((caught as Error).message)).not.toContain(secretMarkerPath);
+
+    // Also via CLI launch when the default state file is malformed.
+    const savedState = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+    process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = secretMarkerPath;
+    try {
+      const cliRes = await run([
+        "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+        "--usage-json", usageFile(), "--now", "1000", "--json",
+      ]);
+      expect(cliRes.exitCode).toBe(1);
+      expect(cliRes.output).not.toContain("internal-secret-slots-path");
+    } finally {
+      if (savedState === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+      else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedState;
+    }
   });
 });
