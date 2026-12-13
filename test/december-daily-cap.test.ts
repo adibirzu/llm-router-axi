@@ -2420,3 +2420,98 @@ function holdingReservationsCount(): number {
     (reservation) => reservation.status === "active" || reservation.status === "reconcile_pending",
   ).length;
 }
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — hold identity resolution (cluster CR-B)
+// ---------------------------------------------------------------------------
+
+const GO_CAND_1 = { harness: "opencode", provider: "opencode", model: "opencode-go/deepseek-v4.1-flash" };
+const GO_CAND_2 = { harness: "opencode", provider: "opencode", model: "opencode-go/kimi-k2.7-code" };
+
+/** A fresh usage doc whose opencode-go row prices the Go pool candidates. */
+function goUsage(): string {
+  return sandbox.writeJson("usage-go.json", {
+    schemaVersion: 5,
+    generatedAt: GENERATED_AT,
+    providers: [
+      {
+        provider: "opencode-go",
+        state: { status: "fresh", stale: false },
+        windows: [
+          { id: "rolling", windowSeconds: 18000, percentRemaining: 97 },
+          { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 3, percentRemaining: 97 },
+        ],
+      },
+    ],
+    machine: HEALTHY_MACHINE,
+  });
+}
+
+describe("CodeRabbit Major fixes: hold identity resolution (CR-B)", () => {
+  it("CR-B/21: reserve refuses a launch that resolves to a held provider", async () => {
+    const policy = basePolicy([GO_CAND_1, LOCAL_CAND]);
+    // The default workers group holds the exact deepseek match overrideChain
+    // resolves through; replace it so the lane is exactly this one.
+    (policy.candidateGroups as Json)["workers"] = [GO_CAND_1, LOCAL_CAND];
+    policy.admissionHolds = {
+      holds: { goHold: { active: true, target: { provider: "opencode-go" }, reason: "go hold", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    const result = await run([
+      "reserve", "--harness", "opencode", "--model", GO_CAND_1.model,
+      "--usage-json", goUsage(), "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(receipt["code"]).toBe("admission_hold");
+    expect(String(receipt["reason"])).toContain("go hold");
+    expect(holdingReservationsCount()).toBe(0);
+  });
+
+  it("CR-B/21: nextLane does not recommend a launch that resolves to a held provider", async () => {
+    const policy = basePolicy([CLAUDE_CAND, GO_CAND_1, LOCAL_CAND]);
+    // The exact claude-opus-5-5 match in this lane wins overrideChain's scan,
+    // so the alternatives are exactly [GO, LOCAL].
+    (policy.candidateGroups as Json)["tri-hold-lane"] = [CLAUDE_CAND, GO_CAND_1, LOCAL_CAND];
+    policy.admissionHolds = {
+      holds: {
+        claudeHold: { active: true, target: { provider: "claude" }, reason: "claude hold", noAutoExpiry: true },
+        goHold: { active: true, target: { provider: "opencode-go" }, reason: "go hold", noAutoExpiry: true },
+      },
+    };
+    writePolicy(policy);
+    const result = await run([
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5",
+      "--usage-json", goUsage(), "--now", String(NOW), "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    const receipt = JSON.parse(result.output) as Json;
+    expect(receipt["reserved"]).toBe(false);
+    expect(String(receipt["reason"])).toContain("claude hold");
+    // RED: next names the Go launch — held via its resolved provider, which
+    // the declared-provider check cannot see. GREEN: the free local lane.
+    expect((receipt["next"] as Json)?.["model"]).toBe("vllm/local-glm53");
+  });
+
+  it("CR-B/15: check does not suggest a next candidate that resolves to a held provider", async () => {
+    const policy = basePolicy([GO_CAND_1, GO_CAND_2, LOCAL_CAND]);
+    // Replace the workers group (where the deepseek exact match lives) so the
+    // chain is exactly [GO1, GO2, LOCAL].
+    (policy.candidateGroups as Json)["workers"] = [GO_CAND_1, GO_CAND_2, LOCAL_CAND];
+    policy.admissionHolds = {
+      holds: { goHold: { active: true, target: { provider: "opencode-go" }, reason: "go hold", noAutoExpiry: true } },
+    };
+    writePolicy(policy);
+    const result = await run([
+      "check", "--harness", "opencode", "--model", GO_CAND_1.model,
+      "--usage-json", goUsage(), "--now", String(NOW), "--json",
+    ]);
+    const payload = JSON.parse(result.output) as Json;
+    expect(payload["allowed"]).toBe(false);
+    expect(String(payload["reason"])).toContain("go hold");
+    // RED: next names the second Go model — the same held provider. GREEN:
+    // the held provider's launches are never suggested.
+    expect((payload["next"] as Json)?.["model"]).toBe("vllm/local-glm53");
+  });
+});
