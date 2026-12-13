@@ -178,6 +178,11 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   const projectRule = project && policy.projects && Object.hasOwn(policy.projects, project)
     ? policy.projects[project]
     : undefined;
+  // The effective reserve threshold is one value everywhere: the pre-gate,
+  // the reserving gate, and the selector must all price the rolling reserve
+  // against the project override when it exists, or a project 5% can be
+  // pre-refused by the global 15% before the selector ever runs.
+  const effectiveReservePercent = projectRule?.reservePercent ?? policy.routing.reservePercent;
   const lane = targetLane(policy, params);
   const excluded = params.excludeFamilies ?? [];
   if (params.seat && SEAT_TRAITS[params.seat].crossFamily && excluded.length === 0) {
@@ -341,6 +346,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
         ...(params.project !== undefined ? { project: params.project } : {}),
         reserve: false,
+        reservePercent: effectiveReservePercent,
       });
       if (!gate.ok) {
         refused.push(refusal(route.profile, `${gate.code} (${gate.detail})`));
@@ -368,7 +374,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     }
   }
   const baseSettings = {
-    reservePercent: projectRule?.reservePercent ?? policy.routing.reservePercent,
+    reservePercent: effectiveReservePercent,
     telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     cooldownSeconds: policy.routing.cooldownSeconds,
   };
@@ -417,6 +423,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
       ...(params.project !== undefined ? { project: params.project } : {}),
       reserve: true,
+      reservePercent: effectiveReservePercent,
       ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
     });
     if (gate.ok) {
