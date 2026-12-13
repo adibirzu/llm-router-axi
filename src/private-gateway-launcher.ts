@@ -37,7 +37,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -496,25 +496,177 @@ export function canApplySeatbelt(): boolean {
 /* Child runner                                                            */
 /* ----------------------------------------------------------------------- */
 
-function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | undefined): boolean {
-  if (bin.length === 0) return false;
-  const checkFile = (candidate: string): boolean => {
-    try {
-      if (!statSync(candidate).isFile()) return false;
-      accessSync(candidate, fsConstants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+const SHEBANG_HEADER_BYTES = 512;
+const MAX_SHEBANG_DEPTH = 8;
+
+function isExecutableRegularFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveExecutablePath(bin: string, cwd: string, pathEnv: string | undefined): string | null {
+  if (bin.length === 0) return null;
   if (bin.includes("/") || bin.includes("\\")) {
-    return checkFile(resolve(cwd, bin));
+    const candidate = resolve(cwd, bin);
+    return isExecutableRegularFile(candidate) ? candidate : null;
   }
   for (const dirEntry of (pathEnv ?? "").split(delimiter)) {
     if (dirEntry.length === 0) continue;
-    if (checkFile(resolve(cwd, dirEntry, bin))) return true;
+    const candidate = resolve(cwd, dirEntry, bin);
+    if (isExecutableRegularFile(candidate)) return candidate;
   }
-  return false;
+  return null;
+}
+
+function parseEnvTarget(
+  args: string[],
+  pathEnv: string | undefined,
+): { target: string; pathEnv: string | undefined } | null {
+  let effectivePath = pathEnv;
+  let endOfOptions = false;
+  const queue = [...args];
+  for (let i = 0; i < queue.length; i += 1) {
+    const token = queue[i];
+    if (token === undefined) break;
+    if (!endOfOptions) {
+      if (token === "--") {
+        endOfOptions = true;
+        continue;
+      }
+      if (token === "-" || token === "-i" || token === "--ignore-environment") {
+        effectivePath = undefined;
+        continue;
+      }
+      if (token === "-S" || token === "--split-string") {
+        continue;
+      }
+      if (token.startsWith("--split-string=")) {
+        const splitTokens = token.slice("--split-string=".length).trim().split(/\s+/).filter(Boolean);
+        queue.splice(i + 1, 0, ...splitTokens);
+        continue;
+      }
+      if (token.startsWith("-S") && token.length > 2) {
+        const splitTokens = token.slice(2).trim().split(/\s+/).filter(Boolean);
+        queue.splice(i + 1, 0, ...splitTokens);
+        continue;
+      }
+      if (token === "-P") {
+        if (i + 1 >= queue.length) return null;
+        effectivePath = queue[i + 1];
+        i += 1;
+        continue;
+      }
+      if (token.startsWith("-P") && token.length > 2) {
+        effectivePath = token.slice(2);
+        continue;
+      }
+      if (
+        token === "-u" ||
+        token === "-C" ||
+        token === "--unset" ||
+        token === "--chdir" ||
+        token === "--block-signal" ||
+        token === "--default-signal" ||
+        token === "--ignore-signal"
+      ) {
+        if (i + 1 >= queue.length) return null;
+        i += 1;
+        continue;
+      }
+      if (token.startsWith("-") && token.length > 1) {
+        if (!token.startsWith("--") && token.includes("i")) {
+          effectivePath = undefined;
+        }
+        continue;
+      }
+    }
+    if (!token.includes("/") && token.includes("=") && !token.startsWith("=")) {
+      if (token.startsWith("PATH=")) {
+        effectivePath = token.slice("PATH=".length);
+      }
+      continue;
+    }
+    return { target: token, pathEnv: effectivePath };
+  }
+  return null;
+}
+
+function validateExecutableHeader(
+  execPath: string,
+  cwd: string,
+  pathEnv: string | undefined,
+  visited: Set<string>,
+  depth: number,
+): boolean {
+  if (depth > MAX_SHEBANG_DEPTH) return false;
+  let canonical: string;
+  try {
+    canonical = realpathSync(execPath);
+  } catch {
+    return false;
+  }
+  if (visited.has(canonical)) return false;
+
+  let fd: number | undefined;
+  let headBuf: Buffer;
+  let bytesRead: number;
+  try {
+    fd = openSync(execPath, fsConstants.O_RDONLY);
+    headBuf = Buffer.alloc(SHEBANG_HEADER_BYTES);
+    bytesRead = readSync(fd, headBuf, 0, headBuf.length, 0);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+
+  if (bytesRead < 2 || headBuf[0] !== 0x23 || headBuf[1] !== 0x21) {
+    return true;
+  }
+
+  const head = headBuf.subarray(0, bytesRead).toString("utf8");
+  const nlIdx = head.indexOf("\n");
+  const rawFirstLine = nlIdx === -1 ? head.slice(2) : head.slice(2, nlIdx);
+  if (rawFirstLine.includes("\0")) return false;
+  const firstLine = rawFirstLine.replace(/\r$/, "").trim();
+  if (firstLine.length === 0) return false;
+
+  const tokens = firstLine.split(/\s+/).filter(Boolean);
+  const interp = tokens[0];
+  if (!interp) return false;
+
+  const interpPath = resolve(cwd, interp);
+  if (!isExecutableRegularFile(interpPath)) return false;
+
+  const nextVisited = new Set(visited);
+  nextVisited.add(canonical);
+
+  if (!validateExecutableHeader(interpPath, cwd, pathEnv, nextVisited, depth + 1)) {
+    return false;
+  }
+
+  if (basename(interpPath) === "env") {
+    const envTarget = parseEnvTarget(tokens.slice(1), pathEnv);
+    if (!envTarget) return false;
+    const resolvedTarget = resolveExecutablePath(envTarget.target, cwd, envTarget.pathEnv);
+    if (!resolvedTarget) return false;
+    return validateExecutableHeader(resolvedTarget, cwd, envTarget.pathEnv, nextVisited, depth + 1);
+  }
+
+  return true;
+}
+
+function isResolvableExecutable(bin: string, cwd: string, pathEnv: string | undefined): boolean {
+  const execPath = resolveExecutablePath(bin, cwd, pathEnv);
+  if (!execPath) return false;
+  return validateExecutableHeader(execPath, cwd, pathEnv, new Set<string>(), 0);
 }
 
 /**
