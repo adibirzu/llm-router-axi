@@ -2653,3 +2653,28 @@ describe("CodeRabbit Major fixes: selector local eligibility (CR-D)", () => {
     expect(result.exitCode).toBe(3);
   });
 });
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — router reserve threshold consistency (cluster CR-E)
+// ---------------------------------------------------------------------------
+
+describe("CodeRabbit Major fixes: router reserve threshold (CR-E)", () => {
+  it("CR-E/16: the project reserve threshold gates the pre-gate, the reservation, and the selector alike", async () => {
+    const policy = withCeiling(basePolicy([CLAUDE_CAND]));
+    (policy.routing as Json).reservePercent = 15;
+    (policy.projects as Json)["cap-project"] = { reservePercent: 5 };
+    writePolicy(policy);
+    // A weekly fixed window (3% used) plus a 5h rolling window with 10%
+    // headroom: above the project's 5% reserve, below the global 15%.
+    const row = cappedRow(3);
+    (row.windows as Json[]).push({ id: "5h", windowSeconds: 18000, percentRemaining: 10 });
+    const path = fixture([row]);
+    const result = await routeShip(path, ["--project", "cap-project", "--reserve", "--json"]);
+    // RED: the pre-gate checks rolling headroom against the global 15% and
+    // refuses before the project's 5% threshold ever applies.
+    expect(result.exitCode, result.output).toBe(0);
+    const decision = decisionOf(result.output);
+    expect(decision["harness"]).toBe("claude");
+    expect(decision["reservationId"]).toBeTruthy();
+  });
+});
