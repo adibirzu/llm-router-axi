@@ -2475,6 +2475,452 @@ describe("launch CLI", () => {
     },
   );
 
+  it.runIf(canApplySeatbelt())(
+    "admits Darwin empty PATH and non-empty -P segments as cwd in original search order",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 25,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-empty-path-segments-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-cwd-")));
+      const emptyCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-other-")));
+      const otherBinDir = join(allowedCwd, "alt-bin");
+      mkdirSync(otherBinDir, { recursive: true });
+      const slotsPath = join(allowedCwd, "slots.json");
+
+      const cwdOnlyInterpreter = join(allowedCwd, "fixture-interpreter");
+      writeFileSync(cwdOnlyInterpreter, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(cwdOnlyInterpreter, 0o700);
+
+      const cwdOrderInterpreter = join(allowedCwd, "order-interpreter");
+      writeFileSync(cwdOrderInterpreter, "#!/bin/sh\necho FROM_CWD\n", { mode: 0o700 });
+      chmodSync(cwdOrderInterpreter, 0o700);
+
+      const altOrderInterpreter = join(otherBinDir, "order-interpreter");
+      writeFileSync(altOrderInterpreter, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
+      chmodSync(altOrderInterpreter, 0o700);
+
+      const cwdBrokenInterpreter = join(allowedCwd, "order-broken-cwd");
+      writeFileSync(cwdBrokenInterpreter, "#!/nonexistent/missing-interpreter\n", { mode: 0o700 });
+      chmodSync(cwdBrokenInterpreter, 0o700);
+
+      const altValidInterpreter = join(otherBinDir, "order-broken-cwd");
+      writeFileSync(altValidInterpreter, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
+      chmodSync(altValidInterpreter, 0o700);
+
+      const makeScript = (name: string, shebang: string): string => {
+        const scriptPath = join(allowedCwd, name);
+        writeFileSync(scriptPath, `${shebang}\n`, { mode: 0o700 });
+        chmodSync(scriptPath, 0o700);
+        return scriptPath;
+      };
+
+      const emptyPathScript = makeScript("env-path-empty.sh", "#!/usr/bin/env -S PATH= fixture-interpreter");
+      const leadingEmptyPathScript = makeScript("env-path-leading-empty.sh", "#!/usr/bin/env -S PATH=:/usr/bin:/bin fixture-interpreter");
+      const leadingEmptyAltPathScript = makeScript("env-altpath-leading-empty.sh", "#!/usr/bin/env -S -P :/usr/bin:/bin fixture-interpreter");
+      const dotPathScript = makeScript("env-path-dot.sh", "#!/usr/bin/env -S PATH=.:/usr/bin:/bin fixture-interpreter");
+      const trailingEmptyPathScript = makeScript("env-path-trailing-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin: fixture-interpreter");
+      const middleEmptyPathScript = makeScript("env-path-middle-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin::/bin fixture-interpreter");
+      const trailingEmptyAltPathScript = makeScript("env-altpath-trailing-empty.sh", "#!/usr/bin/env -S -P /usr/bin: fixture-interpreter");
+      const middleEmptyAltPathScript = makeScript("env-altpath-middle-empty.sh", "#!/usr/bin/env -S -P /usr/bin::/bin fixture-interpreter");
+      const orderLeadingPathScript = makeScript("env-order-path-leading.sh", `#!/usr/bin/env -S PATH=:${otherBinDir} order-interpreter`);
+      const orderTrailingPathScript = makeScript("env-order-path-trailing.sh", `#!/usr/bin/env -S PATH=${otherBinDir}: order-interpreter`);
+      const orderLeadingAltBrokenScript = makeScript("env-order-alt-leading-broken.sh", `#!/usr/bin/env -S -P :${otherBinDir} order-broken-cwd`);
+      const orderTrailingAltBrokenScript = makeScript("env-order-alt-trailing-broken.sh", `#!/usr/bin/env -S -P ${otherBinDir}: order-broken-cwd`);
+
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+      const savedPathEnv = process.env.PATH;
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        const cases: Array<{
+          label: string;
+          bin: string;
+          opencodeBinForProfile: string;
+          cwd: string;
+          pathEnv: string;
+          expected: { spawned: boolean; exitCode: number; stdout: string; stderr: string; spawnedCount: number };
+        }> = [
+          {
+            label: "PATH= fixture-interpreter",
+            bin: emptyPathScript,
+            opencodeBinForProfile: emptyPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "PATH=:/usr/bin:/bin fixture-interpreter",
+            bin: leadingEmptyPathScript,
+            opencodeBinForProfile: leadingEmptyPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "-P :/usr/bin:/bin fixture-interpreter",
+            bin: leadingEmptyAltPathScript,
+            opencodeBinForProfile: leadingEmptyAltPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "PATH=.:/usr/bin:/bin fixture-interpreter",
+            bin: dotPathScript,
+            opencodeBinForProfile: dotPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "PATH=/usr/bin: fixture-interpreter",
+            bin: trailingEmptyPathScript,
+            opencodeBinForProfile: trailingEmptyPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "PATH=/usr/bin::/bin fixture-interpreter",
+            bin: middleEmptyPathScript,
+            opencodeBinForProfile: middleEmptyPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "-P /usr/bin: fixture-interpreter",
+            bin: trailingEmptyAltPathScript,
+            opencodeBinForProfile: trailingEmptyAltPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "-P /usr/bin::/bin fixture-interpreter",
+            bin: middleEmptyAltPathScript,
+            opencodeBinForProfile: middleEmptyAltPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order PATH=:<alt> prefers cwd",
+            bin: orderLeadingPathScript,
+            opencodeBinForProfile: orderLeadingPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_CWD\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order PATH=<alt>: prefers alt",
+            bin: orderTrailingPathScript,
+            opencodeBinForProfile: orderTrailingPathScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "order -P :<alt> stops on broken cwd hit before alt",
+            bin: orderLeadingAltBrokenScript,
+            opencodeBinForProfile: orderLeadingAltBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+          {
+            label: "order -P <alt>: resolves valid alt before broken cwd",
+            bin: orderTrailingAltBrokenScript,
+            opencodeBinForProfile: orderTrailingAltBrokenScript,
+            cwd: allowedCwd,
+            pathEnv: "/usr/bin:/bin",
+            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "explicit cwd bare bin with PATH=''",
+            bin: "fixture-interpreter",
+            opencodeBinForProfile: cwdOnlyInterpreter,
+            cwd: allowedCwd,
+            pathEnv: "",
+            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
+          },
+          {
+            label: "different cwd without fixture-interpreter refuses PATH=''",
+            bin: "fixture-interpreter",
+            opencodeBinForProfile: cwdOnlyInterpreter,
+            cwd: emptyCwd,
+            pathEnv: "",
+            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
+          },
+        ];
+
+        const observed: Array<{
+          label: string;
+          spawned: boolean;
+          exitCode: number;
+          stdout: string;
+          stderr: string;
+          spawnedCount: number;
+        }> = [];
+        for (const testCase of cases) {
+          const sbpl = buildSeatbeltProfile({
+            proxyPort: 49152,
+            tmpDir: testCase.cwd,
+            cwd: testCase.cwd,
+            opencodeBin: testCase.opencodeBinForProfile,
+          });
+          const spawnedPids: number[] = [];
+          const runnerRes = await defaultLaunchRunner(
+            {
+              bin: testCase.bin,
+              args: [],
+              cwd: testCase.cwd,
+              env: { PATH: testCase.pathEnv },
+              seatbeltProfile: sbpl,
+            },
+            (pid) => { spawnedPids.push(pid); },
+          );
+          observed.push({
+            label: testCase.label,
+            spawned: runnerRes.spawned,
+            exitCode: runnerRes.exitCode,
+            stdout: runnerRes.stdout,
+            stderr: runnerRes.stderr,
+            spawnedCount: spawnedPids.length,
+          });
+        }
+
+        expect(observed).toEqual(cases.map((c) => ({ label: c.label, ...c.expected })));
+
+        // CLI private launch positive regression: cwd-only interpreter resolved via empty PATH / -P segment
+        // launches cleanly, keeps its active reservation, and releases the gateway slot.
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+        process.env.PATH = "/usr/bin:/bin";
+        const cliScripts: Array<readonly [string, string]> = [
+          ["t-priv-empty-path", emptyPathScript],
+          ["t-priv-leading-empty-path", leadingEmptyPathScript],
+          ["t-priv-leading-empty-altpath", leadingEmptyAltPathScript],
+        ];
+        const expectedActiveTasks: string[] = [];
+        for (const [taskId, script] of cliScripts) {
+          process.env.LLM_ROUTER_OPENCODE_BIN = script;
+          const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+          try {
+            const cliRes = await run([
+              "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+              "--reserve", "--task", taskId,
+              "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+            ]);
+            expect(cliRes.exitCode).toBe(0);
+          } finally {
+            stderrSpy.mockRestore();
+          }
+          expectedActiveTasks.push(taskId);
+          expect(
+            Object.values(loadLedger().reservations).filter((r) => r.status === "active").map((r) => r.taskId),
+          ).toEqual(expectedActiveTasks);
+          expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        if (savedPathEnv === undefined) delete process.env.PATH;
+        else process.env.PATH = savedPathEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+        rmSync(emptyCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "refuses entirely empty Darwin env -P '' while preserving explicit-path targets and reservation cleanup",
+    async () => {
+      const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+      const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+      policy.dailyQuotaCeiling = {
+        enabled: true,
+        timezone: "Europe/Bucharest",
+        effectiveThrough: "2026-12-31",
+        maxDailyPercent: 15,
+        reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+        reservationTtlSeconds: 7200,
+        onExpiry: "disable-cap",
+        accounts: {
+          "local-inkling": { provider: "local", aliases: ["local@acct0001"] },
+        },
+      };
+      writeFileSync(policyPath(), JSON.stringify(policy));
+
+      const healthyDecUsage = join(dir, "priv-empty-altpath-refusal-usage.json");
+      writeFileSync(healthyDecUsage, JSON.stringify({
+        schemaVersion: 5,
+        generatedAt: "2026-12-15T10:00:00Z",
+        machine: { agents: 1, loadPerCore: 0.5, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 0, suiteSlotFree: true },
+        providers: [
+          {
+            provider: "local",
+            state: { status: "fresh", stale: false },
+            windows: [
+              { id: "weekly", windowSeconds: 604800, resetsAt: "2026-12-21T00:00:00Z", percentUsed: 1, percentRemaining: 99 },
+            ],
+          },
+        ],
+      }));
+
+      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-altpath-")));
+      const slotsPath = join(allowedCwd, "slots.json");
+      const cwdOnlyInterpreter = join(allowedCwd, "fixture-interpreter");
+      writeFileSync(cwdOnlyInterpreter, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(cwdOnlyInterpreter, 0o700);
+
+      const emptyAltPathScript = join(allowedCwd, "env-altpath-empty.sh");
+      writeFileSync(emptyAltPathScript, "#!/usr/bin/env -S -P '' fixture-interpreter\n", { mode: 0o700 });
+      chmodSync(emptyAltPathScript, 0o700);
+
+      const emptyAltPathExplicitScript = join(allowedCwd, "env-altpath-empty-explicit.sh");
+      writeFileSync(emptyAltPathExplicitScript, "#!/usr/bin/env -S -P '' ./fixture-interpreter\n", { mode: 0o700 });
+      chmodSync(emptyAltPathExplicitScript, 0o700);
+
+      const dotPathScript = join(allowedCwd, "env-path-dot-baseline.sh");
+      writeFileSync(dotPathScript, "#!/usr/bin/env -S PATH=.:/usr/bin:/bin fixture-interpreter\n", { mode: 0o700 });
+      chmodSync(dotPathScript, 0o700);
+
+      const origFetch = globalThis.fetch;
+      const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+      const savedPathEnv = process.env.PATH;
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+      try {
+        // 1. -P '' with bare cwd-only target searches zero directories and fails closed before spawn.
+        const refusedSbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: emptyAltPathScript,
+        });
+        const refusedPids: number[] = [];
+        const refusedRes = await defaultLaunchRunner(
+          {
+            bin: emptyAltPathScript,
+            args: [],
+            cwd: allowedCwd,
+            env: { PATH: "/usr/bin:/bin" },
+            seatbeltProfile: refusedSbpl,
+          },
+          (pid) => { refusedPids.push(pid); },
+        );
+        expect(refusedRes.spawned).toBe(false);
+        expect(refusedRes.exitCode).toBe(1);
+        expect(refusedRes.stdout).toBe("");
+        expect(refusedRes.stderr).toBe("");
+        expect(refusedPids).toEqual([]);
+
+        // 2. -P '' with explicit slash target still resolves relative to cwd and executes cleanly.
+        const explicitSbpl = buildSeatbeltProfile({
+          proxyPort: 49152,
+          tmpDir: allowedCwd,
+          cwd: allowedCwd,
+          opencodeBin: emptyAltPathExplicitScript,
+        });
+        const explicitPids: number[] = [];
+        const explicitRes = await defaultLaunchRunner(
+          {
+            bin: emptyAltPathExplicitScript,
+            args: [],
+            cwd: allowedCwd,
+            env: { PATH: "/usr/bin:/bin" },
+            seatbeltProfile: explicitSbpl,
+          },
+          (pid) => { explicitPids.push(pid); },
+        );
+        expect(explicitRes.spawned).toBe(true);
+        expect(explicitRes.exitCode).toBe(0);
+        expect(explicitRes.stdout).toBe("");
+        expect(explicitRes.stderr).toBe("");
+        expect(explicitPids.length).toBe(1);
+
+        // 3. CLI private launch: earlier valid launch keeps its reservation while -P '' fails with
+        //    LAUNCH_SPAWN_FAILED, cancels only its own reservation, and releases gateway slots.
+        process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
+        process.env.PATH = "/usr/bin:/bin";
+        process.env.LLM_ROUTER_OPENCODE_BIN = dotPathScript;
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+        try {
+          const baselineCliRes = await run([
+            "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+            "--reserve", "--task", "t-priv-dot-baseline",
+            "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+          ]);
+          expect(baselineCliRes.exitCode).toBe(0);
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        expect(
+          Object.values(loadLedger().reservations).filter((r) => r.status === "active").map((r) => r.taskId),
+        ).toEqual(["t-priv-dot-baseline"]);
+
+        process.env.LLM_ROUTER_OPENCODE_BIN = emptyAltPathScript;
+        const refusedCliRes = await run([
+          "launch", "--harness", "opencode", "--model", "orca-inkling-2-mini",
+          "--reserve", "--task", "t-priv-empty-altpath",
+          "--cwd", allowedCwd, "--usage-json", healthyDecUsage, "--now", decNow, "--json",
+        ]);
+        expect(refusedCliRes.exitCode).toBe(1);
+        expect(refusedCliRes.output).toContain("LAUNCH_SPAWN_FAILED");
+        expect(
+          Object.values(loadLedger().reservations).filter((r) => r.status === "active").map((r) => r.taskId),
+        ).toEqual(["t-priv-dot-baseline"]);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (savedSlotsEnv === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+        else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
+        if (savedPathEnv === undefined) delete process.env.PATH;
+        else process.env.PATH = savedPathEnv;
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("forwards child-side --help after -- and keeps launch --help and non-zero child exit codes consistent", async () => {
     const stubPath = join(dir, "stub-codex-help.mjs");
     writeFileSync(
