@@ -210,6 +210,14 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       return renderCapacityRefusal(result, warning);
     }
 
+    // --reserve promises a persisted hold: a gate that admits without
+    // reserving (unmanaged provider, inactive ceiling) does not satisfy it,
+    // so the route is refused instead of printing launch flags with no
+    // reservation id (CodeRabbit CR-J/17).
+    if (reserve && result.reservation === undefined) {
+      return renderReserveUnsatisfied(result);
+    }
+
     if (booleans.has("--flags")) {
       const flags = spawnFlags(result, mcp);
       if (result.reservation) {
@@ -310,6 +318,30 @@ function renderCapacityRefusal(result: RouterResult, cleanupWarning?: string | n
     helpBlock([
       "Wait for the fleet to drain, then route again",
       "Run `usage-axi machine` for the live measurement",
+    ]),
+  );
+}
+
+/**
+ * `--reserve` was requested but the gate admitted without persisting a hold
+ * (unmanaged provider, inactive ceiling): nothing to reconcile, so the route
+ * fails like `reserve` does instead of promising a reservation it never
+ * wrote (CodeRabbit CR-J/17). A plain route without `--reserve` is unaffected.
+ */
+function renderReserveUnsatisfied(result: RouterResult): string {
+  process.exitCode = 1;
+  return toon(
+    {
+      error: "route --reserve did not persist a reservation",
+      code: "no_reservation_persisted",
+      reason:
+        "the admitted candidate is outside the daily ceiling's managed scope (ceiling inactive or account unmanaged); --reserve needs an enabled ceiling and a managed account",
+    },
+    { candidates: tabular(candidateRows(result)) },
+    { capacity: result.capacity },
+    helpBlock([
+      "Route without --reserve, or enable the daily ceiling for a managed account",
+      "Run `llm-router-axi explain ...` for the per-candidate reasons",
     ]),
   );
 }

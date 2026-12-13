@@ -423,14 +423,20 @@ describe("mid-day reset accumulation", () => {
     // Mid-day reset: a new cycle appears with 9% used. 2 + 9 = 11 measured.
     const refused = await routeShip(fixture([cappedRow(9, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
     expect(refused.output).toContain("daily_ceiling_exceeded");
-    expect(routesLocal(refused.output)).toBe(true);
+    // The excess --reserve caller is no longer silently switched to the
+    // unmanaged local lane: the route refuses with no_reservation_persisted,
+    // and the candidate table still shows local as the eligible alternative.
+    expect(refused.output).toContain("no_reservation_persisted");
+    expect(refused.output).toContain("opencode");
+    expect(refused.output).toContain("vllm/local-glm53");
   });
 
   it("admits a fitting new cycle and keeps accumulating within the same day", async () => {
     writePolicy(withCeiling(basePolicy()));
-    await routeShip(fixture([cappedRow(2)]), ["--reserve", "--json"]);
-    await routeShip(fixture([cappedRow(4)]), ["--json"]);
-    // 2 (prior) + 8 (new cycle) = 10, +5 reserve = 15 <= 15.
+    // An unverified baseline of 2% for cycle R1, with no hold outstanding.
+    await routeShip(fixture([cappedRow(2)]), ["--json"]);
+    // 2 (prior peak, counted in full while the baseline is unverified) +
+    // 8 (new cycle) = 10, +5 reserve = 15 <= 15.
     const admitted = await routeShip(fixture([cappedRow(8, { resetsAt: "2026-12-22T00:00:00Z" })]), ["--reserve", "--json"]);
     expect(decisionOf(admitted.output).harness).toBe("claude");
     // The next reservation on the accumulated day is refused: 10 + 5 + 5 > 15.
@@ -547,7 +553,12 @@ describe("cross-alias aggregation", () => {
     const result = await routeShip(path, ["--reserve", "--json"]);
     // 12% (strictest) + 5% reserve = 17% > 15%.
     expect(result.output).toContain("daily_ceiling_exceeded");
-    expect(routesLocal(result.output)).toBe(true);
+    // The excess --reserve caller is refused rather than silently switched
+    // to the unmanaged local lane (CodeRabbit CR-J/17); the table still
+    // names local as the eligible alternative.
+    expect(result.output).toContain("no_reservation_persisted");
+    expect(result.output).toContain("opencode");
+    expect(result.output).toContain("vllm/local-glm53");
   });
 
   it("shares one cap across aliases: admits when the strictest alias fits", async () => {
@@ -622,27 +633,32 @@ describe("concurrent multi-process race for the daily budget", () => {
     expect(reserved.length).toBe(2);
   }, 300_000);
 
-  it("switches excess callers to the next eligible lane (local) without over-reserving", async () => {
+  it("caps claude reservations at the ceiling and refuses --reserve callers when the next lane is unmanaged", async () => {
     writePolicy(withCeiling(basePolicy()));
     const path = fixture([cappedRow(3)]);
     const env = childEnv();
     const args = ["route", "--kind", "ship", "--difficulty", "medium", "--now", String(NOW), "--usage-json", path, "--reserve", "--json"];
     const children = Array.from({ length: 4 }, () => runChild(args, env));
     let claudeAdmitted = 0;
-    let localAdmitted = 0;
+    let reserveRefused = 0;
     for (const child of children) {
-      const decision = JSON.parse(child.stdout) as Json;
-      if (decision["harness"] === "claude") {
-        claudeAdmitted += 1;
+      expect(child.status != null, child.stdout).toBe(true);
+      if (child.stdout.startsWith("{")) {
+        const decision = JSON.parse(child.stdout) as Json;
+        expect(decision["harness"]).toBe("claude");
         expect(typeof decision["reservationId"]).toBe("string");
+        claudeAdmitted += 1;
       } else {
-        expect(decision["harness"]).toBe("opencode");
-        localAdmitted += 1;
-        expect(decision["reservationId"]).toBeUndefined();
+        // The excess callers fall through to the unmanaged local lane, which
+        // cannot persist a hold: --reserve is refused, not silently satisfied
+        // (CodeRabbit CR-J/17). Two admissions × 5% = 10% <= 15%: the cap
+        // still holds.
+        expect(child.stdout).toContain("no_reservation_persisted");
+        reserveRefused += 1;
       }
     }
     expect(claudeAdmitted).toBe(2);
-    expect(localAdmitted).toBe(2);
+    expect(reserveRefused).toBe(2);
   }, 300_000);
 });
 
@@ -3085,10 +3101,12 @@ describe("CodeRabbit Major fixes: lock ownership & measurement integrity (CR-H)"
     writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "live-owner", at: Date.now() }));
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
+    // The caller waits out the 5-second busy deadline instead of stealing a
+    // live owner's lock.
     expect(() => withLedgerLock(() => "ran")).toThrow(/remained busy/);
     expect(readFileSync(lock, "utf8")).toContain("live-owner");
     rmSync(lock, { force: true });
-  });
+  }, 15_000);
 
   it("CR-H/7: a dead owner's lock is reclaimed and the caller proceeds", () => {
     const dead = spawnSync(process.execPath, ["-e", ""]);

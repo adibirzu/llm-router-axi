@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
@@ -47,6 +47,14 @@ export interface LedgerSegment {
   baseline: number;
   /** The highest usedPct observed for this cycle today. */
   peak: number;
+  /**
+   * True when `baseline` is a verified day-start level (the cycle began today
+   * or mid-day). A case-4 first observation is NOT verified: its recorded
+   * level is an assumed day-start bound, so its burn counts the observed peak
+   * in full until a verified baseline exists (CodeRabbit CR-H/10). Optional
+   * for ledgers written before the flag existed; absent means unverified.
+   */
+  verifiedBaseline?: boolean;
 }
 
 export interface LedgerWindowDay {
@@ -128,44 +136,146 @@ function sleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function lockOwnerAlive(path: string): boolean {
+type LockOwnerState = "alive" | "dead" | "unknown";
+
+function lockOwnerState(path: string): LockOwnerState {
   let owner: number;
   try {
-    const raw = readFileSync(path, "utf8");
-    owner = Number(JSON.parse(raw)["pid"]);
+    owner = Number(JSON.parse(readFileSync(path, "utf8"))["pid"]);
   } catch {
-    return true; // unreadable owner: never steal blindly, let the deadline fire
+    return "unknown";
   }
-  if (!Number.isInteger(owner) || (owner as number) <= 1) return true;
+  if (!Number.isInteger(owner) || owner <= 1) return "unknown";
   try {
-    process.kill(owner as number, 0);
-    return true;
+    process.kill(owner, 0);
+    return "alive";
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
   }
 }
 
 /**
- * Drop a stale lockfile: a dead PID, or a live PID that has held the lock
- * longer than LOCK_STALE_MS (a crashed critical section). Returns whether a
- * stale lock was removed.
+ * Move the lockfile at `path` aside and remove it only when the moved lock is
+ * provably the inspected one (same device/inode). A lock replaced under the
+ * inspection — a successor acquired after the inspected owner released — is
+ * restored to the pathname when free and otherwise kept in a uniquely named
+ * trash file; a reclamation can never remove a successor's lock (CodeRabbit
+ * CR-H/4). Returns whether the inspected lock itself was removed.
+ */
+export function reclaimLockFile(path: string, inspected: { dev: number; ino: number }): boolean {
+  const trash = `${path}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(path, trash);
+  } catch {
+    // The pathname is gone or unmovable: nothing to reclaim, never unlink
+    // blindly.
+    return false;
+  }
+  let moved: { dev: number; ino: number };
+  try {
+    const trashFd = openSync(trash, "r");
+    try {
+      const st = fstatSync(trashFd);
+      moved = { dev: st.dev, ino: st.ino };
+    } finally {
+      closeSync(trashFd);
+    }
+  } catch {
+    // The moved lock is unreadable: its content cannot belong to a healthy
+    // writer (a live owner's lock is readable JSON) and it was inspected as
+    // stale, so the orphaned content is dropped.
+    rmSync(trash, { force: true });
+    return true;
+  }
+  if (moved.dev === inspected.dev && moved.ino === inspected.ino) {
+    rmSync(trash, { force: true });
+    return true;
+  }
+  // The pathname moved a different lock (a successor acquired after the
+  // inspected owner released): restore it when the pathname is free.
+  // link+unlink is an atomic create-if-absent, so a lock created in the
+  // meantime is never clobbered.
+  try {
+    linkSync(trash, path);
+    unlinkSync(trash);
+  } catch {
+    // Path occupied: the displaced lock stays in the trash as an audit
+    // artifact; its holder still owns the inode and releases by identity.
+  }
+  return false;
+}
+
+/**
+ * Release the lock the caller holds: move it aside and remove it only when
+ * the moved lock is still the caller's own (same device/inode and owner
+ * token). Anything else found at the pathname — a successor's lock or a
+ * tampered file — is restored when the pathname is free and never removed
+ * (CodeRabbit CR-H/4, P3-8).
+ */
+export function releaseOwnLock(path: string, fd: number, ownerToken: string): void {
+  let mine: { dev: number; ino: number };
+  try {
+    const st = fstatSync(fd);
+    mine = { dev: st.dev, ino: st.ino };
+  } catch {
+    return; // the fd is unusable: never unlink blindly
+  }
+  const trash = `${path}.release.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(path, trash);
+  } catch {
+    // The pathname is gone or unmovable: the lock is already out of the way.
+    return;
+  }
+  let moved: { dev: number; ino: number };
+  let token: unknown;
+  try {
+    const trashFd = openSync(trash, "r");
+    try {
+      const st = fstatSync(trashFd);
+      moved = { dev: st.dev, ino: st.ino };
+      token = (JSON.parse(readFileSync(trash, "utf8")) as { token?: unknown }).token;
+    } finally {
+      closeSync(trashFd);
+    }
+  } catch {
+    // Unreadable moved lock: leave the artifact rather than remove blind.
+    return;
+  }
+  if (moved.dev === mine.dev && moved.ino === mine.ino && token === ownerToken) {
+    rmSync(trash, { force: true });
+    return;
+  }
+  // Not provably the caller's lock (a successor acquired it, or the file was
+  // tampered with): restore it when the pathname is free, never remove it.
+  try {
+    linkSync(trash, path);
+    unlinkSync(trash);
+  } catch {
+    // Path occupied: the displaced lock stays in the trash as an audit
+    // artifact; its holder still owns the inode and releases by identity.
+  }
+}
+
+/**
+ * Drop a stale lockfile. A live owner is never reclaimed on age alone (CodeRabbit
+ * CR-H/7): a critical section can legitimately outlive the stale window, and
+ * taking the path from under it would run two writers over one ledger — waiters
+ * fail closed at the busy deadline instead. A provably dead owner is reclaimed
+ * at once; an unreadable or invalid lock has no provable owner and is reclaimed
+ * only once it is too old to belong to a fresh writer.
  */
 function stealStaleLock(path: string): boolean {
-  let mtimeMs: number;
+  let st: ReturnType<typeof statSync>;
   try {
-    mtimeMs = statSync(path).mtimeMs;
+    st = statSync(path);
   } catch {
     return false;
   }
-  if (Date.now() - mtimeMs > LOCK_STALE_MS) {
-    rmSync(path, { force: true });
-    return true;
-  }
-  if (!lockOwnerAlive(path)) {
-    rmSync(path, { force: true });
-    return true;
-  }
-  return false;
+  const state = lockOwnerState(path);
+  if (state === "alive") return false;
+  if (state === "unknown" && Date.now() - st.mtimeMs <= LOCK_STALE_MS) return false;
+  return reclaimLockFile(path, { dev: st.dev, ino: st.ino });
 }
 
 /**
@@ -196,14 +306,10 @@ export function withLedgerLock<T>(fn: () => T): T {
     writeSync(fd as number, owner);
     return fn();
   } finally {
-    closeSync(fd as number);
     try {
-      const current = JSON.parse(readFileSync(path, "utf8")) as { token?: unknown };
-      if (current?.token === ownerToken) {
-        rmSync(path, { force: true });
-      }
-    } catch {
-      // Lockfile already absent or replaced cleanly; never unlink blindly.
+      releaseOwnLock(path, fd as number, ownerToken);
+    } finally {
+      closeSync(fd as number);
     }
   }
 }
@@ -419,6 +525,12 @@ function ensureDay(ledger: DailyLedger, accountId: string, dayKey: string): Ledg
  * bound — the level first seen today already counts as today's burn).
  */
 function segmentBurn(segment: LedgerSegment): number {
+  if (segment.verifiedBaseline !== true) {
+    // An unverified baseline (a case-4 first observation): the recorded level
+    // is an assumed day-start bound, not a verified one, so the observed peak
+    // counts in full against the day (CodeRabbit CR-H/10).
+    return Math.max(segment.baseline, segment.peak);
+  }
   return Math.max(segment.baseline, Math.max(0, segment.peak - segment.baseline));
 }
 
@@ -568,14 +680,16 @@ export function measureAccountDaily(params: {
     } else if (windowDay.segments.length > 0) {
       // Case 3: mid-day reset; prior cycles' burn plus the new cycle in full.
       candidate = priorBurned(windowDay.segments) + usedPct;
-      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct });
+      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct, verifiedBaseline: true });
     } else if (windowStart >= dayStart) {
       // Case 1: the whole window is today. Record the cycle like every other
       // path so a later, lower reading cannot erase the observed peak.
       candidate = usedPct;
-      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct });
+      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct, verifiedBaseline: true });
     } else if (usedPct <= effectiveMax) {
-      // Case 4: no baseline, but the reading provably fits under the cap.
+      // Case 4: no baseline, but the reading provably fits under the cap. The
+      // recorded level is an assumed day-start bound, NOT a verified one: no
+      // flag, so a later, higher reading counts the full peak (CR-H/10).
       candidate = usedPct;
       windowDay.segments.push({ resetsAt, baseline: usedPct, peak: usedPct });
     } else {
@@ -652,11 +766,17 @@ export function holdsBudget(reservation: LedgerReservation): boolean {
   return reservation.status === "active" || reservation.status === "reconcile_pending";
 }
 
+/**
+ * Every open reservation (active or reconcile-pending) for one account and
+ * local day. An unreconciled hold keeps costing budget until reconciliation
+ * or cancellation releases it — including across a mid-day cycle reset
+ * (CodeRabbit CR-H/11): the gate no longer drops pre-reset holds from the sum,
+ * so a reset with an outstanding hold cannot admit a second reservation.
+ */
 function activeReservationsFor(
   ledger: DailyLedger,
   accountId: string,
   dayKey: string,
-  currentResetsAt?: number,
 ): LedgerReservation[] {
   return Object.values(ledger.reservations).filter((reservation) => {
     if (
@@ -665,11 +785,6 @@ function activeReservationsFor(
       reservation.status === "cancelled" ||
       reservation.status === "reconciled"
     ) {
-      return false;
-    }
-    // A mid-day reset opens a new cycle: reservations charged to an older
-    // cycle no longer hold budget against the new cycle.
-    if (currentResetsAt !== undefined && reservation.resetsAt !== undefined && reservation.resetsAt !== currentResetsAt) {
       return false;
     }
     return true;
@@ -841,7 +956,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     const currentResetsAt = Object.values(day.windows)
       .flatMap((windowDay) => windowDay.segments)
       .reduce((max, segment) => Math.max(max, segment.resetsAt), 0);
-    const reservedActive = activeReservationsFor(work, account.id, dayKey, currentResetsAt || undefined)
+    const reservedActive = activeReservationsFor(work, account.id, dayKey)
       .reduce((sum, reservation) => sum + reservation.reservedPercent, 0);
     const floor = day.floor ?? 0;
     const effectiveUsed = Math.max(measurement.measured, floor) + reservedActive;

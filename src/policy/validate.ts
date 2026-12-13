@@ -127,9 +127,13 @@ function checkFallbacks(
 type ChainEntry = string | Candidate;
 
 /**
- * Visit every entry of every candidate chain in the policy (kind lanes, seats
- * and their tiers, project rules) with its JSON pointer. A string entry is a
- * group reference; an object entry is an inline candidate.
+ * Visit every entry of every candidate chain in the policy (kind lanes, seats,
+ * project rules, and the project overrides an expiry reverts to) with its JSON
+ * pointer. A string entry is a group reference; an object entry is an inline
+ * candidate. Expiry overrides are walked too (CodeRabbit CR-I/12, CR-I/13):
+ * after `effectiveThrough` they become the project rule, so a dangling group
+ * or an unrestricted inline candidate there would activate exactly like a base
+ * one.
  */
 function forEachChainEntry(
   policy: Policy,
@@ -154,6 +158,12 @@ function forEachChainEntry(
       visit(project.candidateGroup, `/projects/${slug}/candidateGroup`);
     }
     walk(project.candidates, `/projects/${slug}/candidates`);
+  }
+  for (const [slug, override] of Object.entries(policy.dailyQuotaCeiling?.afterExpiry?.projects ?? {})) {
+    if (override.candidateGroup !== undefined) {
+      visit(override.candidateGroup, `/dailyQuotaCeiling/afterExpiry/projects/${slug}/candidateGroup`);
+    }
+    walk(override.candidates, `/dailyQuotaCeiling/afterExpiry/projects/${slug}/candidates`);
   }
 }
 
@@ -297,12 +307,25 @@ function checkAdmissionHolds(policy: Policy): PolicyIssue[] {
   const holds = policy.admissionHolds?.holds;
   if (!holds) return [];
   const issues: PolicyIssue[] = [];
+  const accountIds = new Set(Object.keys(policy.dailyQuotaCeiling?.accounts ?? {}));
   for (const [id, hold] of Object.entries(holds)) {
     if (!hold || typeof hold !== "object") continue;
     if (!hold.noAutoExpiry) {
       issues.push({
         path: `/admissionHolds/holds/${id}/noAutoExpiry`,
         message: "must be true: manual holds never auto-expire",
+      });
+    }
+    // An account-targeted hold compares its target against a configured
+    // account id, so a typo would silently never match. Validate the
+    // reference against the policy's own account keys — even when the ceiling
+    // is disabled, since holds stay effective while the cap is off
+    // (CodeRabbit CR-I/14).
+    const targetAccountId = hold.target?.accountId;
+    if (targetAccountId !== undefined && !accountIds.has(targetAccountId)) {
+      issues.push({
+        path: `/admissionHolds/holds/${id}/target/accountId`,
+        message: `references unknown account "${targetAccountId}" (declare it under dailyQuotaCeiling.accounts)`,
       });
     }
   }
