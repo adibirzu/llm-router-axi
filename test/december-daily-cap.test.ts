@@ -2589,3 +2589,67 @@ describe("CodeRabbit Major fixes: gateway diagnostic privacy (CR-C)", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// CodeRabbit Major triage — selector local eligibility (cluster CR-D)
+// ---------------------------------------------------------------------------
+
+const LOCAL_CAND_2 = { harness: "opencode", provider: "local", model: "vllm/qwen4" };
+
+describe("CodeRabbit Major fixes: selector local eligibility (CR-D)", () => {
+  it("CR-D/19: select keeps an eligible local model when a sibling local model is not listed", async () => {
+    // The gateway lists vllm/local-glm53 but not vllm/qwen4: the listed model
+    // is eligible and must be selectable even though its sibling is refused.
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/health")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [{ id: "vllm/local-glm53" }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const policy = basePolicy([LOCAL_CAND, LOCAL_CAND_2]);
+      (policy.candidateGroups as Json)["workers"] = [LOCAL_CAND, LOCAL_CAND_2];
+      policy.localGateway = {
+        healthUrl: `http://127.0.0.1:${port}/health`,
+        modelsUrl: `http://127.0.0.1:${port}/v1/models`,
+        timeoutMs: 3000,
+      };
+      writePolicy(policy);
+      const selectJson = JSON.stringify({ use: [LOCAL_CAND, LOCAL_CAND_2] });
+      const result = await run([
+        "select", selectJson, "--now", String(NOW),
+        "--quota-json", fixture([cappedRow(3)]), "--json",
+      ]);
+      // RED: the unlisted sibling excludes the whole local provider and
+      // select exits 3 without returning the eligible model.
+      expect(result.exitCode, result.output).toBe(0);
+      expect(JSON.parse(result.output)["model"]).toBe("vllm/local-glm53");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("CR-D/19: a shared slot refusal still excludes every local profile", async () => {
+    // No gateway config: the llama slot pool is full, so BOTH local profiles
+    // are refused and select must not return either.
+    const policy = basePolicy([LOCAL_CAND, LOCAL_CAND_2]);
+    (policy.candidateGroups as Json)["workers"] = [LOCAL_CAND, LOCAL_CAND_2];
+    writePolicy(policy);
+    const slotsFull = sandbox.writeJson("usage-slots-full-select.json", {
+      schemaVersion: 5,
+      generatedAt: GENERATED_AT,
+      providers: [cappedRow(3)],
+      machine: { ...HEALTHY_MACHINE, llamaSlotFree: false },
+    });
+    const selectJson = JSON.stringify({ use: [LOCAL_CAND, LOCAL_CAND_2] });
+    const result = await run([
+      "select", selectJson, "--now", String(NOW), "--quota-json", slotsFull, "--json",
+    ]);
+    expect(result.exitCode).toBe(3);
+  });
+});
