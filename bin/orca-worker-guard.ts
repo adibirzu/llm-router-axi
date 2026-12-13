@@ -1,5 +1,3 @@
-import { spawnSync } from "node:child_process";
-
 import { guardMainWithExit } from "../src/orca-guard.js";
 
 /**
@@ -9,9 +7,7 @@ import { guardMainWithExit } from "../src/orca-guard.js";
  * project fences, manual admission holds, and the daily quota ceiling.
  */
 async function run(): Promise<void> {
-  const res = await guardMainWithExit(process.argv.slice(2), {
-    spawn: (bin, args) => spawnSync(bin, args, { stdio: ["ignore", "inherit", "inherit"] }),
-  });
+  const res = await guardMainWithExit(process.argv.slice(2));
   if (res.output.length > 0) {
     process.stdout.write(`${res.output}\n`);
   }

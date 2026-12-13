@@ -94,6 +94,29 @@ function resolve(
   return configured ?? null;
 }
 
+async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 async function fetchOk(url: string, timeoutMs: number): Promise<string | null> {
   const check = validateGatewayUrl(url);
   if (!check.ok) {
@@ -103,6 +126,7 @@ async function fetchOk(url: string, timeoutMs: number): Promise<string | null> {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { signal: controller.signal, redirect: "error" });
+    await response.body?.cancel().catch(() => undefined);
     if (!response.ok) return `${LOCAL_GATEWAY_UNAVAILABLE}: ${check.safeLabel} answered ${response.status}`;
     return null;
   } catch (error) {
@@ -129,15 +153,17 @@ async function fetchModels(url: string, timeoutMs: number): Promise<ModelList> {
   try {
     const response = await fetch(url, { signal: controller.signal, redirect: "error" });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} answered ${response.status}`, ids: new Set() };
     }
     const contentLength = response.headers.get("content-length");
     if (contentLength !== null && Number(contentLength) > MAX_RESPONSE_BYTES) {
-      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds 65536 bytes)`, ids: new Set() };
+      await response.body?.cancel().catch(() => undefined);
+      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds ${MAX_RESPONSE_BYTES} bytes)`, ids: new Set() };
     }
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
-      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds 65536 bytes)`, ids: new Set() };
+    const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
+    if (text === null) {
+      return { refusal: `${LOCAL_MODEL_UNAVAILABLE}: ${check.safeLabel} (response body exceeds ${MAX_RESPONSE_BYTES} bytes)`, ids: new Set() };
     }
     const parsed = JSON.parse(text) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> };
     const ids = new Set<string>();

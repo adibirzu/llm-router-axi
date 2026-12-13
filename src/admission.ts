@@ -2,9 +2,9 @@ import { AxiError } from "axi-sdk-js";
 
 import { capacityVerdict, localSlotRefusal, type CapacityVerdict } from "./capacity.js";
 import {
-  admissionHoldRefusal,
   applyAfterExpiry,
-  canonicalAccount,
+  cancelReservationSafely,
+  candidateHoldRefusal,
   gateDailyAdmission,
   reconcileReservation,
   type GateResult,
@@ -153,44 +153,19 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       );
     }
   }
-  const account = canonicalAccount(policy, candidate.provider);
-  const requestedPool = candidatePoolName(policy, candidate);
-  const hold = admissionHoldRefusal(
-    policy,
-    {
-      harness: candidate.harness,
-      provider: candidate.provider,
-      ...(requestedPool ? { pool: requestedPool } : {}),
-    },
-    account ? account.id : null,
-  );
-  if (hold) {
+  const declaredHold = candidateHoldRefusal(policy, candidate);
+  if (declaredHold) {
     // A hold names its own reason; the code is the reason's prefix.
-    return { ...refuse("admission_hold", hold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
+    return { ...refuse("admission_hold", declaredHold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
   }
 
   const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
   if ("error" in resolved) return refuse(undefined, resolved.error, false);
   const profile: EngineProfile = resolved.profile;
 
-  // A hold on the RESOLVED telemetry provider must match too: fresh Go
-  // telemetry resolves an opencode-declared candidate to opencode-go, which
-  // the declared-provider check above cannot see. Both identities stay
-  // supported; the resolved check only adds matches, never removes them.
-  if (profile.provider !== candidate.provider) {
-    const resolvedAccount = canonicalAccount(policy, profile.provider);
-    const resolvedHold = admissionHoldRefusal(
-      policy,
-      {
-        harness: profile.harness,
-        provider: profile.provider,
-        ...(requestedPool ? { pool: requestedPool } : {}),
-      },
-      resolvedAccount ? resolvedAccount.id : null,
-    );
-    if (resolvedHold) {
-      return { ...refuse("admission_hold", resolvedHold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
-    }
+  const resolvedHold = candidateHoldRefusal(policy, candidate, profile);
+  if (resolvedHold) {
+    return { ...refuse("admission_hold", resolvedHold, false), next: await nextLane(policy, alternatives, quota, now, request.project) };
   }
 
   // The daily ceiling gates before pricing: a stale or capped read must
@@ -220,21 +195,8 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
   // receipt says `reserved: false` while the budget stays held (the same
   // class route.ts guards with cancelReservation).
   const reservationId = gate.reservation?.reservationId;
-  // Cleanup never throws: a refusal (or the original error) must survive a
-  // failed cancellation, and the warning names the remaining hold so the
-  // operator can retry the release.
-  const releaseReservation = (): string | null => {
-    if (reservationId === undefined) return null;
-    try {
-      const result = (deps?.reconcileImpl ?? reconcileReservation)({ reservationId, outcome: "cancelled", now });
-      if (!result.ok) {
-        return `reservation ${reservationId} was not released: ${result.detail ?? result.status}; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
-      }
-      return null;
-    } catch (err) {
-      return `reservation ${reservationId} could not be released (${err instanceof Error ? err.message : String(err)}); retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
-    }
-  };
+  const releaseReservation = (): string | null =>
+    cancelReservationSafely(reservationId, now, deps?.reconcileImpl);
 
   try {
     const localGateway = await prepareLocalGateway(policy);
@@ -316,33 +278,10 @@ async function nextLane(
   const pairs: Array<{ candidate: (typeof alternatives)[number]; profile: EngineProfile }> = [];
   for (const candidate of alternatives) {
     if ((fence as string[]).includes(candidate.harness)) continue;
-    const pool = candidatePoolName(policy, candidate);
-    const account = canonicalAccount(policy, candidate.provider);
-    if (
-      admissionHoldRefusal(
-        policy,
-        { harness: candidate.harness, provider: candidate.provider, ...(pool ? { pool } : {}) },
-        account ? account.id : null,
-      )
-    ) {
-      continue;
-    }
+    if (candidateHoldRefusal(policy, candidate) !== null) continue;
     const resolved = candidateToProfile(policy, candidate, candidate.effort ?? "medium", quota);
     if ("error" in resolved) continue;
-    // The resolved telemetry provider must match holds too (see admitLaunch):
-    // a held opencode-go launch is never suggested as the next lane.
-    if (resolved.profile.provider !== candidate.provider) {
-      const resolvedAccount = canonicalAccount(policy, resolved.profile.provider);
-      if (
-        admissionHoldRefusal(
-          policy,
-          { harness: resolved.profile.harness, provider: resolved.profile.provider, ...(pool ? { pool } : {}) },
-          resolvedAccount ? resolvedAccount.id : null,
-        ) !== null
-      ) {
-        continue;
-      }
-    }
+    if (candidateHoldRefusal(policy, candidate, resolved.profile) !== null) continue;
     if (localGatewayRefusal(localGateway, resolved.profile) !== null) continue;
     if (
       !gateDailyAdmission({

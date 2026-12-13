@@ -3,7 +3,7 @@ import { AxiError } from "axi-sdk-js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import type { Family } from "../families.js";
 import type { Policy } from "../policy/types.js";
-import { applyAfterExpiry, reconcileReservation } from "../daily-ceiling.js";
+import { applyAfterExpiry, cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import { prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
@@ -30,6 +30,14 @@ export interface DescriptorEvaluation {
 export interface EvaluateDeps {
   /** Test seam: replaces the dispatch-state write. */
   saveStateImpl?: typeof saveState;
+  /** Test seam: replaces the ledger reconcile used for reservation cleanup. */
+  reconcileImpl?: typeof reconcileReservation;
+  /**
+   * Decide whether the evaluated dispatch state should be committed. Returning
+   * false leaves dispatch rotation untouched (e.g. when `--reserve` refuses
+   * with `no_reservation_persisted`).
+   */
+  shouldSaveState?: (result: RouterResult) => boolean;
 }
 
 /**
@@ -83,21 +91,20 @@ export async function evaluateDescriptor(
     });
     try {
       accept?.(evaluation);
-      (deps?.saveStateImpl ?? saveState)(evaluation.report.state);
+      if (deps?.shouldSaveState === undefined || deps.shouldSaveState(evaluation)) {
+        (deps?.saveStateImpl ?? saveState)(evaluation.report.state);
+      }
     } catch (err) {
-      // The reserving gate already persisted the hold: a failed evaluation
-      // must release it, or the day stays charged for a launch that is never
-      // handed to the caller. A cleanup failure never masks the original one;
-      // it only names the remaining hold so the operator can retry.
-      const reservationId = evaluation.reservation?.reservationId;
-      if (reservationId !== undefined) {
-        try {
-          reconcileReservation({ reservationId, outcome: "cancelled", now });
-        } catch {
-          process.stderr.write(
-            `llm-router-axi: reservation ${reservationId} could not be released after a failed evaluation; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled\n`,
-          );
-        }
+      // Single owner for post-route accept/saveState reservation cleanup:
+      // release the persisted hold and surface both returned non-ok failures
+      // and thrown errors on stderr without masking the original error.
+      const warning = cancelReservationSafely(
+        evaluation.reservation?.reservationId,
+        now,
+        deps?.reconcileImpl,
+      );
+      if (warning !== null) {
+        process.stderr.write(`llm-router-axi: ${warning}\n`);
       }
       throw err;
     }

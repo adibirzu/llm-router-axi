@@ -1,7 +1,7 @@
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireEnum, type FlagSpec } from "../args.js";
-import { reconcileReservation } from "../daily-ceiling.js";
+import { cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import {
   DECISION_FIELDS,
   DESCRIPTOR_FLAGS,
@@ -85,29 +85,6 @@ examples:
   llm-router-axi route --seat critic --exclude-family claude --mcp-mode none --flags
 `;
 
-/**
- * Cancel a reservation without ever throwing: a cleanup failure must not
- * replace the refusal or error the command is already reporting. Returns a
- * warning naming the remaining hold for an operator retry, or null when the
- * hold is gone (or there was none to cancel).
- */
-function cancelReservation(
-  reservationId: string | undefined,
-  now: number,
-  reconcile: typeof reconcileReservation = reconcileReservation,
-): string | null {
-  if (!reservationId) return null;
-  try {
-    const result = reconcile({ reservationId, outcome: "cancelled", now });
-    if (!result.ok) {
-      return `reservation ${reservationId} was not released: ${result.detail ?? result.status}; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
-    }
-    return null;
-  } catch (err) {
-    return `reservation ${reservationId} could not be released (${err instanceof Error ? err.message : String(err)}); retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
-  }
-}
-
 /** Refusal details emitted by the december gates (holds, gateway, ceiling). */
 const GATE_REFUSAL_RE = /^(daily_|telemetry_|quota_|rolling_|admission_hold|local_gateway|local_model)/;
 
@@ -146,7 +123,10 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     ]);
   }
   // The MCP plan is part of the launch identity: it is settled, and may
-  // refuse, before the route counts as made.
+  // refuse, before the route counts as made. Cleanup on accept/saveState
+  // throws is owned solely by evaluateDescriptor (so cancellation runs once).
+  // Likewise, `route --reserve` decides `no_reservation_persisted` before
+  // committing dispatch state so a refused reservation never mutates LRU.
   let mcp: McpPlan | undefined;
   const evaluation = await evaluateDescriptor(
     {
@@ -160,18 +140,13 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     },
     (routed) => {
       if (mcpMode && routed.decision) {
-        try {
-          mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
-        } catch (err) {
-          const warning = cancelReservation(
-            routed.reservation?.reservationId,
-            descriptor.now ?? Math.floor(Date.now() / 1000),
-            deps.reconcileImpl,
-          );
-          if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
-          throw err;
-        }
+        mcp = mcpPlan(routed.decision.harness, mcpMode, mcpServers);
       }
+    },
+    {
+      ...(deps.reconcileImpl ? { reconcileImpl: deps.reconcileImpl } : {}),
+      shouldSaveState: (routed) =>
+        !(reserve && routed.report.ok && routed.decision && routed.capacity.ok && routed.reservation === undefined),
     },
   );
   const { result } = evaluation;
@@ -201,12 +176,12 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     }
 
     if (!result.report.ok || !result.decision) {
-      const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
       return renderRefusal(result, warning);
     }
 
     if (!result.capacity.ok) {
-      const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+      const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
       return renderCapacityRefusal(result, warning);
     }
 
@@ -215,7 +190,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
     // so the route is refused instead of printing launch flags with no
     // reservation id (CodeRabbit CR-J/17).
     if (reserve && result.reservation === undefined) {
-      return renderReserveUnsatisfied(result);
+      return renderReserveUnsatisfied(result, booleans.has("--json"));
     }
 
     if (booleans.has("--flags")) {
@@ -228,7 +203,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       return flags;
     }
   } catch (err) {
-    const warning = cancelReservation(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
+    const warning = cancelReservationSafely(result.reservation?.reservationId, evaluation.now, deps.reconcileImpl);
     if (warning !== null) process.stderr.write(`llm-router-axi: ${warning}\n`);
     throw err;
   }
@@ -328,15 +303,27 @@ function renderCapacityRefusal(result: RouterResult, cleanupWarning?: string | n
  * fails like `reserve` does instead of promising a reservation it never
  * wrote (CodeRabbit CR-J/17). A plain route without `--reserve` is unaffected.
  */
-function renderReserveUnsatisfied(result: RouterResult): string {
+function renderReserveUnsatisfied(result: RouterResult, json: boolean): string {
   process.exitCode = 1;
+  const payload = {
+    error: "route --reserve did not persist a reservation",
+    code: "no_reservation_persisted",
+    reason:
+      "the admitted candidate is outside the daily ceiling's managed scope (ceiling inactive or account unmanaged); --reserve needs an enabled ceiling and a managed account",
+  };
+  if (json) {
+    return JSON.stringify(
+      {
+        ...payload,
+        candidates: candidateRows(result),
+        capacity: result.capacity,
+      },
+      null,
+      2,
+    );
+  }
   return toon(
-    {
-      error: "route --reserve did not persist a reservation",
-      code: "no_reservation_persisted",
-      reason:
-        "the admitted candidate is outside the daily ceiling's managed scope (ceiling inactive or account unmanaged); --reserve needs an enabled ceiling and a managed account",
-    },
+    payload,
     { candidates: tabular(candidateRows(result)) },
     { capacity: result.capacity },
     helpBlock([

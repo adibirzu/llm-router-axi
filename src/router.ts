@@ -7,8 +7,7 @@ import {
   type CapacityVerdict,
 } from "./capacity.js";
 import {
-  admissionHoldRefusal,
-  canonicalAccount,
+  candidateHoldRefusal,
   gateDailyAdmission,
   type GateResult,
   type LedgerReservation,
@@ -311,18 +310,9 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       ));
     } else {
       // Manual admission holds are date-independent: they refuse regardless of
-      // cap rollover or effectiveThrough.
-      const account = canonicalAccount(policy, route.profile.provider);
-      const pool = candidatePoolName(policy, route.candidate);
-      const hold = admissionHoldRefusal(
-        policy,
-        {
-          harness: route.profile.harness,
-          provider: route.profile.provider,
-          ...(pool ? { pool } : {}),
-        },
-        account ? account.id : null,
-      );
+      // cap rollover or effectiveThrough, matching both declared and resolved
+      // provider, canonical account, and pool identities.
+      const hold = candidateHoldRefusal(policy, route.candidate, route.profile);
       if (hold) {
         refused.push(refusal(route.profile, hold));
         continue;

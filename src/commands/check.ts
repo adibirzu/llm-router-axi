@@ -6,10 +6,8 @@ import { AxiError } from "axi-sdk-js";
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { capacityVerdict, localSlotRefusal, mergeGauges } from "../capacity.js";
 import {
-  admissionHoldRefusal,
   applyAfterExpiry,
-  candidatePoolFromPolicy,
-  canonicalAccount,
+  candidateHoldRefusal,
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
@@ -133,31 +131,11 @@ export async function checkCommand(args: string[]): Promise<string> {
     .map((candidate, index) => ({ candidate, profile: profiles[index] as EngineProfile }))
     .filter((pair) => !fence.includes(pair.candidate.harness));
   // The next-candidate suggestion only names an admissible lane: a candidate
-  // held by an admission hold, refused by the local gateway, or over the
-  // daily ceiling is never suggested. All checks run before the state lock.
+  // held by an admission hold (declared or resolved identity), refused by the
+  // local gateway, or over the daily ceiling is never suggested. All checks
+  // run before the state lock.
   const admissibleAlternatives = openPairs.slice(1).filter((pair) => {
-    const pool = candidatePoolName(policy, pair.candidate);
-    const account = canonicalAccount(policy, pair.profile.provider);
-    if (
-      admissionHoldRefusal(
-        policy,
-        { harness: pair.candidate.harness, provider: pair.candidate.provider, ...(pool ? { pool } : {}) },
-        account ? account.id : null,
-      )
-    ) {
-      return false;
-    }
-    // The resolved telemetry provider must match holds too (CR-B/15): a hold
-    // on opencode-go refuses the resolved Go profile when requested directly,
-    // so `next` must never name it either.
-    if (
-      pair.profile.provider !== pair.candidate.provider &&
-      admissionHoldRefusal(
-        policy,
-        { harness: pair.profile.harness, provider: pair.profile.provider, ...(pool ? { pool } : {}) },
-        account ? account.id : null,
-      )
-    ) {
+    if (candidateHoldRefusal(policy, pair.candidate, pair.profile) !== null) {
       return false;
     }
     if (localGatewayRefusal(localGateway, pair.profile) !== null) return false;
@@ -247,19 +225,9 @@ export async function checkCommand(args: string[]): Promise<string> {
       : requestedEvaluation.detail;
 
   let reservation: LedgerReservation | undefined;
+  let refusalCode: string | undefined;
   if (eligible) {
-    const account = canonicalAccount(policy, requestedProfile.provider);
-    const requestedPool = candidatePoolName(policy, chain[0] as Candidate)
-      ?? candidatePoolFromPolicy(policy, requestedProfile.harness, requestedProfile.provider, requestedProfile.model);
-    const hold = admissionHoldRefusal(
-      policy,
-      {
-        harness: requestedProfile.harness,
-        provider: requestedProfile.provider,
-        ...(requestedPool ? { pool: requestedPool } : {}),
-      },
-      account ? account.id : null,
-    );
+    const hold = candidateHoldRefusal(policy, chain[0] as Candidate, requestedProfile);
     if (hold) {
       eligible = false;
       reason = hold;
@@ -287,6 +255,13 @@ export async function checkCommand(args: string[]): Promise<string> {
       reason = `${gate.code} (${gate.detail})`;
     } else if (reserve && gate.reservation) {
       reservation = gate.reservation;
+    } else if (reserve) {
+      // --reserve promises a persisted hold: an unmanaged account or inactive
+      // ceiling must fail closed instead of returning allowed: true with no id.
+      eligible = false;
+      refusalCode = "no_reservation_persisted";
+      reason =
+        "no_reservation_persisted (the requested override is outside the daily ceiling's managed scope; --reserve needs an enabled ceiling and a managed account)";
     }
   }
 
@@ -312,7 +287,7 @@ export async function checkCommand(args: string[]): Promise<string> {
   if (!payload.allowed) process.exitCode = 1;
   const output: Record<string, unknown> = payload.allowed
     ? { ...payload }
-    : { error: "explicit override refused", code: "OVERRIDE_REFUSED", ...payload };
+    : { error: "explicit override refused", code: refusalCode ?? "OVERRIDE_REFUSED", ...payload };
   if (booleans.has("--json")) return JSON.stringify(output, null, 2);
   return payload.allowed
     ? toon(output)

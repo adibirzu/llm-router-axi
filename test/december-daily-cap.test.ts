@@ -643,17 +643,17 @@ describe("concurrent multi-process race for the daily budget", () => {
     let reserveRefused = 0;
     for (const child of children) {
       expect(child.status != null, child.stdout).toBe(true);
-      if (child.stdout.startsWith("{")) {
-        const decision = JSON.parse(child.stdout) as Json;
-        expect(decision["harness"]).toBe("claude");
-        expect(typeof decision["reservationId"]).toBe("string");
+      const parsed = JSON.parse(child.stdout) as Json;
+      if (child.status === 0) {
+        expect(parsed["harness"]).toBe("claude");
+        expect(typeof parsed["reservationId"]).toBe("string");
         claudeAdmitted += 1;
       } else {
         // The excess callers fall through to the unmanaged local lane, which
-        // cannot persist a hold: --reserve is refused, not silently satisfied
-        // (CodeRabbit CR-J/17). Two admissions × 5% = 10% <= 15%: the cap
-        // still holds.
-        expect(child.stdout).toContain("no_reservation_persisted");
+        // cannot persist a hold: --reserve is refused with valid JSON and
+        // exit 1, not silently satisfied (CodeRabbit CR-J/17 + P2-6).
+        expect(child.status).toBe(1);
+        expect(parsed["code"]).toBe("no_reservation_persisted");
         reserveRefused += 1;
       }
     }

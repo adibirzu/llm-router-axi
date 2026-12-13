@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
@@ -82,6 +82,8 @@ export interface LedgerReservation {
   reservedPercent: number;
   /** windowId -> usedPct observed when the reservation was created. */
   windowSnapshotsAtStart: Record<string, number>;
+  /** windowId -> resetsAt (epoch seconds) of the cycle observed for each start snapshot. */
+  windowResetsAtStart?: Record<string, number>;
   createdAt: number;
   finishedAt?: number;
   expiresAt: number;
@@ -136,83 +138,190 @@ function sleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-type LockOwnerState = "alive" | "dead" | "unknown";
+type LockOwnerState = "alive" | "dead" | "corrupt";
 
-function lockOwnerState(path: string): LockOwnerState {
-  let owner: number;
+interface InspectedLock {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  state: LockOwnerState;
+  token?: unknown;
+}
+
+/**
+ * Probe liveness of a lock owner PID. On POSIX, `kill(pid, 0)` succeeding OR
+ * throwing `EPERM` proves a live process exists (owned by us or another user).
+ * Only `ESRCH` proves the process is dead; any other error fails closed as
+ * alive so a live writer's lock is never reclaimed.
+ */
+function probePidLiveness(pid: number): "alive" | "dead" {
   try {
-    owner = Number(JSON.parse(readFileSync(path, "utf8"))["pid"]);
-  } catch {
-    return "unknown";
-  }
-  if (!Number.isInteger(owner) || owner <= 1) return "unknown";
-  try {
-    process.kill(owner, 0);
+    process.kill(pid, 0);
     return "alive";
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return "dead";
+    return "alive";
   }
 }
 
 /**
- * Move the lockfile at `path` aside and remove it only when the moved lock is
- * provably the inspected one (same device/inode). A lock replaced under the
- * inspection — a successor acquired after the inspected owner released — is
- * restored to the pathname when free and otherwise kept in a uniquely named
- * trash file; a reclamation can never remove a successor's lock (CodeRabbit
- * CR-H/4). Returns whether the inspected lock itself was removed.
+ * Inspect a lockfile's identity (dev, ino, mtimeMs) and owner payload through
+ * a single open file descriptor so stat and content always describe the exact
+ * same inode. Returns null when the lockfile does not exist (`ENOENT`); on
+ * permission errors (`EACCES`/`EPERM`), returns a fail-closed `"alive"` marker.
  */
-export function reclaimLockFile(path: string, inspected: { dev: number; ino: number }): boolean {
-  const trash = `${path}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+function inspectLockFile(path: string): InspectedLock | null {
+  let fd: number;
   try {
-    renameSync(path, trash);
-  } catch {
-    // The pathname is gone or unmovable: nothing to reclaim, never unlink
-    // blindly.
-    return false;
+    fd = openSync(path, "r");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    // Unreadable due to permissions or transient OS error: fail closed as alive.
+    return { dev: -1, ino: -1, mtimeMs: Date.now(), state: "alive" };
   }
-  let moved: { dev: number; ino: number };
   try {
-    const trashFd = openSync(trash, "r");
+    const st = fstatSync(fd);
+    let raw: string;
     try {
-      const st = fstatSync(trashFd);
-      moved = { dev: st.dev, ino: st.ino };
-    } finally {
-      closeSync(trashFd);
+      raw = readFileSync(fd, "utf8");
+    } catch {
+      return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, state: "corrupt" };
     }
-  } catch {
-    // The moved lock is unreadable: its content cannot belong to a healthy
-    // writer (a live owner's lock is readable JSON) and it was inspected as
-    // stale, so the orphaned content is dropped.
-    rmSync(trash, { force: true });
-    return true;
+    let parsed: { pid?: unknown; token?: unknown };
+    try {
+      parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+    } catch {
+      return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, state: "corrupt" };
+    }
+    const owner = Number(parsed?.pid);
+    if (!Number.isInteger(owner) || owner <= 1) {
+      return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, state: "corrupt", token: parsed?.token };
+    }
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      state: probePidLiveness(owner),
+      token: parsed?.token,
+    };
+  } finally {
+    closeSync(fd);
   }
-  if (moved.dev === inspected.dev && moved.ino === inspected.ino) {
-    rmSync(trash, { force: true });
-    return true;
-  }
-  // The pathname moved a different lock (a successor acquired after the
-  // inspected owner released): restore it when the pathname is free.
-  // link+unlink is an atomic create-if-absent, so a lock created in the
-  // meantime is never clobbered.
+}
+
+/**
+ * Atomically create a lockfile at `path` already populated with `payload` via
+ * temp-file + `link(2)`. Because `linkSync` fails with `EEXIST` when `path`
+ * exists and publishes the already-written inode in one step, no concurrent
+ * inspector ever observes an empty or half-written lockfile. Returns the open
+ * fd to the published inode on success, or null on `EEXIST`.
+ */
+function tryCreatePopulatedLock(path: string, payload: string): number | null {
+  const tmp = `${path}.init.${process.pid}.${randomBytes(6).toString("hex")}`;
+  const fd = openSync(tmp, "wx", 0o600);
   try {
-    linkSync(trash, path);
-    unlinkSync(trash);
-  } catch {
-    // Path occupied: the displaced lock stays in the trash as an audit
-    // artifact; its holder still owns the inode and releases by identity.
+    writeSync(fd, payload);
+    try {
+      linkSync(tmp, path);
+    } catch (error) {
+      closeSync(fd);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
+      throw error;
+    }
+    return fd;
+  } finally {
+    rmSync(tmp, { force: true });
   }
+}
+
+function isReclaimable(info: InspectedLock): boolean {
+  if (info.state === "dead") return true;
+  if (info.state === "corrupt" && Date.now() - info.mtimeMs > LOCK_STALE_MS) return true;
   return false;
 }
 
 /**
- * Release the lock the caller holds: move it aside and remove it only when
- * the moved lock is still the caller's own (same device/inode and owner
- * token). Anything else found at the pathname — a successor's lock or a
- * tampered file — is restored when the pathname is free and never removed
- * (CodeRabbit CR-H/4, P3-8).
+ * Short-lived control lock serializing ownership checks, stale reclamation,
+ * acquisition, and release on `path`. Never held while caller callbacks run,
+ * so the main lock pathname is never vacated or renamed aside while a live
+ * successor owns it.
  */
-export function releaseOwnLock(path: string, fd: number, ownerToken: string): void {
+function withLockControl<T>(path: string, fn: () => T): T {
+  const ctlPath = `${path}.ctl`;
+  const ctlToken = randomBytes(12).toString("hex");
+  const deadline = Date.now() + LOCK_BUSY_MS;
+  let ctlFd: number;
+  for (;;) {
+    const payload = `${JSON.stringify({ pid: process.pid, token: ctlToken, at: Date.now() })}\n`;
+    const created = tryCreatePopulatedLock(ctlPath, payload);
+    if (created !== null) {
+      ctlFd = created;
+      break;
+    }
+    const info = inspectLockFile(ctlPath);
+    if (info === null) continue;
+    if (isReclaimable(info)) {
+      const again = inspectLockFile(ctlPath);
+      if (again && again.dev === info.dev && again.ino === info.ino && isReclaimable(again)) {
+        try {
+          unlinkSync(ctlPath);
+        } catch {
+          // Another waiter already cleared it; retry acquisition.
+        }
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("daily quota ledger lock remained busy for 5 seconds");
+    }
+    sleep(5);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      const mine = fstatSync(ctlFd);
+      const cur = inspectLockFile(ctlPath);
+      if (cur && cur.dev === mine.dev && cur.ino === mine.ino && cur.token === ctlToken) {
+        unlinkSync(ctlPath);
+      }
+    } catch {
+      // Never unlink blindly on unexpected stat/unlink error.
+    } finally {
+      closeSync(ctlFd);
+    }
+  }
+}
+
+function reclaimLockFileUnlocked(path: string, inspected: { dev: number; ino: number }): boolean {
+  const cur = inspectLockFile(path);
+  if (cur === null) return false;
+  if (cur.dev !== inspected.dev || cur.ino !== inspected.ino) {
+    // A successor now owns the pathname: leave it completely untouched so the
+    // pathname is never vacated during an active holder's critical section.
+    return false;
+  }
+  try {
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the lockfile at `path` only when it is still the exact inspected
+ * inode, serialized under the lock's control primitive so the pathname is
+ * never vacated or renamed aside while a successor owns it. Returns whether
+ * the inspected lock itself was removed.
+ */
+export function reclaimLockFile(path: string, inspected: { dev: number; ino: number }): boolean {
+  return withLockControl(path, () => reclaimLockFileUnlocked(path, inspected));
+}
+
+function releaseOwnLockUnlocked(path: string, fd: number, ownerToken: string): void {
   let mine: { dev: number; ino: number };
   try {
     const st = fstatSync(fd);
@@ -220,96 +329,74 @@ export function releaseOwnLock(path: string, fd: number, ownerToken: string): vo
   } catch {
     return; // the fd is unusable: never unlink blindly
   }
-  const trash = `${path}.release.${process.pid}.${randomBytes(4).toString("hex")}`;
-  try {
-    renameSync(path, trash);
-  } catch {
-    // The pathname is gone or unmovable: the lock is already out of the way.
-    return;
-  }
-  let moved: { dev: number; ino: number };
-  let token: unknown;
-  try {
-    const trashFd = openSync(trash, "r");
+  const cur = inspectLockFile(path);
+  if (cur === null) return;
+  if (cur.dev === mine.dev && cur.ino === mine.ino && cur.token === ownerToken) {
     try {
-      const st = fstatSync(trashFd);
-      moved = { dev: st.dev, ino: st.ino };
-      token = (JSON.parse(readFileSync(trash, "utf8")) as { token?: unknown }).token;
-    } finally {
-      closeSync(trashFd);
+      unlinkSync(path);
+    } catch {
+      // Already removed.
     }
-  } catch {
-    // Unreadable moved lock: leave the artifact rather than remove blind.
-    return;
   }
-  if (moved.dev === mine.dev && moved.ino === mine.ino && token === ownerToken) {
-    rmSync(trash, { force: true });
-    return;
-  }
-  // Not provably the caller's lock (a successor acquired it, or the file was
-  // tampered with): restore it when the pathname is free, never remove it.
-  try {
-    linkSync(trash, path);
-    unlinkSync(trash);
-  } catch {
-    // Path occupied: the displaced lock stays in the trash as an audit
-    // artifact; its holder still owns the inode and releases by identity.
-  }
+  // Otherwise (successor lock or tampered lock as in P3-8): leave untouched.
 }
 
 /**
- * Drop a stale lockfile. A live owner is never reclaimed on age alone (CodeRabbit
- * CR-H/7): a critical section can legitimately outlive the stale window, and
- * taking the path from under it would run two writers over one ledger — waiters
- * fail closed at the busy deadline instead. A provably dead owner is reclaimed
- * at once; an unreadable or invalid lock has no provable owner and is reclaimed
- * only once it is too old to belong to a fresh writer.
+ * Release the lock the caller holds: under the lock's control primitive,
+ * verify the pathname still points to the caller's exact inode and owner
+ * token before unlinking. A successor's lock or a tampered file (P3-8) is
+ * left untouched without ever vacating the pathname.
  */
-function stealStaleLock(path: string): boolean {
-  let st: ReturnType<typeof statSync>;
-  try {
-    st = statSync(path);
-  } catch {
-    return false;
-  }
-  const state = lockOwnerState(path);
-  if (state === "alive") return false;
-  if (state === "unknown" && Date.now() - st.mtimeMs <= LOCK_STALE_MS) return false;
-  return reclaimLockFile(path, { dev: st.dev, ino: st.ino });
+export function releaseOwnLock(path: string, fd: number, ownerToken: string): void {
+  withLockControl(path, () => {
+    releaseOwnLockUnlocked(path, fd, ownerToken);
+  });
 }
 
 /**
- * Serialize ledger mutations with an exclusive O_CREAT|O_EXCL lockfile at
- * `${stateDir}/daily-quota.lock`, with retry/backoff and stale-lock recovery.
+ * Serialize ledger mutations with an exclusive lockfile at
+ * `${stateDir}/daily-quota.lock`, using a short-lived control primitive to
+ * serialize acquisition, dead-owner reclamation, and identity-verified release
+ * without ever vacating an active owner's lock pathname.
  */
 export function withLedgerLock<T>(fn: () => T): T {
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   const path = lockPath();
+  const ownerToken = randomBytes(12).toString("hex");
   const deadline = Date.now() + LOCK_BUSY_MS;
   let fd: number;
+
   for (;;) {
-    try {
-      fd = openSync(path, "wx");
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (stealStaleLock(path)) continue;
-      if (Date.now() >= deadline) {
-        throw new Error("daily quota ledger lock remained busy for 5 seconds", { cause: error });
+    const acquired = withLockControl(path, () => {
+      const payload = `${JSON.stringify({ pid: process.pid, token: ownerToken, at: Date.now() })}\n`;
+      const direct = tryCreatePopulatedLock(path, payload);
+      if (direct !== null) return direct;
+      const info = inspectLockFile(path);
+      if (info === null) {
+        return tryCreatePopulatedLock(path, payload);
       }
-      sleep(25);
+      if (isReclaimable(info) && reclaimLockFileUnlocked(path, { dev: info.dev, ino: info.ino })) {
+        return tryCreatePopulatedLock(path, payload);
+      }
+      return null;
+    });
+    if (acquired !== null) {
+      fd = acquired;
+      break;
     }
+    if (Date.now() >= deadline) {
+      throw new Error("daily quota ledger lock remained busy for 5 seconds");
+    }
+    sleep(25);
   }
-  const ownerToken = randomBytes(12).toString("hex");
+
   try {
-    const owner = `${JSON.stringify({ pid: process.pid, token: ownerToken, at: Date.now() })}\n`;
-    writeSync(fd as number, owner);
     return fn();
   } finally {
     try {
-      releaseOwnLock(path, fd as number, ownerToken);
+      releaseOwnLock(path, fd, ownerToken);
     } finally {
-      closeSync(fd as number);
+      closeSync(fd);
     }
   }
 }
@@ -441,9 +528,43 @@ export function isRollingWindow(window: QuotaWindow): boolean {
   return ROLLING_ID_RE.test(window.id ?? "");
 }
 
+function validPercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
 function usedPercent(window: QuotaWindow): number | null {
-  if (typeof window.percentUsed === "number") return window.percentUsed;
-  if (typeof window.percentRemaining === "number") return 100 - window.percentRemaining;
+  if (window.percentUsed !== undefined) {
+    return validPercent(window.percentUsed) ? window.percentUsed : null;
+  }
+  if (window.percentRemaining !== undefined) {
+    return validPercent(window.percentRemaining) ? 100 - window.percentRemaining : null;
+  }
+  return null;
+}
+
+function remainingPercent(window: QuotaWindow): number | null {
+  if (window.percentRemaining !== undefined) {
+    return validPercent(window.percentRemaining) ? window.percentRemaining : null;
+  }
+  if (window.percentUsed !== undefined) {
+    return validPercent(window.percentUsed) ? 100 - window.percentUsed : null;
+  }
+  return null;
+}
+
+function invalidPercentDetail(rows: AccountTelemetry["rows"]): string | null {
+  for (const row of rows) {
+    for (const window of row.windows ?? []) {
+      if (!window) continue;
+      const label = window.id ?? "window";
+      if (window.percentUsed !== undefined && !validPercent(window.percentUsed)) {
+        return `window ${label} has out-of-range or non-finite percentUsed (${String(window.percentUsed)})`;
+      }
+      if (window.percentRemaining !== undefined && !validPercent(window.percentRemaining)) {
+        return `window ${label} has out-of-range or non-finite percentRemaining (${String(window.percentRemaining)})`;
+      }
+    }
+  }
   return null;
 }
 
@@ -512,6 +633,8 @@ export interface Measurement {
   refusal: { code: string; detail: string } | null;
   /** usedPct per window id observed this call (reservation snapshots). */
   snapshots: Record<string, number>;
+  /** resetsAt (epoch seconds) per window id observed this call. */
+  snapshotResetsAt: Record<string, number>;
 }
 
 function ensureDay(ledger: DailyLedger, accountId: string, dayKey: string): LedgerAccountDay {
@@ -556,12 +679,14 @@ function fixedWindows(rows: AccountTelemetry["rows"]): Array<{ window: QuotaWind
   return found;
 }
 
-function rollingWindows(rows: AccountTelemetry["rows"]): QuotaWindow[] {
-  const found: QuotaWindow[] = [];
+function rollingWindows(rows: AccountTelemetry["rows"]): Array<{ window: QuotaWindow; remaining: number }> {
+  const found: Array<{ window: QuotaWindow; remaining: number }> = [];
   for (const row of rows) {
     for (const window of row.windows ?? []) {
-      if (window && isRollingWindow(window) && typeof window.percentRemaining === "number") {
-        found.push(window);
+      if (!window || !isRollingWindow(window)) continue;
+      const remaining = remainingPercent(window);
+      if (remaining !== null) {
+        found.push({ window, remaining });
       }
     }
   }
@@ -604,7 +729,7 @@ export function measureAccountDaily(params: {
 }): Measurement {
   const { account, telemetry, dayKey, dayStart, ledger, effectiveMax } = params;
   if (telemetry.refusal) {
-    return { measured: 0, denominator: null, rollingRemaining: null, refusal: telemetry.refusal, snapshots: {} };
+    return { measured: 0, denominator: null, rollingRemaining: null, refusal: telemetry.refusal, snapshots: {}, snapshotResetsAt: {} };
   }
   const unbounded = unboundedRefusal(telemetry.rows, account);
   if (unbounded) {
@@ -614,6 +739,18 @@ export function measureAccountDaily(params: {
       rollingRemaining: null,
       refusal: { code: "quota_unbounded", detail: `${unbounded}: the account is not metered` },
       snapshots: {},
+      snapshotResetsAt: {},
+    };
+  }
+  const badPercent = invalidPercentDetail(telemetry.rows);
+  if (badPercent) {
+    return {
+      measured: 0,
+      denominator: null,
+      rollingRemaining: null,
+      refusal: { code: "telemetry_invalid", detail: badPercent },
+      snapshots: {},
+      snapshotResetsAt: {},
     };
   }
 
@@ -621,7 +758,7 @@ export function measureAccountDaily(params: {
   const fixed = fixedWindows(telemetry.rows);
   const rolling = rollingWindows(telemetry.rows);
   const rollingRemaining = rolling.length
-    ? Math.min(...rolling.map((window) => window.percentRemaining as number))
+    ? Math.min(...rolling.map((entry) => entry.remaining))
     : null;
 
   if (fixed.length === 0) {
@@ -629,12 +766,13 @@ export function measureAccountDaily(params: {
       // Operator-accepted imprecision: the rolling percentage is a proxy bound.
       let measured = 0;
       const snapshots: Record<string, number> = {};
-      for (const window of rolling) {
-        const used = usedPercent(window) as number;
+      for (const { window } of rolling) {
+        const used = usedPercent(window);
+        if (used === null) continue;
         measured = Math.max(measured, used);
         snapshots[window.id ?? "rolling"] = used;
       }
-      return { measured, denominator: "rolling-proxy", rollingRemaining, refusal: null, snapshots };
+      return { measured, denominator: "rolling-proxy", rollingRemaining, refusal: null, snapshots, snapshotResetsAt: {} };
     }
     return {
       measured: 0,
@@ -646,29 +784,33 @@ export function measureAccountDaily(params: {
           "the account exposes no fixed-reset cycle window (windowSeconds >= 86400) to measure a daily denominator from",
       },
       snapshots: {},
+      snapshotResetsAt: {},
     };
   }
 
-  // Group by cycle (resetsAt): aliases of one account report the same cycle
-  // under one window id, and the strictest fresh reading across aliases wins.
-  const cycles = new Map<number, { window: QuotaWindow; usedPct: number }>();
+  // Group by (windowId, resetsAt): aliases of one account reporting the same
+  // window and cycle collapse to the strictest fresh reading, while distinct
+  // windows sharing one reset timestamp never overwrite each other.
+  const cycles = new Map<string, { id: string; resetsAt: number; window: QuotaWindow; usedPct: number }>();
   for (const { window } of fixed) {
+    const id = window.id ?? "window";
     const resetsAt = Math.floor(Date.parse(window.resetsAt as string) / 1000);
     const usedPct = usedPercent(window) as number;
-    const existing = cycles.get(resetsAt);
+    const key = `${id}\0${resetsAt}`;
+    const existing = cycles.get(key);
     if (existing === undefined || usedPct > existing.usedPct) {
-      cycles.set(resetsAt, { window, usedPct });
+      cycles.set(key, { id, resetsAt, window, usedPct });
     }
   }
 
   let measured = 0;
   let denominator: string | null = null;
   const snapshots: Record<string, number> = {};
-  for (const { window, usedPct } of cycles.values()) {
-    const id = window.id ?? "window";
-    const resetsAt = Math.floor(Date.parse(window.resetsAt as string) / 1000);
+  const snapshotResetsAt: Record<string, number> = {};
+  for (const { id, resetsAt, window, usedPct } of cycles.values()) {
     const windowSeconds = window.windowSeconds as number;
     snapshots[id] = Math.max(snapshots[id] ?? 0, usedPct);
+    snapshotResetsAt[id] = Math.max(snapshotResetsAt[id] ?? 0, resetsAt);
     const windowStart = resetsAt - windowSeconds;
     const windowDay = (day.windows[id] ??= { segments: [] });
     let candidate: number;
@@ -702,6 +844,7 @@ export function measureAccountDaily(params: {
           detail: `${usedPct}% of window ${id} was burned before today's first observation and no day-start baseline exists`,
         },
         snapshots,
+        snapshotResetsAt,
       };
     }
     if (candidate > measured) {
@@ -709,7 +852,7 @@ export function measureAccountDaily(params: {
       denominator = id;
     }
   }
-  return { measured, denominator, rollingRemaining, refusal: null, snapshots };
+  return { measured, denominator, rollingRemaining, refusal: null, snapshots, snapshotResetsAt };
 }
 
 // ---------------------------------------------------------------------------
@@ -907,15 +1050,14 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     }
   }
 
-  return withLedgerLock(() => {
-    const ledger = loadLedger();
+  const evaluateGate = (ledger: DailyLedger, persist: boolean): GateResult => {
     pruneLedger(ledger, request.now, ceiling.timezone);
     const dayStart = dayStartUtc(dayKey, ceiling.timezone);
     const telemetry = collectAccountTelemetry(account, request.quota);
     const effectiveMax = account.settings.maxDailyPercent ?? ceiling.maxDailyPercent;
     // Measure on a working copy: a refused gate never persists the observed
     // baselines, so a later, lower reading is measured fresh.
-    expireStaleReservations(ledger, account.id, dayKey, request.now);
+    const expired = expireStaleReservations(ledger, account.id, dayKey, request.now);
     const work = structuredClone(ledger);
     const measurement = measureAccountDaily({
       account,
@@ -926,7 +1068,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
       effectiveMax,
     });
     if (measurement.refusal) {
-      saveLedger(ledger);
+      if (persist && expired > 0) saveLedger(ledger);
       return {
         ok: false,
         code: measurement.refusal.code,
@@ -939,7 +1081,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     if (measurement.rollingRemaining !== null) {
       const reservePercent = request.reservePercent ?? request.policy.routing.reservePercent;
       if (measurement.rollingRemaining <= reservePercent) {
-        saveLedger(ledger);
+        if (persist && expired > 0) saveLedger(ledger);
         return {
           ok: false,
           code: "rolling_reserve_exhausted",
@@ -961,7 +1103,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     const floor = day.floor ?? 0;
     const effectiveUsed = Math.max(measurement.measured, floor) + reservedActive;
     if (effectiveUsed + requestedReserve > effectiveMax) {
-      saveLedger(ledger);
+      if (persist && expired > 0) saveLedger(ledger);
       return {
         ok: false,
         code: "daily_ceiling_exceeded",
@@ -977,7 +1119,8 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     }
 
     let reservation: LedgerReservation | undefined;
-    if (request.reserve) {
+    if (persist) {
+      const hasResets = Object.keys(measurement.snapshotResetsAt).length > 0;
       reservation = {
         reservationId: `res-${randomBytes(8).toString("hex")}`,
         accountId: account.id,
@@ -989,13 +1132,14 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
         ...(request.taskId ? { taskId: request.taskId } : {}),
         reservedPercent: requestedReserve,
         windowSnapshotsAtStart: measurement.snapshots,
+        ...(hasResets ? { windowResetsAtStart: measurement.snapshotResetsAt } : {}),
         createdAt: request.now,
         expiresAt: request.now + ceiling.reservationTtlSeconds,
         status: "active",
       };
       work.reservations[reservation.reservationId] = reservation;
+      saveLedger(work);
     }
-    saveLedger(work);
     return {
       ok: true,
       accountId: account.id,
@@ -1007,7 +1151,14 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
       requestedReserve,
       ...(reservation ? { reservation } : {}),
     };
-  });
+  };
+
+  // Read-only admission checks (`reserve !== true`) never lock or write the
+  // durable ledger so shadow evaluation, `explain`, and dry runs stay pure.
+  if (!request.reserve) {
+    return evaluateGate(structuredClone(loadLedger()), false);
+  }
+  return withLedgerLock(() => evaluateGate(loadLedger(), true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,7 +1206,55 @@ function telemetryTimestampMs(data: Record<string, unknown>): number | null {
  * The reservation and ledger are re-read under the lock before committing, so
  * a concurrent cancellation or completion wins.
  */
+/**
+ * Ledger-only reservation cancellation: never invokes usage-axi or policy
+ * loading, taking only the ledger lock to mark the reservation cancelled.
+ */
+function cancelReservationInLedger(reservationId: string, now: number): ReconcileResult {
+  return withLedgerLock(() => {
+    const ledger = loadLedger();
+    const reservation = ledger.reservations[reservationId];
+    if (!reservation) {
+      return { ok: false, reservationId, status: "unknown", detail: "unknown reservation id" };
+    }
+    if (reservation.status !== "cancelled") {
+      reservation.status = "cancelled";
+      reservation.finishedAt = now;
+      saveLedger(ledger);
+    }
+    return { ok: true, reservationId: reservation.reservationId, status: "cancelled" };
+  });
+}
+
+/**
+ * Attempt to cancel a reservation without throwing. Returns null when the hold
+ * was released (or there was none), or an actionable operator warning naming
+ * the remaining reservation ID on either a returned `{ ok: false }` result or
+ * a thrown error.
+ */
+export function cancelReservationSafely(
+  reservationId: string | undefined,
+  now: number,
+  reconcileImpl: typeof reconcileReservation = reconcileReservation,
+): string | null {
+  if (!reservationId) return null;
+  try {
+    const result = reconcileImpl({ reservationId, outcome: "cancelled", now });
+    if (!result.ok) {
+      return `reservation ${reservationId} was not released: ${result.detail ?? result.status}; retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+    }
+    return null;
+  } catch (err) {
+    return `reservation ${reservationId} could not be released (${err instanceof Error ? err.message : String(err)}); retry with: llm-router-axi reconcile --reservation ${reservationId} --outcome cancelled`;
+  }
+}
+
 export function reconcileReservation(request: ReconcileRequest): ReconcileResult {
+  // Cancellation only needs the ledger: perform zero external quota or policy I/O.
+  if (request.outcome === "cancelled") {
+    return cancelReservationInLedger(request.reservationId, request.now);
+  }
+
   const maxAge = request.maxAgeSeconds ?? 300;
   const quota = loadUsage({
     ...(request.usageJson ? { usageJson: request.usageJson } : {}),
@@ -1071,7 +1270,7 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
     if (!reservation) {
       return { ok: false, reservationId: request.reservationId, status: "unknown", detail: "unknown reservation id" };
     }
-    if (reservation.status === "cancelled" && request.outcome !== "cancelled") {
+    if (reservation.status === "cancelled") {
       return {
         ok: false,
         reservationId: reservation.reservationId,
@@ -1082,19 +1281,13 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
     // A repeated completion call must not reopen a reconciled reservation:
     // the floor already holds its burn, and re-entering the pending branch
     // would count the hold a second time on top of it.
-    if (reservation.status === "reconciled" && request.outcome !== "cancelled") {
+    if (reservation.status === "reconciled") {
       return {
         ok: true,
         reservationId: reservation.reservationId,
         status: "reconciled",
         detail: "reservation already reconciled; repeated completion call ignored",
       };
-    }
-    if (request.outcome === "cancelled") {
-      reservation.status = "cancelled";
-      reservation.finishedAt = request.now;
-      saveLedger(ledger);
-      return { ok: true, reservationId: reservation.reservationId, status: "cancelled" };
     }
 
     // The completion boundary is recorded once: retries keep the first
@@ -1128,31 +1321,53 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
       };
     }
 
-    // The canonical account mapping is re-derived from the current policy so
-    // alias rows (e.g. provider@account) aggregate into the same bucket.
-    const policyAccount = policy ? canonicalAccount(policy, reservation.provider) : null;
+    // Re-derive the canonical account from the current policy (checking the
+    // stored accountId first so alias rows aggregate consistently even if the
+    // mapping evolved, then falling back to provider lookup).
+    const configuredById = policy?.dailyQuotaCeiling?.accounts?.[reservation.accountId];
+    const policyAccount = configuredById
+      ? { id: reservation.accountId, settings: configuredById }
+      : policy
+        ? canonicalAccount(policy, reservation.provider)
+        : null;
     const canonical: CanonicalAccount = policyAccount ?? {
       id: reservation.accountId,
       settings: { provider: reservation.provider },
     };
     const telemetry = collectAccountTelemetry(canonical, quota);
+    const snapshotEntries = Object.entries(reservation.windowSnapshotsAtStart);
     let newFloor = 0;
-    // Every tracked window needs a usable current reading. A missing account
-    // row or a missing/unreadable window keeps the conservative hold instead
-    // of closing the reservation on the start snapshot or on zero evidence.
-    let covered = telemetry.refusal === null;
+    // Every tracked window needs a usable, valid-percentage, SAME-CYCLE
+    // current reading. A missing account row, missing/out-of-range window, or
+    // reading from a later quota cycle keeps the conservative hold instead of
+    // dropping budget without post-completion evidence for the original cycle.
+    let covered = telemetry.refusal === null && snapshotEntries.length > 0;
+    let cycleMismatch = false;
     if (covered) {
-      for (const [windowId, snapshot] of Object.entries(reservation.windowSnapshotsAtStart)) {
+      for (const [windowId, snapshot] of snapshotEntries) {
+        const expectedReset = reservation.windowResetsAtStart?.[windowId] ?? reservation.resetsAt;
         let nowUsed: number | null = null;
+        let sawDifferentCycle = false;
         for (const row of telemetry.rows) {
           for (const window of row.windows ?? []) {
             if (window?.id !== windowId) continue;
             const used = usedPercent(window);
-            if (used !== null && (nowUsed === null || used > nowUsed)) nowUsed = used;
+            if (used === null) continue;
+            if (expectedReset !== undefined) {
+              const parsedReset = Date.parse(window.resetsAt ?? "");
+              if (!Number.isFinite(parsedReset)) continue;
+              const windowReset = Math.floor(parsedReset / 1000);
+              if (windowReset !== expectedReset) {
+                sawDifferentCycle = true;
+                continue;
+              }
+            }
+            if (nowUsed === null || used > nowUsed) nowUsed = used;
           }
         }
         if (nowUsed === null) {
           covered = false;
+          if (sawDifferentCycle) cycleMismatch = true;
           break;
         }
         // The whole observed level counts conservatively as today's burn.
@@ -1166,7 +1381,9 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
         ok: true,
         reservationId: reservation.reservationId,
         status: "reconcile_pending",
-        detail: "telemetry does not cover the reservation's tracked windows; hold kept until a complete sample resolves it",
+        detail: cycleMismatch
+          ? "telemetry reports a different quota cycle for tracked windows; hold kept until same-cycle evidence or explicit cancellation resolves it"
+          : "telemetry does not cover the reservation's tracked windows; hold kept until a complete sample resolves it",
       };
     }
     const prevFloor = day.floor ?? 0;
@@ -1356,25 +1573,81 @@ export function admissionHoldRefusal(
   candidate: HoldCandidate,
   accountId: string | null,
 ): string | null {
+  return matchAdmissionHold(
+    policy,
+    new Set([candidate.harness]),
+    new Set([candidate.provider]),
+    new Set(candidate.pool ? [candidate.pool] : []),
+    new Set(accountId ? [accountId] : []),
+  );
+}
+
+/**
+ * Check active manual admission holds against BOTH the declared policy
+ * candidate identity and the resolved telemetry/runtime profile identity
+ * (harness, declared & resolved provider, canonical accounts, and declared &
+ * resolved pool). Works identically whether the daily ceiling is enabled,
+ * disabled, or expired.
+ */
+export function candidateHoldRefusal(
+  policy: Policy,
+  candidate: { harness: string; provider: string; model?: string; pool?: string },
+  profile?: { harness: string; provider: string; model?: string; poolLabel?: string },
+): string | null {
+  const harnesses = new Set<string>([candidate.harness]);
+  const providers = new Set<string>([candidate.provider]);
+  const pools = new Set<string>();
+  const accountIds = new Set<string>();
+
+  const declaredPool =
+    candidatePoolName(policy, candidate as Candidate) ??
+    candidatePoolFromPolicy(policy, candidate.harness, candidate.provider, candidate.model);
+  if (declaredPool) pools.add(declaredPool);
+
+  const declaredAccount = canonicalAccount(policy, candidate.provider);
+  if (declaredAccount) accountIds.add(declaredAccount.id);
+
+  if (profile) {
+    harnesses.add(profile.harness);
+    providers.add(profile.provider);
+    if (profile.poolLabel) pools.add(profile.poolLabel);
+    const resolvedPool = candidatePoolFromPolicy(policy, profile.harness, profile.provider, profile.model);
+    if (resolvedPool) pools.add(resolvedPool);
+    const resolvedAccount = canonicalAccount(policy, profile.provider);
+    if (resolvedAccount) accountIds.add(resolvedAccount.id);
+  }
+
+  return matchAdmissionHold(policy, harnesses, providers, pools, accountIds);
+}
+
+function matchAdmissionHold(
+  policy: Policy,
+  harnesses: Set<string>,
+  providers: Set<string>,
+  pools: Set<string>,
+  accountIds: Set<string>,
+): string | null {
   const holds = policy.admissionHolds?.holds ?? {};
-  const account = canonicalAccount(policy, candidate.provider);
+  const expandedProviders = new Set<string>(providers);
+  const expandedAccountIds = new Set<string>(accountIds);
+  for (const provider of providers) {
+    const account = canonicalAccount(policy, provider);
+    if (account) {
+      expandedAccountIds.add(account.id);
+      expandedProviders.add(account.settings.provider);
+      for (const alias of account.settings.aliases ?? []) {
+        expandedProviders.add(alias);
+      }
+    }
+  }
   for (const [id, hold] of Object.entries(holds)) {
     if (!hold?.active) continue;
     const target = hold.target ?? {};
     const checks: boolean[] = [];
-    if (target.harness !== undefined) checks.push(target.harness === candidate.harness);
-    if (target.provider !== undefined) {
-      const providerNames = [
-        candidate.provider,
-        account?.settings.provider,
-        ...(account?.settings.aliases ?? []),
-      ];
-      checks.push(providerNames.includes(target.provider));
-    }
-    if (target.pool !== undefined) checks.push(target.pool === candidate.pool);
-    if (target.accountId !== undefined) {
-      checks.push(accountId !== null && target.accountId === accountId);
-    }
+    if (target.harness !== undefined) checks.push(harnesses.has(target.harness));
+    if (target.provider !== undefined) checks.push(expandedProviders.has(target.provider));
+    if (target.pool !== undefined) checks.push(pools.has(target.pool));
+    if (target.accountId !== undefined) checks.push(expandedAccountIds.has(target.accountId));
     if (checks.length > 0 && checks.every(Boolean)) {
       void id;
       return `admission_hold: ${hold.reason}`;
