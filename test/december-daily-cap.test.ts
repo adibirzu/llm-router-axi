@@ -668,10 +668,12 @@ describe("reconciliation", () => {
     writePolicy(withCeiling(basePolicy()));
     const before = fixture([cappedRow(3)]);
     const id = await reserveOne(before);
-    // Fresh telemetry captured after finishedAt: 14% burned (delta over baseline).
+    // Fresh telemetry captured at the completion boundary: 14% burned
+    // (delta over baseline). A sample stamped before finishedAt cannot show
+    // the completed work and must keep the hold (CR-A/9).
     const after = sandbox.writeJson("usage-after.json", {
       schemaVersion: 5,
-      generatedAt: new Date((NOW + 600) * 1000).toISOString(),
+      generatedAt: new Date((NOW + 900) * 1000).toISOString(),
       providers: [cappedRow(14)],
       machine: HEALTHY_MACHINE,
     });
@@ -703,8 +705,16 @@ describe("reconciliation", () => {
     const done = await reconcile(id1, stale, NOW + 600);
     expect(done).toMatchObject({ status: "reconcile_pending" });
     // Two holds (one pending, one active) still count: 3 + 5 + 5 + 5 > 15.
+    // The reserve document is stamped at the reserve time so the refusal
+    // comes from the ceiling math, not the gate's document-age check (CR-A/3).
+    const freshAtReserve = sandbox.writeJson("usage-fresh-at-reserve.json", {
+      schemaVersion: 5,
+      generatedAt: new Date((NOW + 600) * 1000).toISOString(),
+      providers: [cappedRow(3)],
+      machine: HEALTHY_MACHINE,
+    });
     const refused = await run([
-      "reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", path, "--now", String(NOW + 600), "--json",
+      "reserve", "--harness", "claude", "--model", "claude-opus-5-5", "--usage-json", freshAtReserve, "--now", String(NOW + 600), "--json",
     ]);
     expect(JSON.parse(refused.output)["code"]).toBe("daily_ceiling_exceeded");
   });
@@ -2151,7 +2161,9 @@ describe("lock token, reconcile guards, and select reserve-percent (P3-8..10)", 
     saveLedger(ledger);
     const after = sandbox.writeJson("usage-after.json", {
       schemaVersion: 5,
-      generatedAt: GENERATED_AT,
+      // Stamped at the completion boundary: a sample before finishedAt keeps
+      // the hold (CR-A/9), so the fold sample must postdate it.
+      generatedAt: new Date((NOW + 10) * 1000).toISOString(),
       providers: [cappedRow(9)],
       machine: HEALTHY_MACHINE,
     });

@@ -315,7 +315,10 @@ export interface CanonicalAccount {
 
 export function canonicalAccount(policy: Policy, providerName: string): CanonicalAccount | null {
   const ceiling = policy.dailyQuotaCeiling;
-  if (!ceiling?.enabled) return null;
+  // Identity resolution must not depend on cap enablement: account-targeted
+  // admission holds stay effective while enabled is false (the quota gate
+  // keeps its own enablement guard before it ever looks an account up).
+  if (!ceiling) return null;
   for (const [id, settings] of Object.entries(ceiling.accounts)) {
     if (providerName === settings.provider || (settings.aliases ?? []).includes(providerName)) {
       return { id, settings };
@@ -567,8 +570,10 @@ export function measureAccountDaily(params: {
       candidate = priorBurned(windowDay.segments) + usedPct;
       windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct });
     } else if (windowStart >= dayStart) {
-      // Case 1: the whole window is today.
+      // Case 1: the whole window is today. Record the cycle like every other
+      // path so a later, lower reading cannot erase the observed peak.
       candidate = usedPct;
+      windowDay.segments.push({ resetsAt, baseline: 0, peak: usedPct });
     } else if (usedPct <= effectiveMax) {
       // Case 4: no baseline, but the reading provably fits under the cap.
       candidate = usedPct;
@@ -761,6 +766,32 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
     }
   }
 
+  // A live usage-axi document can carry an old generatedAt while its rows
+  // still say fresh, and orca-guard reserves without the selector's readiness
+  // check. Enforce the effective age limit here so the gate never measures or
+  // reserves on a stale document (same skew window as providerReadiness).
+  if (request.quota.available) {
+    const generated = Date.parse(request.quota.data.generatedAt ?? "");
+    const maxAgeSeconds = request.policy.routing.telemetryMaxAgeSeconds;
+    const ageSeconds = Number.isFinite(generated)
+      ? request.now - Math.floor(generated / 1000)
+      : Number.POSITIVE_INFINITY;
+    if (ageSeconds < -60 || ageSeconds > maxAgeSeconds) {
+      return {
+        ok: false,
+        code: "telemetry_stale",
+        detail: !Number.isFinite(generated)
+          ? "quota telemetry document has no usable generatedAt timestamp"
+          : ageSeconds < -60
+            ? `quota telemetry document is stamped in the future (${ageSeconds}s relative to now)`
+            : `quota telemetry document is stale (generated ${ageSeconds}s ago; limit ${maxAgeSeconds}s)`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
+    }
+  }
+
   return withLedgerLock(() => {
     const ledger = loadLedger();
     pruneLedger(ledger, request.now, ceiling.timezone);
@@ -902,8 +933,23 @@ function telemetryTimestampMs(data: Record<string, unknown>): number | null {
  * delta into the account-day floor and marks the reservation reconciled; a
  * stale or missing read keeps a conservative `reconcile_pending` hold — an
  * unreconciled hold is never zeroed without telemetry.
+ *
+ * The telemetry and policy reads happen OUTSIDE the ledger critical section:
+ * a live usage-axi read can run for minutes, and holding the lock that long
+ * would let a stale-lock reclaimer take the path from under a live reconcile.
+ * The reservation and ledger are re-read under the lock before committing, so
+ * a concurrent cancellation or completion wins.
  */
 export function reconcileReservation(request: ReconcileRequest): ReconcileResult {
+  const maxAge = request.maxAgeSeconds ?? 300;
+  const quota = loadUsage({
+    ...(request.usageJson ? { usageJson: request.usageJson } : {}),
+    ...(request.maxAgeSeconds !== undefined ? { maxAgeSeconds: request.maxAgeSeconds } : {}),
+    now: request.now,
+  });
+  const policyRead = loadEffectivePolicy();
+  const policy = policyRead.ok ? applyAfterExpiry(policyRead.policy, request.now) : undefined;
+
   return withLedgerLock(() => {
     const ledger = loadLedger();
     const reservation = ledger.reservations[request.reservationId];
@@ -918,6 +964,17 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
         detail: "cancelled reservation cannot be reconciled",
       };
     }
+    // A repeated completion call must not reopen a reconciled reservation:
+    // the floor already holds its burn, and re-entering the pending branch
+    // would count the hold a second time on top of it.
+    if (reservation.status === "reconciled" && request.outcome !== "cancelled") {
+      return {
+        ok: true,
+        reservationId: reservation.reservationId,
+        status: "reconciled",
+        detail: "reservation already reconciled; repeated completion call ignored",
+      };
+    }
     if (request.outcome === "cancelled") {
       reservation.status = "cancelled";
       reservation.finishedAt = request.now;
@@ -925,13 +982,10 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
       return { ok: true, reservationId: reservation.reservationId, status: "cancelled" };
     }
 
-    reservation.finishedAt = request.now;
-    const maxAge = request.maxAgeSeconds ?? 300;
-    const quota = loadUsage({
-      ...(request.usageJson ? { usageJson: request.usageJson } : {}),
-      ...(request.maxAgeSeconds !== undefined ? { maxAgeSeconds: request.maxAgeSeconds } : {}),
-      now: request.now,
-    });
+    // The completion boundary is recorded once: retries keep the first
+    // completion time, so a later sample cannot slide the boundary forward.
+    if (reservation.finishedAt === undefined) reservation.finishedAt = request.now;
+    const completionAt = reservation.finishedAt;
     const day = ledger.days[reservation.accountId]?.[reservation.dayKey];
     const freshEnough =
       quota.available &&
@@ -939,7 +993,10 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
         const stamp = telemetryTimestampMs(quota.data as unknown as Record<string, unknown>);
         if (stamp === null) return false;
         const age = request.now - stamp / 1000;
-        return age >= -60 && age <= maxAge;
+        // The sample must postdate the recorded completion — it has to show
+        // the finished work, not merely be recent — and stay inside the
+        // freshness limit.
+        return stamp >= completionAt * 1000 && age >= -60 && age <= maxAge;
       })();
 
     if (!freshEnough || !day) {
@@ -958,8 +1015,6 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
 
     // The canonical account mapping is re-derived from the current policy so
     // alias rows (e.g. provider@account) aggregate into the same bucket.
-    const policyRead = loadEffectivePolicy();
-    const policy = policyRead.ok ? applyAfterExpiry(policyRead.policy, request.now) : undefined;
     const policyAccount = policy ? canonicalAccount(policy, reservation.provider) : null;
     const canonical: CanonicalAccount = policyAccount ?? {
       id: reservation.accountId,
@@ -967,19 +1022,37 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
     };
     const telemetry = collectAccountTelemetry(canonical, quota);
     let newFloor = 0;
-    if (!telemetry.refusal) {
+    // Every tracked window needs a usable current reading. A missing account
+    // row or a missing/unreadable window keeps the conservative hold instead
+    // of closing the reservation on the start snapshot or on zero evidence.
+    let covered = telemetry.refusal === null;
+    if (covered) {
       for (const [windowId, snapshot] of Object.entries(reservation.windowSnapshotsAtStart)) {
-        let nowUsed = snapshot;
+        let nowUsed: number | null = null;
         for (const row of telemetry.rows) {
           for (const window of row.windows ?? []) {
             if (window?.id !== windowId) continue;
             const used = usedPercent(window);
-            if (used !== null) nowUsed = Math.max(nowUsed, used);
+            if (used !== null && (nowUsed === null || used > nowUsed)) nowUsed = used;
           }
         }
+        if (nowUsed === null) {
+          covered = false;
+          break;
+        }
         // The whole observed level counts conservatively as today's burn.
-        newFloor = Math.max(newFloor, nowUsed);
+        newFloor = Math.max(newFloor, Math.max(snapshot, nowUsed));
       }
+    }
+    if (!covered) {
+      reservation.status = "reconcile_pending";
+      saveLedger(ledger);
+      return {
+        ok: true,
+        reservationId: reservation.reservationId,
+        status: "reconcile_pending",
+        detail: "telemetry does not cover the reservation's tracked windows; hold kept until a complete sample resolves it",
+      };
     }
     const prevFloor = day.floor ?? 0;
     day.floor = Math.max(prevFloor, newFloor);
@@ -1140,10 +1213,12 @@ export function candidatePoolFromPolicy(
     );
     if (exact) return candidatePoolName(policy, exact);
   }
-  // 2) match by (harness, provider) -> return pool if any non-empty match has unique pool
+  // 2) match by (harness, provider) -> the policy pool only when the match is
+  // unambiguous; otherwise derive from the candidate itself, so an unlisted
+  // free model keeps its free pool even when a paid pool is declared first.
   const matching = allCandidates.filter((c) => c.harness === harness && c.provider === provider);
   const pools = [...new Set(matching.map((c) => candidatePoolName(policy, c)).filter((p): p is string => Boolean(p)))];
-  return pools.length >= 1
+  return pools.length === 1
     ? pools[0]
     : candidatePoolName(policy, { harness, provider, ...(model !== undefined ? { model } : {}) } as Candidate);
 }
