@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { measureMachine } from "../src/machine.js";
 import { loadLedger } from "../src/daily-ceiling.js";
 import { stateDir, validatePolicy } from "../src/policy/index.js";
 import type { Policy, PrivateGatewayConfig } from "../src/policy/types.js";
@@ -1404,7 +1405,7 @@ describe("credential loader hardening, single snapshot, authoritative backend id
     expect(afterState.cooldowns["claude"]!.until).toBeGreaterThan(Number(NOW));
   });
 
-  it("fails closed in selectProfiles and routeLane when a privateGateway candidate lacks an explicit ready verdict", () => {
+  it("fails closed in selectProfiles and routeLane when a privateGateway candidate lacks an explicit ready verdict", async () => {
     const profile = {
       harness: "opencode",
       provider: "local",
@@ -1447,6 +1448,7 @@ describe("credential loader hardening, single snapshot, authoritative backend id
       [GATEWAY]: config(join(sandbox.dir(), "missing.env")),
     }) as Policy;
     const routed = routeLane({
+      gauges: await measureMachine(),
       policy,
       kind: "ship",
       difficulty: "medium",

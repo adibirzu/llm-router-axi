@@ -253,7 +253,29 @@ describe("capacity doctrine", () => {
     expect(evaluateGauges(policy, unknown, "local-llm").ok).toBe(true);
   });
 
-  it("lets usage-axi machine{} override the local probe", () => {
+  it("keeps activity counts and roots together across usage and local measurements", async () => {
+    const local = gauges({
+      agents: 1, totalAgents: 1, idleAgents: 0, idleByAdapter: {}, excludedHelpers: 0,
+      roots: [{ pid: 20, comm: "agy", match: "agy", via: "comm", state: "active", stateReason: "runnable" }],
+    });
+    const remote = {
+      agents: 0, totalAgents: 1, idleAgents: 1, idleByAdapter: { codex: 1 }, excludedHelpers: 2,
+      roots: [{ pid: 30, comm: "codex", match: "codex", via: "comm", state: "idle", stateReason: "quiet" }],
+    } as const;
+    const merge = (machine: unknown) => mergeGauges({
+      available: true, data: { providers: [], machine: machine as MachineGauges },
+    }, local);
+    expect(await merge(remote)).toMatchObject(remote);
+    for (const partial of [
+      { agents: 55 }, { ...remote, roots: undefined }, { ...remote, agents: null },
+      { ...remote, excludedHelpers: undefined }, { ...remote, idleByAdapter: [] },
+      { ...remote, roots: [] }, { ...remote, roots: [{ ...remote.roots[0], state: undefined }] },
+    ]) {
+      expect(await merge({ ...partial, memoryFreePct: 77 })).toMatchObject({ ...local, memoryFreePct: 77 });
+    }
+  });
+
+  it("lets usage-axi machine{} override the local probe", async () => {
     const quota: QuotaRead = {
       available: true,
       data: {
@@ -261,7 +283,7 @@ describe("capacity doctrine", () => {
         machine: { agents: 2, loadPerCore: 0.2, memoryFreePct: 70, suiteSlotFree: true },
       },
     };
-    const merged = mergeGauges(quota, gauges({ agents: 99, memoryFreePct: 1 }));
+    const merged = await mergeGauges(quota, gauges({ agents: 99, memoryFreePct: 1 }));
     expect(merged.agents).toBe(2);
     expect(merged.memoryFreePct).toBe(70);
   });
@@ -425,7 +447,7 @@ describe("llama slots gauge", () => {
       }
     });
 
-    it("derives suiteCount and suiteSlotFree from a replayed ps snapshot", () => {
+    it("derives suiteCount and suiteSlotFree from a replayed ps snapshot", async () => {
       const comm = join(dir, "suites.comm.ps");
       const argv = join(dir, "suites.argv.ps");
       writeFileSync(
@@ -438,38 +460,38 @@ describe("llama slots gauge", () => {
       );
       process.env.LLM_ROUTER_MACHINE_PS_COMM = comm;
       process.env.LLM_ROUTER_MACHINE_PS_ARGV = argv;
-      expect(measureMachine()).toMatchObject({ suiteCount: 2, suiteSlotFree: false });
+      expect(await measureMachine()).toMatchObject({ suiteCount: 2, suiteSlotFree: false });
 
       writeFileSync(argv, "30 node /usr/bin/serve\n");
-      expect(measureMachine()).toMatchObject({ suiteCount: 0, suiteSlotFree: true });
+      expect(await measureMachine()).toMatchObject({ suiteCount: 0, suiteSlotFree: true });
     });
 
-    it("pins the suite count from LLM_ROUTER_SUITE_COUNT without reading ps", () => {
+    it("pins the suite count from LLM_ROUTER_SUITE_COUNT without reading ps", async () => {
       process.env.LLM_ROUTER_SUITE_COUNT = "3";
-      expect(measureMachine()).toMatchObject({ suiteCount: 3 });
+      expect(await measureMachine()).toMatchObject({ suiteCount: 3 });
     });
 
-    it("keeps a boolean-only fixture from inheriting the live suite count", () => {
+    it("keeps a boolean-only fixture from inheriting the live suite count", async () => {
       const path = join(dir, "bool-only.json");
       writeFileSync(path, JSON.stringify({ suiteSlotFree: true }));
       process.env.LLM_ROUTER_MACHINE_JSON = path;
       process.env.LLM_ROUTER_SUITE_COUNT = "3";
-      expect(measureMachine()).toMatchObject({ suiteSlotFree: true, suiteCount: null });
+      expect(await measureMachine()).toMatchObject({ suiteSlotFree: true, suiteCount: null });
     });
 
-    it("reports unknown, not free, when the llama server is unreachable", () => {
+    it("reports unknown, not free, when the llama server is unreachable", async () => {
       process.env.LLM_ROUTER_LLAMA_SLOTS_URL = "off";
-      const gaugesRead = measureMachine();
+      const gaugesRead = await measureMachine();
       expect(gaugesRead.llamaSlotsTotal).toBeNull();
       expect(gaugesRead.llamaSlotsBusy).toBeNull();
       expect(gaugesRead.llamaSlotFree).toBeNull();
       expect(gaugesRead.llamaParallel).toBe(2);
     });
 
-    it("reads a busy count from LLM_ROUTER_LLAMA_SLOTS_BUSY without a network probe", () => {
+    it("reads a busy count from LLM_ROUTER_LLAMA_SLOTS_BUSY without a network probe", async () => {
       process.env.LLM_ROUTER_LLAMA_PARALLEL = "2";
       process.env.LLM_ROUTER_LLAMA_SLOTS_BUSY = "2";
-      expect(measureMachine()).toMatchObject({
+      expect(await measureMachine()).toMatchObject({
         llamaParallel: 2,
         llamaSlotsTotal: 2,
         llamaSlotsBusy: 2,
@@ -477,15 +499,15 @@ describe("llama slots gauge", () => {
       });
 
       process.env.LLM_ROUTER_LLAMA_SLOTS_BUSY = "1";
-      expect(measureMachine()).toMatchObject({
+      expect(await measureMachine()).toMatchObject({
         llamaSlotsBusy: 1,
         llamaSlotFree: true,
       });
     });
 
-    it("reports unknown when LLM_ROUTER_LLAMA_SLOTS_BUSY is explicitly unknown", () => {
+    it("reports unknown when LLM_ROUTER_LLAMA_SLOTS_BUSY is explicitly unknown", async () => {
       process.env.LLM_ROUTER_LLAMA_SLOTS_BUSY = "unknown";
-      const gaugesRead = measureMachine();
+      const gaugesRead = await measureMachine();
       expect(gaugesRead.llamaSlotsTotal).toBeNull();
       expect(gaugesRead.llamaSlotsBusy).toBeNull();
       expect(gaugesRead.llamaSlotFree).toBeNull();
@@ -508,7 +530,7 @@ describe("machine fixture seam", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("reads gauges from LLM_ROUTER_MACHINE_JSON", () => {
+  it("reads gauges from LLM_ROUTER_MACHINE_JSON", async () => {
     const path = join(dir, "machine.json");
     writeFileSync(
       path,
@@ -523,7 +545,7 @@ describe("machine fixture seam", () => {
       }),
     );
     process.env.LLM_ROUTER_MACHINE_JSON = path;
-    expect(measureMachine()).toMatchObject({
+    expect(await measureMachine()).toMatchObject({
       agents: 3,
       loadPerCore: 1.5,
       memoryFreePct: 33,

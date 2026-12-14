@@ -56,8 +56,8 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     expect(fleet.agents).toBe(2);
     expect(countWorkerRoots(comm, argv)).toBe(2);
     expect(fleet.roots).toEqual([
-      { pid: 100, comm: "claude", match: "claude", via: "comm" },
-      { pid: 300, comm: "node", match: "codex", via: "argv" },
+      { pid: 100, comm: "claude", match: "claude", via: "comm", state: "active", stateReason: "unmeasured" },
+      { pid: 300, comm: "node", match: "codex", via: "argv", state: "active", stateReason: "unmeasured" },
     ]);
   });
 
@@ -75,8 +75,8 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     const fleet = readFleet(comm, argv);
     expect(fleet.agents).toBe(2);
     expect(fleet.roots).toEqual([
-      { pid: 400, comm: "vibe", match: "vibe", via: "comm" },
-      { pid: 500, comm: "node", match: "vibe", via: "argv" },
+      { pid: 400, comm: "vibe", match: "vibe", via: "comm", state: "active", stateReason: "unmeasured" },
+      { pid: 500, comm: "node", match: "vibe", via: "argv", state: "active", stateReason: "unmeasured" },
     ]);
   });
 
@@ -98,7 +98,7 @@ describe("invocation-root fleet counting (fixes 15-18 vs 8 agent overcount)", ()
     ].join("\n");
     const fleet = readFleet(comm, argv);
     expect(fleet.agents).toBe(1);
-    expect(fleet.roots).toEqual([{ pid: 400, comm: "vibe", match: "vibe", via: "comm" }]);
+    expect(fleet.roots).toEqual([{ pid: 400, comm: "vibe", match: "vibe", via: "comm", state: "active", stateReason: "unmeasured" }]);
   });
 
   it("reproduces usage-axi's vendored invocation-root goldens (codex-triple, cursor-daemon)", () => {

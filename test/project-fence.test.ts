@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { measureMachine } from "../src/machine.js";
 import { validatePolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { routeLane } from "../src/router.js";
@@ -177,7 +178,7 @@ describe("route with a project harness fence", () => {
 });
 
 describe("a fenced candidate with a broken identity", () => {
-  it("is refused by the fence before its profile is resolved", () => {
+  it("is refused by the fence before its profile is resolved", async () => {
     const policy = fencePolicy({ excludeHarnesses: ["agy"] });
     ((policy.kinds as Json).ship as Json).medium = {
       effort: "medium",
@@ -187,6 +188,7 @@ describe("a fenced candidate with a broken identity", () => {
       ],
     };
     const result = routeLane({
+      gauges: await measureMachine(),
       policy: policy as unknown as Policy,
       kind: "ship",
       difficulty: "medium",
