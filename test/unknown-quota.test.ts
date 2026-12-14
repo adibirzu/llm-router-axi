@@ -201,7 +201,9 @@ describe("unknown-quota lane routing", () => {
   });
 
   it("uses the same active worker reading for route and check despite stale local roots", async () => {
-    sandbox.writePolicy(vibePolicy());
+    const policy = vibePolicy();
+    (policy.candidateGroups as Json).workers = [VIBE_UNKNOWN_QUOTA];
+    sandbox.writePolicy(policy);
     useMachine([vibeRoot(11), vibeRoot(12)]);
     const path = sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL], {
       agents: 1, totalAgents: 2, idleAgents: 1, idleByAdapter: { vibe: 1 }, excludedHelpers: 1,
@@ -218,7 +220,7 @@ describe("unknown-quota lane routing", () => {
       "check", "--harness", "mistral-vibe", "--model", "mistral-large-4-0",
       "--usage-json", path, "--now", NOW, "--json",
     ]);
-    expect(checked.exitCode).toBe(0);
+    expect(checked.exitCode, checked.output).toBe(0);
     expect(JSON.parse(checked.output).allowed).toBe(true);
   });
 

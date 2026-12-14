@@ -24,6 +24,7 @@ import { classifyTask, readTask } from "../commands/task-classify.js";
 import { homeDir, loadState } from "../state.js";
 import { stateDir } from "../policy/index.js";
 import type { Difficulty, Kind, Policy } from "../policy/types.js";
+import type { MachineGauges } from "../machine.js";
 import { routeLane } from "../router.js";
 import { loadUsage } from "../usage.js";
 import { JEV_DEFAULT_TIMEOUT_MS, type FetchImpl } from "./client.js";
@@ -233,6 +234,7 @@ export interface ShadowDeps {
 }
 
 export interface ShadowInput {
+  gauges: MachineGauges;
   policy: Policy;
   kind: string;
   difficulty: string;
@@ -290,10 +292,8 @@ function toJevDescriptor(result: ClassifyResult): ShadowJevDescriptor {
  * degrades to null; it never affects the real decision.
  */
 function previewJevDecision(
-  policy: Policy,
+  { policy, gauges, usageJson, now }: ShadowInput,
   jev: ClassifyResult,
-  usageJson: string | undefined,
-  now: number,
 ): ShadowDecision | null {
   try {
     const quota = loadUsage({
@@ -303,6 +303,7 @@ function previewJevDecision(
     });
     const state = loadState();
     const preview = routeLane({
+      gauges,
       policy,
       kind: jev.kind.value as Kind,
       difficulty: jev.difficulty.value as Difficulty,
@@ -382,7 +383,7 @@ export async function runRouteShadow(input: ShadowInput, deps: ShadowDeps = {}):
     }
     const jev = toJevDescriptor(result);
     const agreement = agreementFor(supplied, result);
-    const jevDecision = previewJevDecision(input.policy, result, input.usageJson, input.now);
+    const jevDecision = previewJevDecision(input, result);
     appendLedgerRow({
       v: 1,
       kind: "shadow",

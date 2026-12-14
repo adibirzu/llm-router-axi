@@ -1,6 +1,6 @@
 import { AxiError } from "axi-sdk-js";
 
-import { capacityVerdict, localSlotRefusal, type CapacityVerdict } from "./capacity.js";
+import { evaluateGauges, llamaSlotRefusal, localSlotRefusal, mergeGauges, type CapacityVerdict } from "./capacity.js";
 import {
   applyAfterExpiry,
   cancelReservationSafely,
@@ -210,7 +210,8 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       };
     }
 
-    const capacity = capacityVerdict(policy, quota);
+    const gauges = await mergeGauges(quota);
+    const capacity = evaluateGauges(policy, gauges);
     if (!capacity.ok) {
       const warning = releaseReservation();
       return {
@@ -219,7 +220,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       };
     }
 
-    const localRefusal = localSlotRefusal(policy, quota, [profile]);
+    const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
     const selection = selectProfiles({
       profiles: [profile],
       quota,
@@ -311,7 +312,7 @@ async function nextLane(
     state: emptyState(),
     home: "",
     ranks: profiles.map((_, index) => index),
-    localRefusal: localSlotRefusal(policy, quota, profiles),
+    localRefusal: await localSlotRefusal(policy, quota, profiles),
     localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
   });
   const selected = selection.selected;

@@ -1,4 +1,4 @@
-import { measureMachine, type MachineGauges, type MemoryPressureLevel } from "./machine.js";
+import { completeWorkerReading, measureMachine, type MachineGauges, type WorkerGauges } from "./machine.js";
 import type { Policy } from "./policy/types.js";
 import {
   LOCAL_PROVIDER,
@@ -43,27 +43,39 @@ const PRESSURE_RANK: Record<"normal" | "warn" | "critical", number> = {
  * The suite cap refuses only for the `suite` purpose; a `spawn` keeps the
  * running count visible in `measured` but never refuses on it.
  */
-export function capacityVerdict(
+export async function capacityVerdict(
   policy: Policy,
   quota: QuotaRead,
   purpose: CapacityPurpose = "spawn",
-): CapacityVerdict {
-  return evaluateGauges(policy, mergeGauges(quota), purpose);
+): Promise<CapacityVerdict> {
+  return evaluateGauges(policy, await mergeGauges(quota), purpose);
 }
 
 /** Merge telemetry machine fields over the local/fixture measurement. */
-export function mergeGauges(
+export async function mergeGauges(
   quota: QuotaRead,
-  probe: MachineGauges = measureMachine(),
-): MachineGauges {
+  local?: MachineGauges,
+): Promise<MachineGauges> {
+  const probe = local ?? await measureMachine();
   const machine: MachineTelemetry | undefined = quota.available
     ? quota.data.machine
     : undefined;
+  // Count-only legacy inputs retain their original precedence when neither
+  // source has worker details. Never attach local roots to a usage count.
+  const legacy = probe.roots == null && probe.totalAgents == null &&
+    machine?.agents != null && machine.roots == null && machine.totalAgents == null;
+  const workers: WorkerGauges = legacy ? { agents: machine.agents ?? null } :
+    (machine && completeWorkerReading(machine)) ?? probe;
   return {
-    agents: machine?.agents ?? probe.agents,
+    agents: workers.agents,
+    totalAgents: workers.totalAgents ?? null,
+    idleAgents: workers.idleAgents ?? null,
+    excludedHelpers: workers.excludedHelpers ?? null,
+    idleByAdapter: workers.idleByAdapter ?? null,
+    roots: workers.roots,
     loadPerCore: machine?.loadPerCore ?? probe.loadPerCore,
     memoryFreePct: machine?.memoryFreePct ?? probe.memoryFreePct,
-    memoryPressure: (machine?.memoryPressure as MemoryPressureLevel) ?? probe.memoryPressure,
+    memoryPressure: machine?.memoryPressure ?? probe.memoryPressure,
     swapUsedPct: machine?.swapUsedPct ?? probe.swapUsedPct,
     swapouts: machine?.swapouts ?? probe.swapouts,
     suiteSlotFree: machine?.suiteSlotFree ?? probe.suiteSlotFree,
@@ -72,7 +84,6 @@ export function mergeGauges(
     llamaSlotsTotal: machine?.llamaSlotsTotal ?? probe.llamaSlotsTotal,
     llamaSlotsBusy: machine?.llamaSlotsBusy ?? probe.llamaSlotsBusy,
     llamaSlotFree: machine?.llamaSlotFree ?? probe.llamaSlotFree,
-    roots: probe.roots,
   };
 }
 
@@ -127,13 +138,13 @@ export function llamaSlotRefusal(
  * them is on the local provider, so a metered-only selection probes nothing.
  * This holds back the local candidate alone; it is never a spawn refusal.
  */
-export function localSlotRefusal(
+export async function localSlotRefusal(
   policy: Policy,
   quota: QuotaRead,
   profiles: EngineProfile[],
-): string | null {
+): Promise<string | null> {
   if (!profiles.some((profile) => profile.provider === LOCAL_PROVIDER && !profile.privateGateway)) return null;
-  return llamaSlotRefusal(policy.capacity, mergeGauges(quota));
+  return llamaSlotRefusal(policy.capacity, await mergeGauges(quota));
 }
 
 /** Evaluate a fixed set of gauges against the policy; pure and testable. */
@@ -203,6 +214,10 @@ export function evaluateGauges(
     ok: reasons.length === 0,
     measured: {
       agents,
+      totalAgents: gauges.totalAgents ?? null,
+      idleAgents: gauges.idleAgents ?? null,
+      idleByAdapter: gauges.idleByAdapter ?? null,
+      excludedHelpers: gauges.excludedHelpers ?? null,
       agentCeiling: settings.agentCeiling,
       loadPerCore,
       maxLoadPerCore: settings.maxLoadPerCore,

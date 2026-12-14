@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { capacityVerdict, localSlotRefusal, mergeGauges } from "../capacity.js";
+import { evaluateGauges, llamaSlotRefusal, mergeGauges } from "../capacity.js";
 import {
   applyAfterExpiry,
   candidateHoldRefusal,
@@ -219,7 +219,6 @@ export async function checkCommand(args: string[]): Promise<string> {
     cooldownSeconds: policy.routing.cooldownSeconds,
   };
 
-  const localRefusal = localSlotRefusal(policy, quota, profiles);
   const privateGatewayRefusals = await preparePrivateGateways(policy, chain);
   const privateGatewayRefusalFor = (profile: EngineProfile) => {
     if (!profile.privateGateway) return null;
@@ -230,7 +229,8 @@ export async function checkCommand(args: string[]): Promise<string> {
   };
   // One machine reading feeds both the capacity verdict and the unknown-quota
   // worker counts, so `check` applies the lane under the same rules as route.
-  const gauges = mergeGauges(quota);
+  const gauges = await mergeGauges(quota);
+  const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   chain.forEach((candidate, index) => {
     const setting = candidate.unknownQuota;
@@ -284,7 +284,7 @@ export async function checkCommand(args: string[]): Promise<string> {
 
   const requestedProfile = profiles[0] as EngineProfile;
   const requestedEvaluation = evaluated.requested.evaluations[0] as CandidateEvaluation;
-  const capacity = capacityVerdict(policy, quota);
+  const capacity = evaluateGauges(policy, gauges);
 
   // The project fence comes first: a fenced override is refused as such,
   // whatever else is wrong with it.

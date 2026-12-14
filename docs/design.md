@@ -594,12 +594,13 @@ fails closed; it is never repriced on a healthier window. A policy file
 written before `goWindows` existed prices the Go pool on every live window,
 so adopting the new default (or `policy init`) is the migration.
 
-**Capacity** folds `usage-axi machine{agents, agentCeiling, loadPerCore,
-memoryFreePct, suiteSlotFree}` over the local gauges
-(`src/machine.ts`, ported from `fm-capacity-lib.sh`) against the policy
-thresholds: worker-root agent count, load per core, free-memory reserve, memory
-pressure level, optional swap ceiling, and the running test-suite count. The
-suite cap is an admission purpose, not a blanket refusal: a `spawn` verdict (the
+**Capacity** charges active invocation roots against the policy's
+`agentCeiling`. The same reading supplies the worker count, roots, and idle
+and helper totals. Complete `usage-axi` worker telemetry takes precedence.
+Otherwise the router measures workers locally. If both inputs carry only a
+legacy count, the usage count still wins. The other gauges cover load per core,
+free-memory reserve, memory pressure, optional swap ceiling, and running suites.
+The suite cap is an admission purpose, not a blanket refusal: a `spawn` verdict (the
 default, and the only one `route` uses) never refuses because a suite is running
 and keeps the count as context, while a `suite` verdict (`capacity --for suite`)
 refuses when the running suite count reaches `maxConcurrentSuites` (1-32, default
@@ -701,6 +702,21 @@ reaches `maxConcurrentSuites`; `--for local-llm` refuses when every llama.cpp
 parallel slot is busy; `check`, `--for suite`, and `--for local-llm` exit `1` on
 a refusal. This is the surface `bin/fm-capacity.sh` and `fm-test-run.sh` shim
 onto in P3.
+
+`capacity check --json` measures the local machine. The `measured` object
+reports `agents` (active), `totalAgents`, `idleAgents`, `idleByAdapter` and
+`excludedHelpers`. The top-level `roots` list includes active and idle
+invocations with their `state` and `stateReason`. ChatGPT helpers are excluded.
+The worker guard checks spawn capacity before it reserves quota or starts Orca.
+
+A local Orca pane can identify a worker even during a quiet model stream.
+Structured chats without PIDs supply state only when all chats for the adapter
+agree and their count matches the provider's worker roots. Otherwise the router
+checks runnable processes and CPU time across the tree over 250 ms. A gain of
+20 ms counts as activity. OpenCode service heartbeats do not count, but tools
+running beneath them can. A quiet unmatched stream may look idle. Legacy
+snapshots without activity data count as active with reason `unmeasured`.
+
 `classify-evidence [--file <path>]`
 exposes the shared depletion detector (stdin default) and prints
 `classification=none` or `classification=depleted` plus the matched signature.
@@ -847,7 +863,7 @@ implement it; `src/usage.ts` owns provider identity and pool pricing, and
    semantics status or figured availability scope. A real quota window prices
    it through the normal path. It is refused with a clear reason when
    `maxConcurrent` or more
-   workers of its harness are already running (the machine invocation-root
+   workers of its harness are active (the machine invocation-root
    count for that harness; the cap counts the worker being started, so
    `maxConcurrent: 2` means at most 2 run in total — the count is read once at
    route time, so the cap is best-effort, not a reservation), when the

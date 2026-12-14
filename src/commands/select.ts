@@ -246,7 +246,7 @@ export async function selectCommand(args: string[]): Promise<string> {
   }
 
   const profiles = open.map((candidate) => candidate.profile);
-  const localRefusal = localSlotRefusal(policy, quota, profiles);
+  const localRefusal = await localSlotRefusal(policy, quota, profiles);
   const report = withStateLock(() => {
     const state = loadState();
     const result = selectProfiles({

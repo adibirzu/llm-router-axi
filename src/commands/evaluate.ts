@@ -6,7 +6,9 @@ import type { Candidate, Policy } from "../policy/types.js";
 import type { Family } from "../families.js";
 import { resolveSeatLane } from "../seats.js";
 import { applyAfterExpiry, cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
-import { prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
+import { mergeGauges } from "../capacity.js";
+import type { MachineGauges } from "../machine.js";
+import { prepareLocalGateway } from "../local-gateway.js";
 import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { loadUsage } from "../usage.js";
@@ -24,6 +26,7 @@ export type DescriptorRequest = LaneTarget & {
 };
 
 export interface DescriptorEvaluation {
+  gauges: MachineGauges;
   policy: Policy;
   result: RouterResult;
   now: number;
@@ -74,12 +77,16 @@ export async function evaluateDescriptor(
     now,
   });
   const laneCandidates = laneCandidatesFor(policy, request);
-  const privateGatewayRefusals = await preparePrivateGateways(policy, laneCandidates);
-  const localGateway: LocalGatewayVerdict = await prepareLocalGateway(policy);
+  const [privateGatewayRefusals, localGateway, gauges] = await Promise.all([
+    preparePrivateGateways(policy, laneCandidates),
+    prepareLocalGateway(policy),
+    mergeGauges(quota),
+  ]);
 
   const result = withStateLock(() => {
     const state = loadState();
     const evaluation = routeLane({
+      gauges,
       policy,
       ...laneTarget(request),
       ...(request.project !== undefined ? { project: request.project } : {}),
@@ -116,7 +123,7 @@ export async function evaluateDescriptor(
     return evaluation;
   });
 
-  return { policy, result, now };
+  return { policy, result, now, gauges };
 }
 
 /**

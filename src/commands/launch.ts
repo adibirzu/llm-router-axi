@@ -5,7 +5,7 @@ import { join, resolve, sep } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
-import { evaluateGauges, localSlotRefusal, mergeGauges } from "../capacity.js";
+import { evaluateGauges, llamaSlotRefusal, mergeGauges } from "../capacity.js";
 import { applyAfterExpiry, cancelReservationSafely } from "../daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
@@ -479,8 +479,8 @@ export async function launchCommand(args: string[]): Promise<string> {
     cooldownSeconds: policy.routing.cooldownSeconds,
   };
   const profile = toProfile(policy, requested, quota);
-  const localRefusal = isPrivateGateway ? null : localSlotRefusal(policy, quota, [profile]);
-  const gauges = mergeGauges(quota);
+  const gauges = await mergeGauges(quota);
+  const localRefusal = isPrivateGateway ? null : llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   if (requested.unknownQuota?.allow === true) {
     unknownQuota.set(profile, {
