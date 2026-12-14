@@ -1,4 +1,7 @@
-import { completeWorkerReading, measureMachine, type MachineGauges, type WorkerGauges } from "./machine.js";
+import {
+  completeWorkerReading, measureLlamaSlots, measureMachine,
+  type LlamaGauges, type MachineGauges, type WorkerGauges,
+} from "./machine.js";
 import type { Policy } from "./policy/types.js";
 import {
   LOCAL_PROVIDER,
@@ -80,6 +83,12 @@ export async function mergeGauges(
     swapouts: machine?.swapouts ?? probe.swapouts,
     suiteSlotFree: machine?.suiteSlotFree ?? probe.suiteSlotFree,
     suiteCount: machine?.suiteCount ?? probe.suiteCount ?? null,
+    ...mergeLlamaSlots(machine, probe),
+  };
+}
+
+function mergeLlamaSlots(machine: MachineTelemetry | undefined, probe: LlamaGauges): LlamaGauges {
+  return {
     llamaParallel: machine?.llamaParallel ?? probe.llamaParallel,
     llamaSlotsTotal: machine?.llamaSlotsTotal ?? probe.llamaSlotsTotal,
     llamaSlotsBusy: machine?.llamaSlotsBusy ?? probe.llamaSlotsBusy,
@@ -119,10 +128,7 @@ export function runningSuites(gauges: MachineGauges): number | null {
  */
 export function llamaSlotRefusal(
   settings: Policy["capacity"],
-  gauges: Pick<
-    MachineGauges,
-    "llamaParallel" | "llamaSlotsTotal" | "llamaSlotsBusy" | "llamaSlotFree"
-  >,
+  gauges: LlamaGauges,
 ): string | null {
   const total = gauges.llamaSlotsTotal ?? settings.llamaParallel ?? gauges.llamaParallel ?? 2;
   const busy = gauges.llamaSlotsBusy;
@@ -142,9 +148,11 @@ export async function localSlotRefusal(
   policy: Policy,
   quota: QuotaRead,
   profiles: EngineProfile[],
+  gauges?: LlamaGauges,
 ): Promise<string | null> {
   if (!profiles.some((profile) => profile.provider === LOCAL_PROVIDER && !profile.privateGateway)) return null;
-  return llamaSlotRefusal(policy.capacity, await mergeGauges(quota));
+  const machine = quota.available ? quota.data.machine : undefined;
+  return llamaSlotRefusal(policy.capacity, gauges ?? mergeLlamaSlots(machine, await measureLlamaSlots()));
 }
 
 /** Evaluate a fixed set of gauges against the policy; pure and testable. */

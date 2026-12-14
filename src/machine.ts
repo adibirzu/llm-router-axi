@@ -316,12 +316,14 @@ export type FleetReading = Required<Omit<WorkerGauges, "roots">> & {
 
 type Invocation = Pick<AgentRoot, "pid" | "comm" | "match" | "via">;
 
-function isOpenCodeService(args: string): boolean {
+function isOpenCodeService(args: string, comm: string): boolean {
   // ps flattens argv, so the executable path may contain spaces. Inspect only
   // the first command, even when a run prompt mentions another invocation.
-  const executable = args.match(/^(?:opencode|.*?\/opencode)(?=\s)/);
+  const executable = args.startsWith(comm) && (args.length === comm.length || /\s/.test(args[comm.length]))
+    ? comm
+    : args.match(/^(?:opencode|.*?\/opencode)(?=\s)/)?.[0];
   if (!executable) return false;
-  const [command, ...options] = args.slice(executable[0].length).trim().split(/\s+/);
+  const [command, ...options] = args.slice(executable.length).trim().split(/\s+/);
   if (command !== "serve") return false;
   for (const option of options) {
     if (option === "--") break;
@@ -330,14 +332,38 @@ function isOpenCodeService(args: string): boolean {
   return false;
 }
 
-function activity(row: ProcessRow, later: ProcessRow | undefined, args?: string): "runnable" | "cpu-delta" | undefined {
-  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args)) return;
+function sameProcess(first: ProcessRow, later?: ProcessRow): later is ProcessRow {
+  return later !== undefined && first.ppid === later.ppid && first.comm === later.comm;
+}
+
+function activity(row: ProcessRow, args?: string, later?: ProcessRow): "runnable" | "cpu-delta" | undefined {
+  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args, row.comm)) return;
   if (row.stat?.startsWith("R")) return "runnable";
-  if (!later || later.ppid !== row.ppid || later.comm !== row.comm) return;
-  if (later.stat?.startsWith("R")) return "runnable";
   // A single Darwin accounting tick can be an idle prompt repaint.
-  if (row.cpuMs !== undefined && later.cpuMs !== undefined && later.cpuMs - row.cpuMs >= 20) {
-    return "cpu-delta";
+  if (sameProcess(row, later) && row.cpuMs !== undefined && later.cpuMs !== undefined &&
+      later.cpuMs - row.cpuMs >= 20) return "cpu-delta";
+}
+
+function processArgs(snapshot?: string | null): Map<number, string> {
+  const argv = new Map<number, string>();
+  for (const line of (snapshot ?? "").split("\n")) {
+    const parsed = argvFrom(line);
+    if (parsed) argv.set(parsed.pid, parsed.args);
+  }
+  return argv;
+}
+
+/** Resolve each sample through its own parent chain, stopping at desktop helpers. */
+function workerRoot(
+  row: ProcessRow,
+  processes: ReadonlyMap<number, ProcessRow>,
+  roots: ReadonlySet<number>,
+): ProcessRow | undefined {
+  let current: ProcessRow | undefined = row;
+  for (let depth = 0; current && depth < 64; depth += 1) {
+    if (current.comm.includes("/ChatGPT.app/Contents/")) return;
+    if (roots.has(current.pid)) return current;
+    current = processes.get(current.ppid);
   }
 }
 
@@ -349,6 +375,7 @@ export function readFleet(
   excludePids: ReadonlySet<number> = new Set(),
   laterSnapshot?: string | null,
   orca?: OrcaActivity,
+  laterArgvSnapshot?: string | null,
 ): FleetReading {
   if (!commSnapshot) return {
     agents: null, totalAgents: null, idleAgents: null, excludedHelpers: null,
@@ -357,13 +384,10 @@ export function readFleet(
   const later = new Map<number, ProcessRow>();
   for (const line of (laterSnapshot ?? "").split("\n")) {
     const row = parsePs(line);
-    if (row) later.set(row.pid, row);
+    if (row && !excludePids.has(row.pid)) later.set(row.pid, row);
   }
-  const argv = new Map<number, string>();
-  for (const line of (argvSnapshot ?? "").split("\n")) {
-    const parsed = argvFrom(line);
-    if (parsed) argv.set(parsed.pid, parsed.args);
-  }
+  const argv = processArgs(argvSnapshot);
+  const laterArgv = processArgs(laterArgvSnapshot);
   const parent = new Map<number, number>();
   const processes = new Map<number, ProcessRow>();
   const desktop = new Set<number>();
@@ -403,18 +427,22 @@ export function readFleet(
   let residentKb = 0;
   let procs = 0;
   for (const row of processes.values()) {
-    let current: number | undefined = row.pid;
-    for (let depth = 0; current !== undefined && depth < 64; depth += 1) {
-      if (rootPids.has(current)) {
-        residentKb += row.rss;
-        procs += 1;
-        if (row.pid !== current && activity(row, later.get(row.pid), argv.get(row.pid))) {
-          descendants.add(current);
-        }
-        break;
-      }
-      current = parent.get(current);
-    }
+    const root = workerRoot(row, processes, rootPids);
+    if (root === undefined) continue;
+    residentKb += row.rss;
+    procs += 1;
+    if (row !== root && activity(row, argv.get(row.pid), later.get(row.pid))) descendants.add(root.pid);
+  }
+
+  // Attribute runnable tools using the later tree, even if a wrapper was
+  // created or reparented between samples. Resource totals stay on sample one.
+  const runnableRoots = new Set<number>();
+  for (const row of later.values()) {
+    if (!activity(row, laterArgv.get(row.pid) ?? argv.get(row.pid))) continue;
+    const root = workerRoot(row, later, rootPids);
+    if (!root || !sameProcess(root, processes.get(root.pid))) continue;
+    if (row === root) runnableRoots.add(root.pid);
+    else descendants.add(root.pid);
   }
 
   const structured = new Map<string, Set<number>>();
@@ -424,8 +452,6 @@ export function readFleet(
     group.add(pid);
     structured.set(match, group);
   }
-  const idleByAdapter: Record<string, number> = {};
-  let idleAgents = 0;
   const roots = workers.map((worker): AgentRoot => {
     const { pid, match } = worker;
     const row = processes.get(pid)!;
@@ -444,19 +470,17 @@ export function readFleet(
       return { ...worker, state: "active", stateReason: `orca-${session}` };
     }
     if (!session) {
-      const reason = activity(row, later.get(pid), argv.get(pid)) ??
-        (descendants.has(pid) ? "active-descendant" : !row.stat ? "unmeasured" : undefined);
+      const own = runnableRoots.has(pid) ? "runnable" : activity(row, argv.get(pid), later.get(pid));
+      const reason = own ?? (descendants.has(pid) ? "active-descendant" : !row.stat ? "unmeasured" : undefined);
       if (reason) return { ...worker, state: "active", stateReason: reason };
     }
-    idleAgents += 1;
-    idleByAdapter[match] = (idleByAdapter[match] ?? 0) + 1;
     return {
       ...worker, state: "idle",
       stateReason: session ? `orca-${session}` : row.ppid === 1 ? "idle-orphan" : "quiet",
     };
   });
   return {
-    agents: roots.length - idleAgents, totalAgents: roots.length, idleAgents, idleByAdapter,
+    ...summarizeRoots(roots),
     excludedHelpers: invocations.length - workers.length,
     procs, residentMb: Math.floor(residentKb / 1024),
     // Without argv, interpreter workers may be missing. Fail closed for harness caps.
@@ -649,18 +673,36 @@ function parseIdle(idle: unknown): Record<string, number> | null {
   ) : null;
 }
 
+function summarizeRoots(roots: AgentRoot[]) {
+  const idleByAdapter: Record<string, number> = {};
+  let idleAgents = 0;
+  for (const { state, match } of roots) {
+    if (state !== "idle") continue;
+    idleAgents += 1;
+    idleByAdapter[match] = (idleByAdapter[match] ?? 0) + 1;
+  }
+  return { agents: roots.length - idleAgents, totalAgents: roots.length, idleAgents, idleByAdapter };
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 /** Usage telemetry must describe one complete fleet before it can replace local counts. */
 export function completeWorkerReading(machine: Partial<WorkerGauges>): WorkerGauges | null {
-  const { agents, totalAgents, idleAgents, excludedHelpers } = machine;
+  const { agents, totalAgents, idleAgents, excludedHelpers, idleByAdapter } = machine;
+  if (!isCount(agents) || !isCount(totalAgents) || !isCount(idleAgents) || !isCount(excludedHelpers) ||
+      !idleByAdapter || typeof idleByAdapter !== "object" || Array.isArray(idleByAdapter)) return null;
   const roots = parseRoots(machine.roots);
-  const idleByAdapter = parseIdle(machine.idleByAdapter);
-  if (!roots || !idleByAdapter || roots.length !== totalAgents ||
-      agents == null || idleAgents == null || agents + idleAgents !== totalAgents ||
-      excludedHelpers == null || !Number.isSafeInteger(excludedHelpers) || excludedHelpers < 0 ||
-      roots.some((root) => !root.state) ||
-      roots.filter((root) => root.state === "idle").length !== idleAgents ||
-      Object.values(idleByAdapter).reduce((sum, count) => sum + count, 0) !== idleAgents) return null;
-  return { agents, totalAgents, idleAgents, excludedHelpers, idleByAdapter, roots };
+  if (!roots || roots.length !== totalAgents || roots.some((root) => !root.state) ||
+      new Set(roots.map((root) => root.pid)).size !== totalAgents) return null;
+  const expected = summarizeRoots(roots);
+  if (agents !== expected.agents || idleAgents !== expected.idleAgents ||
+      Object.keys(idleByAdapter).length !== Object.keys(expected.idleByAdapter).length ||
+      Object.entries(expected.idleByAdapter).some(([adapter, count]) => idleByAdapter[adapter] !== count)) {
+    return null;
+  }
+  return { ...expected, excludedHelpers, roots };
 }
 
 /** Read a complete gauge fixture from `LLM_ROUTER_MACHINE_JSON`, when set. */
@@ -676,13 +718,15 @@ export function readMachineFixture(): Partial<MachineGauges> | null {
   const num = (key: string): number | null => (typeof raw[key] === "number" ? (raw[key] as number) : null);
   const pressure = raw["memoryPressure"];
   const roots = parseRoots(raw["roots"]);
+  const agents = num("agents");
+  const derived = roots && agents === null ? summarizeRoots(roots) : null;
   return {
     ...(roots ? { roots } : {}),
-    agents: num("agents"),
-    totalAgents: num("totalAgents"),
-    idleAgents: num("idleAgents"),
+    agents: agents ?? derived?.agents ?? null,
+    totalAgents: num("totalAgents") ?? derived?.totalAgents ?? null,
+    idleAgents: num("idleAgents") ?? derived?.idleAgents ?? null,
     excludedHelpers: num("excludedHelpers"),
-    idleByAdapter: parseIdle(raw["idleByAdapter"]),
+    idleByAdapter: parseIdle(raw["idleByAdapter"]) ?? derived?.idleByAdapter ?? null,
     loadPerCore: num("loadPerCore"),
     memoryFreePct: num("memoryFreePct"),
     memoryPressure:
@@ -791,6 +835,13 @@ async function probeLlamaSlots(): Promise<{
 }
 
 const PS_FIELDS = ["-A", "-o", "pid=,ppid=,rss=,stat=,time=,comm="];
+const PS_ARGS = ["-A", "-o", "pid=,args="];
+
+async function sampleLater() {
+  await delay(250);
+  const [comm, argv] = await Promise.all([runText("ps", PS_FIELDS), runText("ps", PS_ARGS)]);
+  return { comm, argv };
+}
 
 async function probeProcesses(fixture: Partial<MachineGauges> | null) {
   const commFile = process.env.LLM_ROUTER_MACHINE_PS_COMM;
@@ -817,14 +868,14 @@ async function probeProcesses(fixture: Partial<MachineGauges> | null) {
     const comm = replay ? readProc(commFile) : await runText("ps", PS_FIELDS);
     const sample = needWorkers && !replay && comm !== null;
     const [argv, later, orca] = await Promise.all([
-      replay ? readProc(argvFile) : runText("ps", ["-A", "-o", "pid=,args="]),
-      sample ? delay(250).then(() => runText("ps", PS_FIELDS)) : null,
+      replay ? readProc(argvFile) : runText("ps", PS_ARGS),
+      sample ? sampleLater() : null,
       sample && /\borca[- ]/i.test(comm) ? readOrcaActivity() : undefined,
     ]);
     const exclude = replay ? new Set<number>() : processTreePids(comm, process.pid);
     if (needWorkers) {
       const { agents, roots, totalAgents, idleAgents, idleByAdapter, excludedHelpers } =
-        readFleet(comm, argv, exclude, later, orca);
+        readFleet(comm, argv, exclude, later?.comm, orca, later?.argv);
       workers = { agents, roots: roots ?? undefined, totalAgents, idleAgents, idleByAdapter, excludedHelpers };
     }
     if (needSuites) {
@@ -833,6 +884,19 @@ async function probeProcesses(fixture: Partial<MachineGauges> | null) {
     }
   }
   return { ...workers, suiteCount, suiteSlotFree };
+}
+
+export type LlamaGauges = Pick<MachineGauges,
+  "llamaParallel" | "llamaSlotsTotal" | "llamaSlotsBusy" | "llamaSlotFree">;
+
+export async function measureLlamaSlots(fixture = readMachineFixture()): Promise<LlamaGauges> {
+  const llama = await probeLlamaSlots();
+  return {
+    llamaParallel: fixture?.llamaParallel ?? llama.llamaParallel,
+    llamaSlotsTotal: fixture?.llamaSlotsTotal ?? llama.llamaSlotsTotal,
+    llamaSlotsBusy: fixture?.llamaSlotsBusy ?? llama.llamaSlotsBusy,
+    llamaSlotFree: fixture?.llamaSlotFree ?? llama.llamaSlotFree,
+  };
 }
 
 /** Measure independent signals concurrently and keep each worker reading intact. */
@@ -846,15 +910,12 @@ export async function measureMachine(): Promise<MachineGauges> {
     fixture?.swapUsedPct != null && fixture.swapouts != null
       ? { swapUsedPct: fixture.swapUsedPct, swapouts: fixture.swapouts }
       : probeSwap(),
-    probeLlamaSlots(),
+    measureLlamaSlots(fixture),
   ]);
   return {
     ...processes, loadPerCore, memoryFreePct, memoryPressure,
     swapUsedPct: fixture?.swapUsedPct ?? swap.swapUsedPct,
     swapouts: fixture?.swapouts ?? swap.swapouts,
-    llamaParallel: fixture?.llamaParallel ?? llama.llamaParallel,
-    llamaSlotsTotal: fixture?.llamaSlotsTotal ?? llama.llamaSlotsTotal,
-    llamaSlotsBusy: fixture?.llamaSlotsBusy ?? llama.llamaSlotsBusy,
-    llamaSlotFree: fixture?.llamaSlotFree ?? llama.llamaSlotFree,
+    ...llama,
   };
 }

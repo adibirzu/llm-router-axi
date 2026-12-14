@@ -100,7 +100,8 @@ export async function capacityCommand(args: string[]): Promise<string> {
       },
     },
     { signals },
-    gauges.idleByAdapter ? { idleByAdapter: gauges.idleByAdapter } : undefined,
+    gauges.idleByAdapter && Object.keys(gauges.idleByAdapter).length > 0
+      ? { idleByAdapter: gauges.idleByAdapter } : undefined,
     roots.length ? { roots } : undefined,
     helpBlock([
       "Run `llm-router-axi route --kind ship --difficulty medium --surface backend --flags` to dispatch",
