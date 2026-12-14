@@ -396,6 +396,36 @@ describe("capacity worker-root audit trail", () => {
     else process.env.LLM_ROUTER_MACHINE_PS_ARGV = savedArgvFile;
   });
 
+  it("capacity check charges only active roots and reports idle and excluded workers", async () => {
+    const comm = join(dir, "activity.ps");
+    const argv = join(dir, "args.ps");
+    writeFileSync(comm, [
+      "10 1 32 R 0:01.00 claude",
+      "11 1 32 R 0:00.00 /Applications/ChatGPT.app/Contents/Resources/codex",
+      ...Array.from({ length: 10 }, (_, i) => `${20 + i} 1 32 S 0:00.00 codex`),
+    ].join("\n"));
+    writeFileSync(argv, "10 claude");
+    process.env.LLM_ROUTER_MACHINE_PS_COMM = comm;
+    process.env.LLM_ROUTER_MACHINE_PS_ARGV = argv;
+    const result = await run(["capacity", "check", "--json"]);
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output);
+    expect(parsed.measured).toMatchObject({
+      agents: 1, totalAgents: 11, idleAgents: 10, idleByAdapter: { codex: 10 }, excludedHelpers: 1,
+    });
+    expect(parsed.signals).toContainEqual(expect.objectContaining({ signal: "worker-root agents", measured: 1 }));
+    expect(parsed.roots).toHaveLength(11);
+    expect(parsed.roots[1]).toMatchObject({ state: "idle", stateReason: "idle-orphan" });
+    const { output } = await run(["capacity", "check"]);
+    expect(output).toContain("idle-orphan");
+    expect(output).toContain("idle agents,10");
+    expect(output).toContain("excluded helpers,1");
+    expect(output).toContain("total agents,11");
+    expect(output).toContain("codex: 10");
+    writeFileSync(comm, readFileSync(comm, "utf8").replaceAll(" S ", " R "));
+    expect((await run(["capacity", "check"])).exitCode).toBe(1);
+  });
+
   it("lists the counted invocation root in --json", async () => {
     const { output, exitCode } = await run(["capacity", "--json"]);
     expect(exitCode).toBe(0);
@@ -404,12 +434,13 @@ describe("capacity worker-root audit trail", () => {
       roots: Array<{ pid: number; comm: string; match: string; via: string }>;
     };
     expect(parsed.measured.agents).toBe(1);
-    expect(parsed.roots).toEqual([{ pid: 100, comm: "node", match: "codex", via: "argv" }]);
+    expect(parsed.roots).toEqual([{ pid: 100, comm: "node", match: "codex", via: "argv", state: "active", stateReason: "unmeasured" }]);
   });
 
   it("prints a roots[] TOON block", async () => {
     const { output } = await run(["capacity"]);
-    expect(output).toContain("roots[1]{pid,comm,match,via}:");
+    expect(output).toContain("roots[1]{pid,comm,match,via,state,stateReason}:");
     expect(output).toContain("100,node,codex,argv");
+    expect(output).not.toContain("idleByAdapter:");
   });
 });

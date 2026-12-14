@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { readOrcaActivity, type OrcaActivity } from "./orca.js";
+import { runText } from "./probe.js";
 
 /**
  * Machine-capacity probes, ported from firstmate's `bin/fm-capacity-lib.sh`
@@ -16,12 +18,8 @@ import { spawnSync } from "node:child_process";
  *    <20 warn, else critical). Unreadable means `unknown`.
  *  - swap: macOS `vm.swapusage` + `vm_stat` Swapouts; Linux /proc/meminfo
  *    SwapTotal/SwapFree + /proc/vmstat pswpout.
- *  - worker-root agents: usage-axi's invocation-root rule (`readFleet` in its
- *    `src/sources/machine.ts`) over two `ps` snapshots, excluding this
- *    process's own probe tree. A matching descendant of a matching ancestor
- *    collapses into that ancestor's root, and Cursor private-worker /
- *    worker-start daemons are excluded, so `agents` counts harness
- *    invocations, not matching processes.
+ *  - workers: mirror usage-axi invocation roots, with Orca state and
+ *    sampled process activity. Only active roots count against the ceiling.
  *  - suite count: running test-suite roots in `ps args`. A test runner whose
  *    ancestor is also a test runner (`npm test` -> `sh -c vitest` -> `node
  *    vitest`) collapses into that ancestor, so one run counts once.
@@ -33,8 +31,16 @@ import { spawnSync } from "node:child_process";
 
 export type MemoryPressureLevel = "normal" | "warn" | "critical" | null;
 
-export interface MachineGauges {
+export interface WorkerGauges {
   agents: number | null;
+  totalAgents?: number | null;
+  idleAgents?: number | null;
+  idleByAdapter?: Record<string, number> | null;
+  excludedHelpers?: number | null;
+  roots?: AgentRoot[];
+}
+
+export interface MachineGauges extends WorkerGauges {
   loadPerCore: number | null;
   memoryFreePct: number | null;
   memoryPressure: MemoryPressureLevel;
@@ -44,8 +50,6 @@ export interface MachineGauges {
   suiteSlotFree: boolean | null;
   /** Running test-suite roots (one per run, not per child process). */
   suiteCount?: number | null;
-  /** Additive: the counted invocation roots behind `agents`, audit trail only. */
-  roots?: AgentRoot[];
   /** Configured llama.cpp --parallel ceiling (adi1 qwen38fn). Default 2. */
   llamaParallel: number | null;
   llamaSlotsTotal: number | null;
@@ -54,12 +58,19 @@ export interface MachineGauges {
   llamaSlotFree: boolean | null;
 }
 
-/** One counted invocation root: identity only, never the argv body. */
+const ROOT_REASONS = [
+  "orca-working", "orca-active", "orca-done", "orca-idle",
+  "runnable", "cpu-delta", "active-descendant", "idle-orphan", "quiet", "unmeasured",
+] as const;
+
+/** Legacy fixture roots have no state. Live roots never include the argv body. */
 export interface AgentRoot {
   pid: number;
   comm: string;
   match: string;
   via: "comm" | "argv";
+  state?: "active" | "idle";
+  stateReason?: (typeof ROOT_REASONS)[number];
 }
 
 const WORKER_NAMES = [
@@ -75,16 +86,11 @@ const WORKER_NAMES = [
   "copilot",
   "muse",
   "agy",
+  "vibe",
+  "mistral-vibe",
 ];
 
-/**
- * Worker names that match only exactly: as the whole comm, or as a whole
- * path/word component of an interpreter's argv. `vibe` is in this list
- * because the Vibe desktop app ships `vibe-app-server` and `vibe-kanban`
- * daemons that would otherwise match a `vibe-` prefix; they are app
- * services, not coding-agent invocations.
- */
-const EXACT_WORKER_NAMES = ["vibe"];
+const EXACT_WORKER_NAMES = new Set(["vibe", "mistral-vibe"]);
 
 /**
  * The worker names a harness's invocation roots are counted under. Most
@@ -92,7 +98,7 @@ const EXACT_WORKER_NAMES = ["vibe"];
  * `cursor` as `cursor-agent`.
  */
 const HARNESS_WORKER_NAMES: Record<string, string[]> = {
-  "mistral-vibe": ["vibe"],
+  "mistral-vibe": ["vibe", "mistral-vibe"],
   cursor: ["cursor-agent"],
 };
 
@@ -113,23 +119,11 @@ export function countHarnessWorkers(
 ): number | null {
   if (!gauges.roots) return null;
   const names = new Set(harnessWorkerNames(harness));
-  return gauges.roots.filter((root) => names.has(root.match)).length;
+  return gauges.roots.filter((root) => root.state !== "idle" && names.has(root.match)).length;
 }
 
 const TEST_RUNNER_RE =
   /(?:^|[\s/])(vitest|jest|mocha|ava|tap|pytest|phpunit|rspec|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn (?:run )?test|bun (?:run )?test|deno test|gradle (?:run )?test|mvn (?:run )?test)(?:$|[\s])/;
-
-function runText(file: string, args: string[], timeoutMs = 2000): string | null {
-  const result = spawnSync(file, args, {
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.error || result.status !== 0) return null;
-  const text = (result.stdout ?? "").trim();
-  return text.length ? text : null;
-}
 
 function readProc(path: string): string | null {
   try {
@@ -191,16 +185,24 @@ export function swapPercent(totalMb: number | null, usedMb: number | null): numb
   return roundPct((usedMb / totalMb) * 100);
 }
 
-function parsePs(line: string): { pid: number; ppid: number; rss: number; comm: string } | null {
-  const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
-  if (!match) return null;
-  return { pid: Number(match[1]), ppid: Number(match[2]), rss: Number(match[3]), comm: match[4] };
-}
+type ProcessRow = {
+  pid: number;
+  ppid: number;
+  rss: number;
+  comm: string;
+  stat?: string;
+  cpuMs?: number;
+};
 
-function argvFrom(line: string): { pid: number; args: string } | null {
-  const match = line.match(/^\s*(\d+)\s+(.*)$/);
+function parsePs(line: string): ProcessRow | null {
+  // Old captures end in comm alone. Live ps adds stat and cumulative CPU time
+  // (Darwin mm:ss.cc, Linux [days-]hh:mm:ss) before the unbounded path.
+  const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\S+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s+)?(.+)$/);
   if (!match) return null;
-  return { pid: Number(match[1]), args: match[2] };
+  const [, pid, ppid, rss, stat, days, hours, minutes, seconds, comm] = match;
+  const cpuMs = stat ? Math.round(1000 * (Number(days ?? 0) * 86400 +
+    Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(seconds))) : undefined;
+  return { pid: Number(pid), ppid: Number(ppid), rss: Number(rss), comm, stat, cpuMs };
 }
 
 function baseName(path: string): string {
@@ -212,13 +214,14 @@ function baseName(path: string): string {
  * The adapter a command basename names, if any: an exact adapter name, or an
  * adapter followed by `-`, `_`, or `.` (e.g. `codex.js`, `muse-bin-1`). Exact
  * equality is checked across the whole list first so `pi-signed` resolves to
- * itself rather than to the `pi` prefix, and the exact-only names match
- * nothing beyond themselves (`vibe-app-server` is not a `vibe` worker).
+ * itself rather than to the `pi` prefix. Names in EXACT_WORKER_NAMES never get
+ * the prefix extension, so `vibe-app-server` does not read as `vibe`.
  * Deliberately not a bare substring: `pip` must never read as `pi`.
  */
 function namesWorkerMatch(value: string): string | null {
-  if (WORKER_NAMES.includes(value) || EXACT_WORKER_NAMES.includes(value)) return value;
+  if (WORKER_NAMES.includes(value)) return value;
   for (const name of WORKER_NAMES) {
+    if (EXACT_WORKER_NAMES.has(name)) continue;
     if (value.startsWith(`${name}-`) || value.startsWith(`${name}_`) || value.startsWith(`${name}.`)) {
       return name;
     }
@@ -226,23 +229,24 @@ function namesWorkerMatch(value: string): string | null {
   return null;
 }
 
-/**
- * The adapter named as a whole path or word component of an interpreter's argv,
- * anchored on both sides for the same reason (`python -m pi` matches; the `pi`
- * inside `pip` does not). Prefix-matchable names also accept a following `-`,
- * `_`, `.`, or `/`; exact-only names require the component to be exactly the
- * name, so `.../vibe-kanban/server.js` does not read as a `vibe` worker.
- */
+/** Exact-only names match the interpreter command, never a later project path. */
 function argvNamesWorkerMatch(value: string): string | null {
+  const command = value.trim().split(/\s+/).slice(1).find((token) => !token.startsWith("-"));
   for (const name of WORKER_NAMES) {
+    if (EXACT_WORKER_NAMES.has(name)) {
+      if (command !== undefined && baseName(command) === name) return name;
+      continue;
+    }
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`(^|/|\\s)${escaped}([-_./]|\\s|$)`).test(value)) return name;
   }
-  for (const name of EXACT_WORKER_NAMES) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (new RegExp(`(^|/|\\s)${escaped}(/|\\s|$)`).test(value)) return name;
-  }
   return null;
+}
+
+function argvFrom(line: string): { pid: number; args: string } | null {
+  const match = line.match(/^\s*(\d+)\s+(.*)$/);
+  if (!match) return null;
+  return { pid: Number(match[1]), args: match[2] };
 }
 
 /**
@@ -300,8 +304,7 @@ export function processTreePids(commSnapshot: string | null, rootPid: number): S
 }
 
 /** The result of one fleet reading over two ps snapshots. */
-export type FleetReading = {
-  agents: number | null;
+export type FleetReading = Required<Omit<WorkerGauges, "roots">> & {
   procs: number | null;
   residentMb: number | null;
   /**
@@ -311,55 +314,94 @@ export type FleetReading = {
   roots: AgentRoot[] | null;
 };
 
-/**
- * Invocation-root fleet reading, ported from usage-axi's `readFleet` (its
- * `src/sources/machine.ts`) so the router's count matches usage-axi's exactly:
- * a matching pid whose ancestor also matches collapses into that ancestor
- * (one harness invocation is one root, however many of its own child
- * processes independently match), and Cursor private-worker / worker-start
- * daemons are excluded as service daemons, not task sessions. `procs` and
- * `residentMb` sum the whole tree under each remaining root. `roots` lists
- * every counted invocation so `agents` is auditable.
- *
- * `excludePids` drops this process's own transient probe tree only (see
- * `processTreePids`); it must never exclude an unrelated agent.
- *
- * When the argv snapshot is missing, `agents`/`procs`/`residentMb` still
- * come from the comm snapshot (usage-axi parity, so the agent ceiling keeps
- * applying), but `roots` is `null`: the root list would miss
- * interpreter-hosted workers, so it is unreadable rather than partial.
- */
+type Invocation = Pick<AgentRoot, "pid" | "comm" | "match" | "via">;
+
+function isOpenCodeService(args: string, comm: string): boolean {
+  // ps flattens argv, so the executable path may contain spaces. Inspect only
+  // the first command, even when a run prompt mentions another invocation.
+  const executable = args.startsWith(comm) && (args.length === comm.length || /\s/.test(args[comm.length]))
+    ? comm
+    : args.match(/^(?:opencode|.*?\/opencode)(?=\s)/)?.[0];
+  if (!executable) return false;
+  const [command, ...options] = args.slice(executable.length).trim().split(/\s+/);
+  if (command !== "serve") return false;
+  for (const option of options) {
+    if (option === "--") break;
+    if (option === "--service") return true;
+  }
+  return false;
+}
+
+function sameProcess(first: ProcessRow, later?: ProcessRow): later is ProcessRow {
+  return later !== undefined && first.ppid === later.ppid && first.comm === later.comm;
+}
+
+function activity(row: ProcessRow, args?: string, later?: ProcessRow): "runnable" | "cpu-delta" | undefined {
+  if (baseName(row.comm) === "opencode" && args && isOpenCodeService(args, row.comm)) return;
+  if (row.stat?.startsWith("R")) return "runnable";
+  // A single Darwin accounting tick can be an idle prompt repaint.
+  if (sameProcess(row, later) && row.cpuMs !== undefined && later.cpuMs !== undefined &&
+      later.cpuMs - row.cpuMs >= 20) return "cpu-delta";
+}
+
+function processArgs(snapshot?: string | null): Map<number, string> {
+  const argv = new Map<number, string>();
+  for (const line of (snapshot ?? "").split("\n")) {
+    const parsed = argvFrom(line);
+    if (parsed) argv.set(parsed.pid, parsed.args);
+  }
+  return argv;
+}
+
+/** Resolve each sample through its own parent chain, stopping at desktop helpers. */
+function workerRoot(
+  row: ProcessRow,
+  processes: ReadonlyMap<number, ProcessRow>,
+  roots: ReadonlySet<number>,
+): ProcessRow | undefined {
+  let current: ProcessRow | undefined = row;
+  for (let depth = 0; current && depth < 64; depth += 1) {
+    if (current.comm.includes("/ChatGPT.app/Contents/")) return;
+    if (roots.has(current.pid)) return current;
+    current = processes.get(current.ppid);
+  }
+}
+
+/** Collapse matching descendants before attributing activity. Resource totals
+ * cover the entire retained fleet, including idle invocations. */
 export function readFleet(
   commSnapshot: string | null,
   argvSnapshot: string | null,
   excludePids: ReadonlySet<number> = new Set(),
+  laterSnapshot?: string | null,
+  orca?: OrcaActivity,
+  laterArgvSnapshot?: string | null,
 ): FleetReading {
-  // No comm snapshot: nothing can be counted at all.
-  if (!commSnapshot) return { agents: null, procs: null, residentMb: null, roots: null };
-  // A missing argv snapshot still leaves the comm-based agent count intact
-  // (matching usage-axi's readFleet, so the global agent ceiling keeps
-  // applying), but the invocation-root list is unreadable: interpreter-
-  // hosted workers (node/python running an agent) would be silently missed,
-  // so roots is null, never a partial list, and root-counting callers fail
-  // closed.
-  const argvMissing = !argvSnapshot;
-  const argv = new Map<number, string>();
-  for (const line of (argvSnapshot ?? "").split("\n")) {
-    const parsed = argvFrom(line);
-    if (parsed) argv.set(parsed.pid, parsed.args);
+  if (!commSnapshot) return {
+    agents: null, totalAgents: null, idleAgents: null, excludedHelpers: null,
+    idleByAdapter: null, procs: null, residentMb: null, roots: null,
+  };
+  const later = new Map<number, ProcessRow>();
+  for (const line of (laterSnapshot ?? "").split("\n")) {
+    const row = parsePs(line);
+    if (row && !excludePids.has(row.pid)) later.set(row.pid, row);
   }
+  const argv = processArgs(argvSnapshot);
+  const laterArgv = processArgs(laterArgvSnapshot);
   const parent = new Map<number, number>();
-  const size = new Map<number, number>();
-  const known: number[] = [];
+  const processes = new Map<number, ProcessRow>();
+  const desktop = new Set<number>();
+  const providers = new Set<number>();
   const daemons = new Set<number>();
-  const matches: AgentRoot[] = [];
+  const matches: Invocation[] = [];
   for (const line of commSnapshot.split("\n")) {
     const parsed = parsePs(line);
     if (!parsed || excludePids.has(parsed.pid)) continue;
     parent.set(parsed.pid, parsed.ppid);
-    size.set(parsed.pid, parsed.rss);
-    known.push(parsed.pid);
+    processes.set(parsed.pid, parsed);
     const base = baseName(parsed.comm);
+    if (parsed.comm.includes("/ChatGPT.app/Contents/")) desktop.add(parsed.pid);
+    if (base === "orca-provider-exec") providers.add(parsed.pid);
     let match = namesWorkerMatch(base);
     let via: AgentRoot["via"] = "comm";
     if (!match && (base.startsWith("node") || base.startsWith("python"))) {
@@ -374,32 +416,75 @@ export function readFleet(
     matches.push({ pid: parsed.pid, comm: base, match, via });
   }
   const matching = new Set(matches.map((entry) => entry.pid));
-  const roots = matches.filter(
+  const invocations = matches.filter(
     (entry) => !hasAncestorIn(entry.pid, parent, matching) && !hasAncestorIn(entry.pid, parent, daemons),
   );
-  const root = new Set(roots.map((entry) => entry.pid));
+  const workers = invocations.filter(
+    ({ pid }) => !desktop.has(pid) && !hasAncestorIn(pid, parent, desktop),
+  );
+  const rootPids = new Set(workers.map(({ pid }) => pid));
+  const descendants = new Set<number>();
   let residentKb = 0;
   let procs = 0;
-  for (const pid of known) {
-    // Walk to an invocation root. The depth cap keeps a corrupt or cyclic
-    // snapshot from spinning.
-    let current = pid;
-    for (let depth = 0; depth < 64; depth += 1) {
-      if (root.has(current)) {
-        residentKb += size.get(pid) ?? 0;
-        procs += 1;
-        break;
-      }
-      const next = parent.get(current);
-      if (next === undefined) break;
-      current = next;
-    }
+  for (const row of processes.values()) {
+    const root = workerRoot(row, processes, rootPids);
+    if (root === undefined) continue;
+    residentKb += row.rss;
+    procs += 1;
+    if (row !== root && activity(row, argv.get(row.pid), later.get(row.pid))) descendants.add(root.pid);
   }
+
+  // Attribute runnable tools using the later tree, even if a wrapper was
+  // created or reparented between samples. Resource totals stay on sample one.
+  const runnableRoots = new Set<number>();
+  for (const row of later.values()) {
+    if (!activity(row, laterArgv.get(row.pid) ?? argv.get(row.pid))) continue;
+    const root = workerRoot(row, later, rootPids);
+    if (!root || !sameProcess(root, processes.get(root.pid))) continue;
+    if (row === root) runnableRoots.add(root.pid);
+    else descendants.add(root.pid);
+  }
+
+  const structured = new Map<string, Set<number>>();
+  for (const { pid, match } of workers) {
+    if (!hasAncestorIn(pid, parent, providers)) continue;
+    const group = structured.get(match) ?? new Set<number>();
+    group.add(pid);
+    structured.set(match, group);
+  }
+  const roots = workers.map((worker): AgentRoot => {
+    const { pid, match } = worker;
+    const row = processes.get(pid)!;
+    let session = orca?.panes.get(pid);
+    let ancestor: number | undefined = row.ppid;
+    for (let depth = 0; !session && ancestor !== undefined && depth < 64; depth += 1) {
+      session = orca?.panes.get(ancestor);
+      ancestor = parent.get(ancestor);
+    }
+    const chat = orca?.chats.get(match);
+    const group = structured.get(match);
+    if (!session && chat && group?.has(pid) && group.size === chat.count) {
+      session = chat.state;
+    }
+    if (session === "working" || session === "active") {
+      return { ...worker, state: "active", stateReason: `orca-${session}` };
+    }
+    if (!session) {
+      const own = runnableRoots.has(pid) ? "runnable" : activity(row, argv.get(pid), later.get(pid));
+      const reason = own ?? (descendants.has(pid) ? "active-descendant" : !row.stat ? "unmeasured" : undefined);
+      if (reason) return { ...worker, state: "active", stateReason: reason };
+    }
+    return {
+      ...worker, state: "idle",
+      stateReason: session ? `orca-${session}` : row.ppid === 1 ? "idle-orphan" : "quiet",
+    };
+  });
   return {
-    agents: roots.length,
-    procs,
-    residentMb: Math.floor(residentKb / 1024),
-    roots: argvMissing ? null : roots,
+    ...summarizeRoots(roots),
+    excludedHelpers: invocations.length - workers.length,
+    procs, residentMb: Math.floor(residentKb / 1024),
+    // Without argv, interpreter workers may be missing. Fail closed for harness caps.
+    roots: argvSnapshot ? roots : null,
   };
 }
 
@@ -447,35 +532,35 @@ export function countSuiteRoots(
   return roots;
 }
 
-function probeMemoryPressure(): MemoryPressureLevel {
+async function probeMemoryPressure(): Promise<MemoryPressureLevel> {
   const override = process.env["LLM_ROUTER_MEM_PRESSURE"];
   if (override !== undefined) {
     return override === "normal" || override === "warn" || override === "critical"
       ? override
       : null;
   }
-  return pressureFromLevel(runText("sysctl", ["-n", "kern.memorystatus_vm_pressure_level"])) ??
+  return pressureFromLevel(await runText("sysctl", ["-n", "kern.memorystatus_vm_pressure_level"])) ??
     pressureFromText(readProc("/proc/pressure/memory"));
 }
 
-function probeSwap(): { usedPct: number | null; swapouts: number | null } {
+async function probeSwap(): Promise<{ swapUsedPct: number | null; swapouts: number | null }> {
   const total = envNumber("LLM_ROUTER_SWAP_TOTAL_MB");
   const used = envNumber("LLM_ROUTER_SWAP_USED_MB");
   const swapouts = envNumber("LLM_ROUTER_SWAPOUTS");
   if (total !== undefined || used !== undefined || swapouts !== undefined) {
     return {
-      usedPct: swapPercent(total ?? null, used ?? null),
+      swapUsedPct: swapPercent(total ?? null, used ?? null),
       swapouts: swapouts ?? null,
     };
   }
-  const swapusage = runText("sysctl", ["-n", "vm.swapusage"]);
+  const swapusage = await runText("sysctl", ["-n", "vm.swapusage"]);
   if (swapusage) {
     const totalMb = parseMb(swapusage, /total = ([0-9.]+)M/);
     const usedMb = parseMb(swapusage, /used = ([0-9.]+)M/);
-    const vmStat = runText("vm_stat", []);
+    const vmStat = await runText("vm_stat", []);
     const swapoutsMatch = vmStat?.match(/^Swapouts:\s+([\d.]+)/m);
     const out = swapoutsMatch ? Number(swapoutsMatch[1].replace(/\./g, "")) : null;
-    return { usedPct: swapPercent(totalMb, usedMb), swapouts: Number.isFinite(out) ? out : null };
+    return { swapUsedPct: swapPercent(totalMb, usedMb), swapouts: Number.isFinite(out) ? out : null };
   }
   const meminfo = readProc("/proc/meminfo");
   if (meminfo) {
@@ -486,11 +571,11 @@ function probeSwap(): { usedPct: number | null; swapouts: number | null } {
     const vmstat = readProc("/proc/vmstat");
     const pswpout = vmstat?.match(/^pswpout (\d+)/m);
     return {
-      usedPct: swapPercent(totalMb, usedMb),
+      swapUsedPct: swapPercent(totalMb, usedMb),
       swapouts: pswpout ? Number(pswpout[1]) : null,
     };
   }
-  return { usedPct: null, swapouts: null };
+  return { swapUsedPct: null, swapouts: null };
 }
 
 function parseMb(text: string, re: RegExp): number | null {
@@ -505,15 +590,15 @@ function matchKb(text: string, key: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function probeMemoryFreePct(): number | null {
+async function probeMemoryFreePct(): Promise<number | null> {
   const override = envNumber("LLM_ROUTER_MEM_FREE_PCT");
   if (override !== undefined) return override;
   if (process.platform === "darwin") {
-    const report = runText("memory_pressure", ["-Q"]);
+    const report = await runText("memory_pressure", ["-Q"]);
     const match = report?.match(/System-wide memory free percentage:\s*(\d+)%/i);
     if (match) return Number(match[1]);
-    const vmStat = runText("vm_stat", []);
-    const memsize = runText("sysctl", ["-n", "hw.memsize"]);
+    const vmStat = await runText("vm_stat", []);
+    const memsize = await runText("sysctl", ["-n", "hw.memsize"]);
     if (vmStat && memsize) {
       const page = vmStat.match(/page size of (\d+)/);
       const free = vmStat.match(/^Pages free:\s+(\d+)/m);
@@ -534,21 +619,21 @@ function probeMemoryFreePct(): number | null {
   return roundPct((availableKb / totalKb) * 100);
 }
 
-function probeLoadPerCore(): number | null {
+async function probeLoadPerCore(): Promise<number | null> {
   const override = envNumber("LLM_ROUTER_LOAD_PER_CORE");
   if (override !== undefined) return override;
   let cores: number | null = null;
   const coresOverride = envNumber("LLM_ROUTER_CORES");
   if (coresOverride !== undefined) cores = coresOverride;
   if (cores === null || cores === undefined) {
-    const sysctl = runText("sysctl", ["-n", "hw.logicalcpu"]);
-    const nproc = sysctl ?? runText("nproc", []);
+    const sysctl = await runText("sysctl", ["-n", "hw.logicalcpu"]);
+    const nproc = sysctl ?? await runText("nproc", []);
     cores = nproc && /^\d+$/.test(nproc) && Number(nproc) > 0 ? Number(nproc) : null;
   }
   const loadOverride = envNumber("LLM_ROUTER_LOAD1");
   let load: number | null = loadOverride ?? null;
   if (loadOverride === undefined) {
-    const sysctl = runText("sysctl", ["-n", "vm.loadavg"]);
+    const sysctl = await runText("sysctl", ["-n", "vm.loadavg"]);
     const match = sysctl?.match(/\{?\s*([0-9.]+)/);
     if (match) load = Number(match[1]);
     if (load === null) {
@@ -560,24 +645,64 @@ function probeLoadPerCore(): number | null {
   return Math.round((load / cores) * 1000) / 1000;
 }
 
-/** Validate one fixture `roots[]` entry; anything else drops the whole list. */
-function parseFixtureRoots(value: unknown): AgentRoot[] | null {
+/** Retain only the audit fields. Legacy fixtures may lack both state fields. */
+function parseRoots(value: unknown): AgentRoot[] | null {
   if (!Array.isArray(value)) return null;
   const roots: AgentRoot[] = [];
   for (const entry of value) {
     if (!entry || typeof entry !== "object") return null;
-    const item = entry as Record<string, unknown>;
-    if (
-      typeof item.pid !== "number" ||
-      typeof item.comm !== "string" ||
-      typeof item.match !== "string" ||
-      (item.via !== "comm" && item.via !== "argv")
-    ) {
+    const { pid, comm, match, via, state, stateReason } = entry;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !WORKER_NAMES.includes(match) ||
+        typeof comm !== "string" || baseName(comm) !== comm ||
+        (via !== "comm" && via !== "argv")) return null;
+    if (state === undefined && stateReason === undefined) {
+      roots.push({ pid, comm, match, via });
+    } else if ((state === "active" || state === "idle") && ROOT_REASONS.includes(stateReason)) {
+      roots.push({ pid, comm, match, via, state, stateReason });
+    } else {
       return null;
     }
-    roots.push({ pid: item.pid, comm: item.comm, match: item.match, via: item.via });
   }
   return roots;
+}
+
+function parseIdle(idle: unknown): Record<string, number> | null {
+  return idle && typeof idle === "object" && !Array.isArray(idle) ? Object.fromEntries(
+    Object.entries(idle).filter(([name, count]) =>
+      WORKER_NAMES.includes(name) && Number.isSafeInteger(count) && count >= 0),
+  ) : null;
+}
+
+function summarizeRoots(roots: AgentRoot[]) {
+  const idleByAdapter: Record<string, number> = {};
+  let idleAgents = 0;
+  for (const { state, match } of roots) {
+    if (state !== "idle") continue;
+    idleAgents += 1;
+    idleByAdapter[match] = (idleByAdapter[match] ?? 0) + 1;
+  }
+  return { agents: roots.length - idleAgents, totalAgents: roots.length, idleAgents, idleByAdapter };
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Usage telemetry must describe one complete fleet before it can replace local counts. */
+export function completeWorkerReading(machine: Partial<WorkerGauges>): WorkerGauges | null {
+  const { agents, totalAgents, idleAgents, excludedHelpers, idleByAdapter } = machine;
+  if (!isCount(agents) || !isCount(totalAgents) || !isCount(idleAgents) || !isCount(excludedHelpers) ||
+      !idleByAdapter || typeof idleByAdapter !== "object" || Array.isArray(idleByAdapter)) return null;
+  const roots = parseRoots(machine.roots);
+  if (!roots || roots.length !== totalAgents || roots.some((root) => !root.state) ||
+      new Set(roots.map((root) => root.pid)).size !== totalAgents) return null;
+  const expected = summarizeRoots(roots);
+  if (agents !== expected.agents || idleAgents !== expected.idleAgents ||
+      Object.keys(idleByAdapter).length !== Object.keys(expected.idleByAdapter).length ||
+      Object.entries(expected.idleByAdapter).some(([adapter, count]) => idleByAdapter[adapter] !== count)) {
+    return null;
+  }
+  return { ...expected, excludedHelpers, roots };
 }
 
 /** Read a complete gauge fixture from `LLM_ROUTER_MACHINE_JSON`, when set. */
@@ -592,10 +717,16 @@ export function readMachineFixture(): Partial<MachineGauges> | null {
   }
   const num = (key: string): number | null => (typeof raw[key] === "number" ? (raw[key] as number) : null);
   const pressure = raw["memoryPressure"];
-  const roots = parseFixtureRoots(raw["roots"]);
+  const roots = parseRoots(raw["roots"]);
+  const agents = num("agents");
+  const derived = roots && agents === null ? summarizeRoots(roots) : null;
   return {
     ...(roots ? { roots } : {}),
-    agents: num("agents"),
+    agents: agents ?? derived?.agents ?? null,
+    totalAgents: num("totalAgents") ?? derived?.totalAgents ?? null,
+    idleAgents: num("idleAgents") ?? derived?.idleAgents ?? null,
+    excludedHelpers: num("excludedHelpers"),
+    idleByAdapter: parseIdle(raw["idleByAdapter"]) ?? derived?.idleByAdapter ?? null,
     loadPerCore: num("loadPerCore"),
     memoryFreePct: num("memoryFreePct"),
     memoryPressure:
@@ -646,12 +777,12 @@ export function foldLlamaSlots(
   };
 }
 
-function probeLlamaSlots(): {
+async function probeLlamaSlots(): Promise<{
   llamaParallel: number;
   llamaSlotsTotal: number | null;
   llamaSlotsBusy: number | null;
   llamaSlotFree: boolean | null;
-} {
+}> {
   const parallel = llamaParallelCeiling();
   const override = process.env["LLM_ROUTER_LLAMA_SLOTS_BUSY"];
   if (override !== undefined) {
@@ -682,8 +813,7 @@ function probeLlamaSlots(): {
       llamaSlotFree: null,
     };
   }
-  // Synchronous probe via curl so measureMachine stays sync like the other gauges.
-  const body = runText("curl", ["-sf", "--connect-timeout", "1", "--max-time", "2", url], 2500);
+  const body = await runText("curl", ["-sf", "--connect-timeout", "1", "--max-time", "2", url], 2500);
   if (!body) {
     return {
       llamaParallel: parallel,
@@ -704,93 +834,88 @@ function probeLlamaSlots(): {
   }
 }
 
-/**
- * The two `ps` snapshots the worker-root rule reads. `LLM_ROUTER_MACHINE_PS_COMM`
- * / `LLM_ROUTER_MACHINE_PS_ARGV` (both required together, matching usage-axi's
- * `USAGE_AXI_MACHINE_PS_COMM`/`_ARGV`) replay a captured pair instead of
- * spawning `ps`, so a test or an operator can drive `readFleet` from a fixed
- * snapshot, including one captured on another host.
- */
-function psSnapshots(): { comm: string | null; argv: string | null; live: boolean } {
-  const commFile = process.env["LLM_ROUTER_MACHINE_PS_COMM"];
-  const argvFile = process.env["LLM_ROUTER_MACHINE_PS_ARGV"];
-  if (commFile && argvFile) {
-    return { comm: readProc(commFile), argv: readProc(argvFile), live: false };
+const PS_FIELDS = ["-A", "-o", "pid=,ppid=,rss=,stat=,time=,comm="];
+const PS_ARGS = ["-A", "-o", "pid=,args="];
+
+async function sampleLater() {
+  await delay(250);
+  const [comm, argv] = await Promise.all([runText("ps", PS_FIELDS), runText("ps", PS_ARGS)]);
+  return { comm, argv };
+}
+
+async function probeProcesses(fixture: Partial<MachineGauges> | null) {
+  const commFile = process.env.LLM_ROUTER_MACHINE_PS_COMM;
+  const argvFile = process.env.LLM_ROUTER_MACHINE_PS_ARGV;
+  const replay = !!commFile && !!argvFile;
+  const pinned = fixture?.agents ?? envNumber("LLM_ROUTER_FLEET_AGENTS");
+  let suiteCount = fixture?.suiteCount ?? envNumber("LLM_ROUTER_SUITE_COUNT") ?? null;
+  let suiteSlotFree = fixture?.suiteSlotFree ?? envBool("LLM_ROUTER_SUITE_SLOT") ?? null;
+  if (fixture?.suiteSlotFree != null && fixture.suiteCount == null) suiteCount = null;
+
+  // Replayed process tables belong to another moment or host. Never join
+  // their PIDs to local Orca sessions or mix in the fixture's worker counts.
+  const needWorkers = replay || pinned == null;
+  const needSuites = suiteCount === null && suiteSlotFree === null;
+  let workers: WorkerGauges = {
+    agents: pinned ?? null,
+    roots: fixture?.roots,
+    totalAgents: fixture?.totalAgents ?? null,
+    idleAgents: fixture?.idleAgents ?? null,
+    idleByAdapter: fixture?.idleByAdapter ?? null,
+    excludedHelpers: fixture?.excludedHelpers ?? null,
+  };
+  if (needWorkers || needSuites) {
+    const comm = replay ? readProc(commFile) : await runText("ps", PS_FIELDS);
+    const sample = needWorkers && !replay && comm !== null;
+    const [argv, later, orca] = await Promise.all([
+      replay ? readProc(argvFile) : runText("ps", PS_ARGS),
+      sample ? sampleLater() : null,
+      sample && /\borca[- ]/i.test(comm) ? readOrcaActivity() : undefined,
+    ]);
+    const exclude = replay ? new Set<number>() : processTreePids(comm, process.pid);
+    if (needWorkers) {
+      const { agents, roots, totalAgents, idleAgents, idleByAdapter, excludedHelpers } =
+        readFleet(comm, argv, exclude, later?.comm, orca, later?.argv);
+      workers = { agents, roots: roots ?? undefined, totalAgents, idleAgents, idleByAdapter, excludedHelpers };
+    }
+    if (needSuites) {
+      suiteCount = countSuiteRoots(comm, argv, exclude);
+      suiteSlotFree = suiteCount === null ? null : suiteCount === 0;
+    }
   }
+  return { ...workers, suiteCount, suiteSlotFree };
+}
+
+export type LlamaGauges = Pick<MachineGauges,
+  "llamaParallel" | "llamaSlotsTotal" | "llamaSlotsBusy" | "llamaSlotFree">;
+
+export async function measureLlamaSlots(fixture = readMachineFixture()): Promise<LlamaGauges> {
+  const llama = await probeLlamaSlots();
   return {
-    comm: runText("ps", ["-A", "-o", "pid=,ppid=,rss=,comm="]),
-    argv: runText("ps", ["-A", "-o", "pid=,args="]),
-    live: true,
+    llamaParallel: fixture?.llamaParallel ?? llama.llamaParallel,
+    llamaSlotsTotal: fixture?.llamaSlotsTotal ?? llama.llamaSlotsTotal,
+    llamaSlotsBusy: fixture?.llamaSlotsBusy ?? llama.llamaSlotsBusy,
+    llamaSlotFree: fixture?.llamaSlotFree ?? llama.llamaSlotFree,
   };
 }
 
-/**
- * Measure the live machine. When `LLM_ROUTER_MACHINE_JSON` is set, its fields
- * replace the corresponding probes, so a test or diagnostic can drive the
- * decision from fixed numbers.
- */
-export function measureMachine(): MachineGauges {
+/** Measure independent signals concurrently and keep each worker reading intact. */
+export async function measureMachine(): Promise<MachineGauges> {
   const fixture = readMachineFixture();
-  const llama = probeLlamaSlots();
-  const swap =
-    fixture?.swapUsedPct != null && fixture?.swapouts != null
+  const [processes, loadPerCore, memoryFreePct, memoryPressure, swap, llama] = await Promise.all([
+    probeProcesses(fixture),
+    fixture?.loadPerCore ?? probeLoadPerCore(),
+    fixture?.memoryFreePct ?? probeMemoryFreePct(),
+    fixture?.memoryPressure ?? probeMemoryPressure(),
+    fixture?.swapUsedPct != null && fixture.swapouts != null
       ? { swapUsedPct: fixture.swapUsedPct, swapouts: fixture.swapouts }
-      : probeSwapValues();
-  const measured: MachineGauges = {
-    agents: envNumber("LLM_ROUTER_FLEET_AGENTS") ?? null,
-    loadPerCore: fixture?.loadPerCore ?? probeLoadPerCore(),
-    memoryFreePct: fixture?.memoryFreePct ?? probeMemoryFreePct(),
-    memoryPressure: fixture?.memoryPressure ?? probeMemoryPressure(),
-    ...swap,
-    suiteSlotFree: envBool("LLM_ROUTER_SUITE_SLOT") ?? null,
-    suiteCount: envNumber("LLM_ROUTER_SUITE_COUNT") ?? null,
-    llamaParallel: llama.llamaParallel,
-    llamaSlotsTotal: llama.llamaSlotsTotal,
-    llamaSlotsBusy: llama.llamaSlotsBusy,
-    llamaSlotFree: llama.llamaSlotFree,
+      : probeSwap(),
+    measureLlamaSlots(fixture),
+  ]);
+  return {
+    ...processes, loadPerCore, memoryFreePct, memoryPressure,
+    swapUsedPct: fixture?.swapUsedPct ?? swap.swapUsedPct,
+    swapouts: fixture?.swapouts ?? swap.swapouts,
+    ...llama,
   };
-  const hasReplayedPs = Boolean(
-    process.env["LLM_ROUTER_MACHINE_PS_COMM"] && process.env["LLM_ROUTER_MACHINE_PS_ARGV"],
-  );
-  const fixtureSuppliesFleet =
-    fixture !== null &&
-    !hasReplayedPs &&
-    fixture.agents != null &&
-    (fixture.suiteCount != null || fixture.suiteSlotFree != null);
-  if (measured.agents === null && !fixtureSuppliesFleet) {
-    const { comm, argv, live } = psSnapshots();
-    // A replayed snapshot is from another moment (possibly another host), so
-    // its own pids must be counted exactly as captured; only a live reading
-    // excludes this process's own transient probe tree.
-    const exclude = live ? processTreePids(comm, process.pid) : new Set<number>();
-    const fleet = readFleet(comm, argv, exclude);
-    measured.agents = fleet.agents;
-    // An unreadable snapshot carries no root list at all, so the per-harness
-    // worker count stays unreadable (null) instead of counting as 0.
-    measured.roots = fleet.roots ?? undefined;
-    if (measured.suiteCount === null && measured.suiteSlotFree === null) {
-      measured.suiteCount = countSuiteRoots(comm, argv, exclude);
-      measured.suiteSlotFree = measured.suiteCount === null ? null : measured.suiteCount === 0;
-    }
-  }
-  if (!fixture) return measured;
-  // A fixture written before `suiteCount` pins only the boolean; it must not
-  // inherit the live count (the test runner running this very suite).
-  if (fixture.suiteSlotFree != null && fixture.suiteCount == null) measured.suiteCount = null;
-  return { ...measured, ...stripNulls(fixture) };
-}
-
-function probeSwapValues(): { swapUsedPct: number | null; swapouts: number | null } {
-  const { usedPct, swapouts } = probeSwap();
-  return { swapUsedPct: usedPct, swapouts };
-}
-
-function stripNulls(partial: Partial<MachineGauges>): Partial<MachineGauges> {
-  const out: Partial<MachineGauges> = {};
-  for (const [key, value] of Object.entries(partial)) {
-    if (value !== null && value !== undefined) {
-      (out as Record<string, unknown>)[key] = value;
-    }
-  }
-  return out;
 }

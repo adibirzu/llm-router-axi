@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { WorkerGauges } from "./machine.js";
 
 /**
  * A faithful TypeScript port of `bin/fm-dispatch-select.mjs`'s subscription
@@ -101,8 +102,7 @@ export interface QuotaTelemetry {
   [key: string]: unknown;
 }
 
-export interface MachineTelemetry {
-  agents?: number | null;
+export interface MachineTelemetry extends Partial<WorkerGauges> {
   agentCeiling?: number;
   loadPerCore?: number | null;
   memoryFreePct?: number | null;

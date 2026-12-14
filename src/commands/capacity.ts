@@ -33,10 +33,10 @@ description:
                      default the adi1 /slots endpoint) is busy.
   check exits 1 when the selected purpose has no headroom; a bare spawn report
   exits 0.
-gauges: free memory percent, memory pressure level, swap in use, worker-root
-        agent count, load per core, running test suites against
-        maxConcurrentSuites, llama.cpp parallel slots busy/total. Each counted worker-root agent is listed
-        in roots[] (pid, comm, matched adapter, via) so the count is auditable.
+gauges: free memory percent, memory pressure level, swap in use, active worker
+        count, load per core, running test suites against
+        maxConcurrentSuites, llama.cpp parallel slots busy/total. The report lists
+        active and idle roots with state and stateReason, plus excluded helpers.
 inputs:
   check                         verify only; exit 1 when the selected purpose
                                 would refuse
@@ -75,7 +75,7 @@ export async function capacityCommand(args: string[]): Promise<string> {
     ]);
   }
 
-  const gauges = measureMachine();
+  const gauges = await measureMachine();
   const verdict = evaluateGauges(read.policy, gauges, purpose);
   const signals = signalRows(read.policy, gauges, verdict, purpose);
   const roots = gauges.roots ?? [];
@@ -100,6 +100,8 @@ export async function capacityCommand(args: string[]): Promise<string> {
       },
     },
     { signals },
+    gauges.idleByAdapter && Object.keys(gauges.idleByAdapter).length > 0
+      ? { idleByAdapter: gauges.idleByAdapter } : undefined,
     roots.length ? { roots } : undefined,
     helpBlock([
       "Run `llm-router-axi route --kind ship --difficulty medium --surface backend --flags` to dispatch",
@@ -152,6 +154,13 @@ function signalRows(
       wanted: `under ${settings.agentCeiling}`,
       verdict: status("-agent ceiling"),
     },
+    ...([
+      ["total agents", gauges.totalAgents],
+      ["idle agents", gauges.idleAgents],
+      ["excluded helpers", gauges.excludedHelpers],
+    ] as const).map(([signal, count]) => ({
+      signal, measured: count ?? "unknown", wanted: "context only", verdict: "context",
+    })),
     {
       signal: "load per core",
       measured: gauges.loadPerCore ?? "unknown",

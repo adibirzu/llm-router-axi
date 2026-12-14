@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
+import { capacityVerdict } from "./capacity.js";
 import {
   applyAfterExpiry,
   cancelReservationSafely,
@@ -24,8 +25,8 @@ import { candidateToProfile, loadUsage } from "./usage.js";
  * worker-start`: a worker spawn is admitted only when the requested agent is
  * not fenced out of the target project, not under a manual admission hold
  * (declared or resolved identity), and the resolved policy candidate is inside
- * the daily ceiling. A permitted start is reserved atomically, the real orca
- * binary runs with the approved model bound, and a failed child rolls the
+ * the daily ceiling and machine spawn limits. A permitted start is reserved
+ * atomically. Orca runs with the approved model, and a failed child rolls the
  * reservation back via the ledger-only cancellation path. Every other orca
  * invocation (including `--terminal` / `--terminal=...` reuse) passes through
  * untouched.
@@ -688,6 +689,11 @@ export async function guardMainWithExit(
         : {}),
       next: nextLane(policy, quota, now, project, localGateway, requested),
     });
+  }
+
+  const capacity = await capacityVerdict(policy, quota);
+  if (!capacity.ok) {
+    return refuse({ code: "CAPACITY_REFUSED", reason: capacity.reasons[0], capacity, next: null });
   }
 
   let admitted: LaneVerdict = verdict;

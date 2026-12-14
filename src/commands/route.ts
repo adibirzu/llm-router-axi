@@ -160,6 +160,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       await runRouteShadow(
         {
           policy: evaluation.policy,
+          gauges: evaluation.gauges,
           kind: target.kind,
           difficulty: target.difficulty,
           ...(surface ? { surface } : {}),

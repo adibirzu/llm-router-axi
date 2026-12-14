@@ -110,8 +110,8 @@ carries no quota figure at all (no numeric \`percentRemaining\`,
 \`percentUsed\`, or \`credits.remaining\`, semantics not \`known\`) it is
 admitted at cost 0, always ranked after every
 candidate with a real quota percentage (never through \`preferExpiring\`), and
-refused when \`maxConcurrent\` or more workers of its harness are already
-running (the cap counts the worker being started and is best-effort, not a
+refused when \`maxConcurrent\` or more workers of its harness are active
+(the cap counts the worker being started and is best-effort, not a
 hard reservation), when the worker count is unreadable, when the telemetry is
 missing or stale, or when it exposes a paid cost above 0. The default is off.
 A pick admitted that way — and only such a pick — adds
@@ -161,7 +161,10 @@ otherwise have been refused, appends a credential-free audit record under
 \`fallbackLanes\` step-down, so \`fm-model-fallback.sh\` can read it. \`capacity\`
 reports the machine gauges (memory free percent, memory pressure, swap, agent
 count, load, running test suites, llama.cpp parallel slots busy/total) against the
-policy thresholds. Spawn admission (the default, and the only thing \`route\`
+policy thresholds. Only active workers count toward \`agentCeiling\`.
+Use \`capacity check --json\` to see \`totalAgents\`, \`idleAgents\`, \`idleByAdapter\`,
+\`excludedHelpers\`, and each root's \`state\` and \`stateReason\`.
+Spawn admission (the default, and the only thing \`route\`
 uses) never refuses because a test suite is running or a llama slot is busy;
 \`capacity --for suite\` is the gate a suite start calls, and it refuses when the
 running suite count (one per run, not per child process) reaches

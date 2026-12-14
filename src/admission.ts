@@ -1,6 +1,6 @@
 import { AxiError } from "axi-sdk-js";
 
-import { capacityVerdict, localSlotRefusal, type CapacityVerdict } from "./capacity.js";
+import { evaluateGauges, llamaSlotRefusal, localSlotRefusal, mergeGauges, type CapacityVerdict } from "./capacity.js";
 import {
   applyAfterExpiry,
   cancelReservationSafely,
@@ -11,6 +11,7 @@ import {
   type LedgerReservation,
 } from "./daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway } from "./local-gateway.js";
+import type { LlamaGauges } from "./machine.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import type { Difficulty, Kind, Policy } from "./policy/types.js";
 import { selectProfiles, type EngineProfile, type QuotaRead } from "./selector.js";
@@ -210,7 +211,8 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       };
     }
 
-    const capacity = capacityVerdict(policy, quota);
+    const gauges = await mergeGauges(quota);
+    const capacity = evaluateGauges(policy, gauges);
     if (!capacity.ok) {
       const warning = releaseReservation();
       return {
@@ -219,7 +221,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       };
     }
 
-    const localRefusal = localSlotRefusal(policy, quota, [profile]);
+    const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
     const selection = selectProfiles({
       profiles: [profile],
       quota,
@@ -241,7 +243,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       return {
         ...refuse(undefined, evaluation?.detail ?? selection.reason ?? "refused", false),
         ...(warning ? { cleanupWarning: warning } : {}),
-        next: await nextLane(policy, alternatives, quota, now, request.project),
+        next: await nextLane(policy, alternatives, quota, now, request.project, gauges),
       };
     }
 
@@ -269,6 +271,7 @@ async function nextLane(
   quota: QuotaRead,
   now: number,
   project?: string,
+  gauges?: LlamaGauges,
 ): Promise<AdmitCandidate | null> {
   if (alternatives.length === 0) return null;
   const fence = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
@@ -311,7 +314,7 @@ async function nextLane(
     state: emptyState(),
     home: "",
     ranks: profiles.map((_, index) => index),
-    localRefusal: localSlotRefusal(policy, quota, profiles),
+    localRefusal: await localSlotRefusal(policy, quota, profiles, gauges),
     localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
   });
   const selected = selection.selected;

@@ -3,7 +3,6 @@ import { AxiError } from "axi-sdk-js";
 import {
   evaluateGauges,
   llamaSlotRefusal,
-  mergeGauges,
   type CapacityVerdict,
 } from "./capacity.js";
 import {
@@ -14,7 +13,7 @@ import {
 } from "./daily-ceiling.js";
 import { candidateFamilies, type Family } from "./families.js";
 import { localGatewayRefusal, type LocalGatewayVerdict } from "./local-gateway.js";
-import { countHarnessWorkers } from "./machine.js";
+import { countHarnessWorkers, type MachineGauges } from "./machine.js";
 import { resolveLaneCandidates } from "./policy/index.js";
 import type {
   ApprovalPolicy,
@@ -140,6 +139,7 @@ export type LaneTarget =
   | { seat: Seat; difficulty?: Difficulty; kind?: Kind };
 
 type RouteLaneParams = LaneTarget & {
+  gauges: MachineGauges;
   policy: Policy;
   project?: string;
   /** Vendor families no candidate may belong to (the author's, for a review). */
@@ -359,7 +359,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     }
   }
 
-  const gauges = mergeGauges(quota);
+  const { gauges } = params;
   // The opt-in unknown-quota admissions: each open candidate that declared
   // one is priced at cost 0 when its fresh telemetry carries no quota data,
   // capped by the machine count of its harness's running workers. The count

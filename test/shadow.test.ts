@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { measureMachine } from "../src/machine.js";
 import { main } from "../src/cli.js";
 import { recordCommand } from "../src/commands/record.js";
 import { routeCommand } from "../src/commands/route.js";
@@ -472,6 +473,7 @@ describe("shadow on: records descriptors, never changes the decision", () => {
 
     await runRouteShadow(
       {
+        gauges: await measureMachine(),
         policy,
         kind: "ship",
         difficulty: "medium",

@@ -200,6 +200,30 @@ describe("unknown-quota lane routing", () => {
     expect(result.output).toContain("maxConcurrent");
   });
 
+  it("uses the same active worker reading for route and check despite stale local roots", async () => {
+    const policy = vibePolicy();
+    (policy.candidateGroups as Json).workers = [VIBE_UNKNOWN_QUOTA];
+    sandbox.writePolicy(policy);
+    useMachine([vibeRoot(11), vibeRoot(12)]);
+    const path = sandbox.writeJson("usage.json", usage([UNKNOWN_MISTRAL], {
+      agents: 1, totalAgents: 2, idleAgents: 1, idleByAdapter: { vibe: 1 }, excludedHelpers: 1,
+      roots: [
+        { ...vibeRoot(21), state: "active", stateReason: "orca-working" },
+        { ...vibeRoot(22), state: "idle", stateReason: "quiet" },
+      ],
+    }));
+    const routed = await routeJson(path);
+    expect(routed.exitCode).toBe(0);
+    expect(routed.json.unknownQuota).toEqual({ maxConcurrent: 2, runningWorkers: 1 });
+    expect(routed.json.capacity).toMatchObject({ measured: { agents: 1, totalAgents: 2, idleAgents: 1 } });
+    const checked = await run([
+      "check", "--harness", "mistral-vibe", "--model", "mistral-large-4-0",
+      "--usage-json", path, "--now", NOW, "--json",
+    ]);
+    expect(checked.exitCode, checked.output).toBe(0);
+    expect(JSON.parse(checked.output).allowed).toBe(true);
+  });
+
   it("admits below the cap (one of two slots taken)", async () => {
     sandbox.writePolicy(vibePolicy());
     useMachine([vibeRoot(11)]);

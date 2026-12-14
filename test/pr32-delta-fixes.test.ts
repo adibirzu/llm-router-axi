@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { measureMachine } from "../src/machine.js";
 import { evaluateDescriptor } from "../src/commands/evaluate.js";
 import { routeCommand } from "../src/commands/route.js";
 import {
@@ -143,7 +144,6 @@ function fixture(rows: unknown[], name = "usage.json"): string {
 
 async function withGuardEnv<T>(fn: () => Promise<T>): Promise<T> {
   process.env.ORCA_REAL_BIN = "/mock/orca";
-  process.env.LLM_ROUTER_MACHINE_JSON = "";
   try {
     return await fn();
   } finally {
@@ -1174,7 +1174,6 @@ describe("Confirmed same-head CodeRabbit Majors", () => {
           XDG_STATE_HOME: join(sandbox.dir(), "state"),
           LLM_ROUTER_USAGE_CACHE: cachePath,
           LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
-          LLM_ROUTER_MACHINE_JSON: "",
         },
       },
     );
@@ -1183,11 +1182,12 @@ describe("Confirmed same-head CodeRabbit Majors", () => {
     expect(parsed).toMatchObject({ allowed: true, agent: "claude", harness: "claude" });
   });
 
-  it("7.5: keeps routeLane with reserve: false strictly read-only with zero ledger writes", () => {
+  it("7.5: keeps routeLane with reserve: false strictly read-only with zero ledger writes", async () => {
     const policy = withCeiling(basePolicy([CLAUDE_CAND, LOCAL_CAND])) as unknown as Policy;
     expect(existsSync(ledgerPath())).toBe(false);
 
     const result = routeLane({
+      gauges: await measureMachine(),
       policy,
       kind: "ship",
       difficulty: "medium",

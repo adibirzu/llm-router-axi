@@ -600,7 +600,6 @@ function childEnv(): NodeJS.ProcessEnv {
     XDG_CONFIG_HOME: join(sandbox.dir(), "config"),
     XDG_STATE_HOME: join(sandbox.dir(), "state"),
     LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
-    LLM_ROUTER_MACHINE_JSON: "",
   };
 }
 
@@ -1013,7 +1012,6 @@ function guardCache(rows: unknown[]): string {
 
 async function withGuardEnv<T>(fn: () => Promise<T>): Promise<T> {
   process.env.ORCA_REAL_BIN = "/mock/orca";
-  process.env.LLM_ROUTER_MACHINE_JSON = "";
   try {
     return await fn();
   } finally {
@@ -1038,6 +1036,37 @@ describe("orca-worker-guard", () => {
       },
     };
   }
+
+  it("gates worker starts on active roots before reserving or spawning", async () => {
+    const { guardMainWithExit } = await import("../src/orca-guard.js");
+    const policy = guardPolicy();
+    (policy.capacity as Json).agentCeiling = 2;
+    writePolicy(policy);
+    const log: SpawnRecord[] = [];
+    await withGuardEnv(async () => {
+      const start = (agents: number) => {
+        process.env.LLM_ROUTER_USAGE_CACHE = sandbox.writeJson("active-cache.json", {
+          schemaVersion: 5, generatedAt: GENERATED_AT, providers: [cappedRow(8)],
+          machine: {
+            ...HEALTHY_MACHINE, agents, totalAgents: 3, idleAgents: 3 - agents,
+            excludedHelpers: 2, idleByAdapter: { claude: 3 - agents },
+            roots: [1, 2, 3].map((pid) => ({
+              pid, comm: "claude", match: "claude", via: "comm",
+              state: pid <= agents ? "active" : "idle", stateReason: pid <= agents ? "runnable" : "quiet",
+            })),
+          },
+        });
+        return guardMainWithExit(["--json", "--now", String(NOW), "--", ...WORKER_START], guardDeps(log));
+      };
+      const refused = await start(2);
+      expect(refused.exitCode).toBe(1);
+      expect(JSON.parse(refused.output)).toMatchObject({ allowed: false, next: null, reason: expect.stringContaining("2-agent ceiling") });
+      expect(log).toHaveLength(0);
+      expect(holdingReservationsCount()).toBe(0);
+      expect((await start(1)).exitCode).toBe(0);
+      expect(log).toHaveLength(1);
+    });
+  });
 
   it("passes through non-worker-start invocations untouched", async () => {
     const { guardMain } = await import("../src/orca-guard.js");
@@ -1177,7 +1206,6 @@ describe("orca-worker-guard", () => {
           XDG_STATE_HOME: join(sandbox.dir(), "state"),
           LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
           LLM_ROUTER_USAGE_CACHE: cachePath,
-          LLM_ROUTER_MACHINE_JSON: "",
         },
       },
     );
@@ -1296,7 +1324,6 @@ describe("orca-worker-guard exit codes (P1-1)", () => {
           XDG_CONFIG_HOME: join(sandbox.dir(), "config"),
           XDG_STATE_HOME: join(sandbox.dir(), "state"),
           LLM_ROUTER_USAGE_AXI: join(sandbox.dir(), "missing-usage-axi"),
-          LLM_ROUTER_MACHINE_JSON: "",
           ...env,
         },
       },
@@ -2264,7 +2291,6 @@ describe("orca-worker-guard arg validation (P3-11)", () => {
       env: {
         ...process.env,
         ORCA_REAL_BIN: "/mock/orca",
-        LLM_ROUTER_MACHINE_JSON: "",
         ...extraEnv,
       },
     });
