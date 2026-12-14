@@ -441,5 +441,6 @@ describe("capacity worker-root audit trail", () => {
     const { output } = await run(["capacity"]);
     expect(output).toContain("roots[1]{pid,comm,match,via,state,stateReason}:");
     expect(output).toContain("100,node,codex,argv");
+    expect(output).not.toContain("idleByAdapter:");
   });
 });

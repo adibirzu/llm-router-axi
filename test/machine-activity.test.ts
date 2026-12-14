@@ -361,3 +361,57 @@ it("charges active and legacy roots but ignores idle sessions of the same harnes
     { ...root, pid: 3, state: "idle", stateReason: "quiet" },
   ] }, "codex")).toBe(2);
 });
+
+it("attributes new runnable tools through the second sample's tree without changing resource totals", () => {
+  const first = [
+    "10 1 1024 S 0:00.00 codex",
+    "11 10 1024 S 0:00.00 sh",
+    "12 11 1024 S 0:00.00 git",
+    "20 1 1024 S 0:00.00 claude",
+    "30 1 1024 S 0:00.00 agy",
+  ].join("\n");
+  const later = [
+    first.replace("11 10", "11 20").replace("12 11 1024 S", "12 11 1024 R"),
+    "31 30 1024 S 0:00.00 sh",
+    "32 31 1024 R 0:00.00 git",
+  ].join("\n");
+  expect(readFleet(first, "10 codex", new Set(), later)).toMatchObject({
+    agents: 2, totalAgents: 3, procs: 5, residentMb: 5,
+    roots: [
+      { pid: 10, state: "idle" },
+      { pid: 20, stateReason: "active-descendant" },
+      { pid: 30, stateReason: "active-descendant" },
+    ],
+  });
+});
+
+it.each(["10 2 32 S 0:00.00 codex", "10 1 32 S 0:00.00 sh", ""])(
+  "does not credit later descendants to a replaced or missing worker (%s)", (root) => {
+    const first = "10 1 32 S 0:00.00 codex\n11 10 32 S 0:00.00 git";
+    const later = [root, "11 10 32 R 0:00.00 git", "12 10 32 R 0:00.00 git"].join("\n");
+    expect(readFleet(first, "10 codex", new Set(), later).agents).toBe(0);
+  },
+);
+
+it("ignores later service and desktop activity but charges tools beneath a service", () => {
+  const first = [10, 20, 30].map((pid) => `${pid} 1 32 S 0:00.00 codex`).join("\n");
+  const later = [
+    first, "11 10 32 R 0:00.00 opencode",
+    "21 20 32 R 0:00.00 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    "22 21 32 R 0:00.00 codex",
+    "31 30 32 R 0:00.00 opencode", "32 31 32 R 0:00.00 git",
+  ].join("\n");
+  const argv = "11 opencode serve --service\n31 opencode serve --service";
+  expect(readFleet(first, argv, new Set(), later)).toMatchObject({
+    agents: 1, roots: [{ state: "idle" }, { state: "idle" }, { stateReason: "active-descendant" }],
+  });
+});
+
+it("uses the full OpenCode executable path to distinguish a service from a run prompt", () => {
+  const path = "/opt/opencode builds/opencode";
+  const first = [10, 20].map((pid) => `${pid} 1 32 R 0:00.00 ${path}`).join("\n");
+  const argv = `10 ${path} serve --port 123 --service\n20 ${path} run "opencode serve --service"`;
+  expect(readFleet(first, argv)).toMatchObject({
+    agents: 1, roots: [{ pid: 10, state: "idle" }, { pid: 20, state: "active" }],
+  });
+});

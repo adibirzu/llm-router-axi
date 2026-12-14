@@ -275,6 +275,46 @@ describe("capacity doctrine", () => {
     }
   });
 
+  it("rejects repeated PIDs but accepts distinct workers of one adapter", async () => {
+    const root = { pid: 21, comm: "vibe", match: "vibe", via: "comm", state: "active", stateReason: "runnable" } as const;
+    const local = gauges({ agents: 0, roots: [] });
+    const merge = (pid: number) => mergeGauges({
+      available: true, data: { providers: [], machine: {
+        agents: 2, totalAgents: 2, idleAgents: 0, idleByAdapter: {}, excludedHelpers: 0,
+        roots: [root, { ...root, pid }],
+      } },
+    }, local);
+    expect(await merge(22)).toMatchObject({ agents: 2, roots: [{ pid: 21 }, { pid: 22 }] });
+    expect(await merge(21)).toMatchObject(local);
+  });
+
+  it.each(["agents", "totalAgents", "idleAgents", "excludedHelpers"])(
+    "rejects a boolean %s in usage counts", async (key) => {
+      const local = gauges({ agents: 3 });
+      const machine = {
+        agents: 1, totalAgents: 1, idleAgents: 0, idleByAdapter: {}, excludedHelpers: 0,
+        roots: [{ pid: 21, comm: "vibe", match: "vibe", via: "comm", state: "active", stateReason: "runnable" }],
+        [key]: key === "agents" || key === "totalAgents",
+      };
+      expect(await mergeGauges({
+        available: true, data: { providers: [], machine: machine as MachineGauges },
+      }, local)).toMatchObject(local);
+    },
+  );
+
+  it("compares the idle breakdown by adapter even when totals agree", async () => {
+    const local = gauges({ agents: 2 });
+    const merge = (idleByAdapter: Record<string, number>) => mergeGauges({
+      available: true, data: { providers: [], machine: {
+        agents: 0, totalAgents: 1, idleAgents: 1, excludedHelpers: 0, idleByAdapter,
+        roots: [{ pid: 21, comm: "codex", match: "codex", via: "comm", state: "idle", stateReason: "quiet" }],
+      } },
+    }, local);
+    expect(await merge({ codex: 1 })).toMatchObject({ agents: 0, idleByAdapter: { codex: 1 } });
+    expect(await merge({ claude: 1 })).toMatchObject(local);
+    expect(await merge({ codex: 1, claude: 0 })).toMatchObject(local);
+  });
+
   it("lets usage-axi machine{} override the local probe", async () => {
     const quota: QuotaRead = {
       available: true,
