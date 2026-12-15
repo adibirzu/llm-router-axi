@@ -340,6 +340,29 @@ function bindAdmittedModelArgs(
   return prependNativeFlag ? [spec.flag, admittedModel, ...filtered] : filtered;
 }
 
+/**
+ * Reject caller-supplied OpenCode transport flags (`--standalone`, `--server`)
+ * that conflict with the router-managed private-gateway endpoint. Stops option
+ * scanning at `--` so literal prompt text after `--` passes through untouched.
+ */
+function rejectPrivateTransportConflicts(childArgs: string[]): void {
+  for (const arg of childArgs) {
+    if (arg === "--") break;
+    if (
+      arg === "--standalone" ||
+      arg === "--server" ||
+      arg.startsWith("--standalone=") ||
+      arg.startsWith("--server=")
+    ) {
+      throw new AxiError(
+        `conflicting private-gateway transport argument (${arg}) is managed by llm-router-axi`,
+        "VALIDATION_ERROR",
+        ["Remove --standalone and --server from child args after -- (or place literal prompt text after a second --)"],
+      );
+    }
+  }
+}
+
 export async function launchCommand(args: string[]): Promise<string> {
   const { ownArgs, childArgs, allowRw } = splitLaunchArgs(args);
   if (ownArgs.includes("--help") || ownArgs.includes("-h")) return LAUNCH_HELP;
@@ -392,7 +415,10 @@ export async function launchCommand(args: string[]): Promise<string> {
   const isPrivateGateway = typeof requested.privateGateway === "string" && requested.privateGateway.length > 0;
   const admittedModel = requested.model ?? (model as string);
 
-  // Reject conflicting caller model flags before any admission side effects or spawn.
+  // Reject conflicting caller model and transport flags before any admission side effects or spawn.
+  if (isPrivateGateway) {
+    rejectPrivateTransportConflicts(childArgs);
+  }
   const boundChildArgs = bindAdmittedModelArgs(
     requested.harness,
     admittedModel,
