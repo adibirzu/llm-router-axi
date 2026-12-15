@@ -35,7 +35,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
@@ -93,6 +93,7 @@ export interface BuildSeatbeltProfileOptions {
   cwd: string;
   allowRw?: string[];
   proxyPort?: number;
+  standalonePort?: number;
   secretDirs?: string[];
 }
 
@@ -388,6 +389,17 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     lines.push(`(allow network-outbound (remote tcp "localhost:${opts.proxyPort}"))`);
   }
 
+  if (
+    typeof opts.standalonePort === "number" &&
+    Number.isInteger(opts.standalonePort) &&
+    opts.standalonePort > 0 &&
+    opts.standalonePort <= 65535
+  ) {
+    lines.push(`(allow network-bind (local tcp "localhost:${opts.standalonePort}"))`);
+    lines.push(`(allow network-inbound (local tcp "localhost:${opts.standalonePort}"))`);
+    lines.push(`(allow network-outbound (remote tcp "localhost:${opts.standalonePort}"))`);
+  }
+
   // Deny all filesystem writes globally by default; only explicitly required
   // scratch/workspace paths and /dev/null are re-opened below.
   lines.push("(deny file-write*)");
@@ -399,7 +411,7 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   lines.push("(deny file-read*)");
   lines.push("(allow file-read-metadata)");
   lines.push(
-    '(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/run") (subpath "/var/run") (subpath "/dev") (subpath "/private/etc/ssl") (subpath "/etc/ssl") (literal "/etc/hosts") (literal "/private/etc/hosts") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf") (subpath "/opt/homebrew") (subpath "/usr/local"))',
+    '(allow file-read* (literal "/") (literal "/tmp") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/run") (subpath "/var/run") (subpath "/dev") (subpath "/private/etc/ssl") (subpath "/etc/ssl") (literal "/etc/hosts") (literal "/private/etc/hosts") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf") (subpath "/opt/homebrew") (subpath "/usr/local"))',
   );
 
   // Deny sibling workspace trees BEFORE allowPaths so only the explicitly
@@ -1006,8 +1018,144 @@ interface ProxyContext {
 
 const REDACTED_MARKER = "[REDACTED]";
 
+/** Allocate a free loopback TCP port on 127.0.0.1 for a pinned standalone server. */
+async function allocateLoopbackPort(): Promise<number> {
+  const probe = createNetServer();
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      probe.once("error", rejectListen);
+      probe.listen(0, "127.0.0.1", () => {
+        probe.removeListener("error", rejectListen);
+        resolveListen();
+      });
+    });
+    const addr = probe.address();
+    if (!addr || typeof addr === "string") {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_unavailable",
+        "failed to allocate standalone loopback port",
+      );
+    }
+    return addr.port;
+  } finally {
+    await new Promise<void>((resolveClose) => {
+      probe.close(() => resolveClose());
+    });
+  }
+}
+
+interface SandboxedStandaloneServer {
+  url: string;
+  stop: () => Promise<void>;
+}
+
+/**
+ * Start a Seatbelt-sandboxed `opencode serve --stdio --hostname 127.0.0.1 --port <port>`
+ * pinned to a single pre-allocated loopback port so Seatbelt never needs `localhost:*`.
+ */
+async function startSandboxedStandaloneServer(opts: {
+  bin: string;
+  port: number;
+  cwd: string;
+  env: Record<string, string>;
+  seatbeltProfile: string;
+  onSpawn: (pid: number) => void;
+}): Promise<SandboxedStandaloneServer> {
+  const child = spawn(
+    "/usr/bin/sandbox-exec",
+    [
+      "-f",
+      "/dev/fd/3",
+      opts.bin,
+      "serve",
+      "--stdio",
+      "--hostname",
+      "127.0.0.1",
+      "--port",
+      String(opts.port),
+    ],
+    {
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+      cwd: opts.cwd,
+      env: opts.env,
+    },
+  );
+  const fd3 = child.stdio[3] as Writable | undefined;
+  if (fd3) {
+    fd3.once("error", () => {
+      // Seatbelt profile write failure surfaces via child exit/error below.
+    });
+    fd3.end(opts.seatbeltProfile);
+  }
+  if (child.pid !== undefined) opts.onSpawn(child.pid);
+
+  let exited = false;
+  child.once("close", () => { exited = true; });
+
+  const stop = async (): Promise<void> => {
+    if (exited || child.exitCode !== null) return;
+    await new Promise<void>((resolveStop) => {
+      const killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      }, 2000);
+      child.once("close", () => {
+        clearTimeout(killTimer);
+        resolveStop();
+      });
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      try { child.kill("SIGTERM"); } catch {
+        clearTimeout(killTimer);
+        resolveStop();
+      }
+    });
+  };
+
+  const expectedUrl = `http://127.0.0.1:${opts.port}`;
+  try {
+    const readyLine = await new Promise<string>((resolveReady, rejectReady) => {
+      let stdoutBuf = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        rejectReady(new Error("standalone server readiness timeout"));
+      }, 15_000);
+      const finishError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectReady(err);
+      };
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        stdoutBuf += chunk.toString("utf8");
+        const nl = stdoutBuf.indexOf("\n");
+        if (nl !== -1) {
+          settled = true;
+          clearTimeout(timer);
+          resolveReady(stdoutBuf.slice(0, nl).trim());
+        }
+      });
+      child.once("error", () => finishError(new Error("standalone server spawn failed")));
+      child.once("close", () => finishError(new Error("standalone server exited before readiness")));
+    });
+
+    const parsed = JSON.parse(readyLine) as { url?: unknown };
+    if (parsed.url !== expectedUrl) {
+      throw new Error("standalone server reported unexpected url");
+    }
+    return { url: expectedUrl, stop };
+  } catch {
+    await stop();
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_unavailable",
+      "private gateway standalone server failed to start",
+    );
+  }
+}
+
 /** Collect all secret literals (longest first) that must never reach child traffic or output. */
-function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: string): string[] {
+function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: string, ...extras: string[]): string[] {
   const raw = new Set<string>();
   const add = (value: string | undefined): void => {
     if (typeof value === "string" && value.length > 0) raw.add(value);
@@ -1031,6 +1179,7 @@ function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: strin
     // ignore invalid URL
   }
   add(localNonce);
+  for (const extra of extras) add(extra);
   return [...raw].sort((a, b) => b.length - a.length);
 }
 
@@ -1487,6 +1636,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   let tmpDir: string | undefined;
   let proxy: Server | undefined;
   let proxyListening = false;
+  let standaloneServer: SandboxedStandaloneServer | undefined;
   let secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, "");
   let runState: {
     proxyPort: number;
@@ -1511,6 +1661,8 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     tmpDir = mkdtempSync(join(tmpdir(), "llm-router-pg-"));
     chmodSync(tmpDir, 0o700);
     mkdirSync(join(tmpDir, "home"));
+    const childTmpDir = join(tmpDir, "tmp");
+    mkdirSync(childTmpDir);
     for (const sub of ["cfg", "data", "cache", "state"]) {
       mkdirSync(join(tmpDir, "xdg", sub), { recursive: true });
     }
@@ -1617,6 +1769,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       XDG_DATA_HOME: join(tmpDir, "xdg", "data"),
       XDG_CACHE_HOME: join(tmpDir, "xdg", "cache"),
       XDG_STATE_HOME: join(tmpDir, "xdg", "state"),
+      TMPDIR: childTmpDir,
       OPENCODE_CONFIG: cfgPath,
       ...spec.env,
       OPENCODE_DISABLE_MODELS_FETCH: "1",
@@ -1626,26 +1779,61 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       OPENCODE_DISABLE_CHANNEL_DB: "1",
     };
 
+    const usePinnedStandaloneServer =
+      !opts.runChild &&
+      readShebangInterpreter(opencodeBin) === null &&
+      isResolvableExecutable(opencodeBin, cwd, childEnv);
+
+    let standalonePort: number | undefined;
+    if (usePinnedStandaloneServer) {
+      standalonePort = await allocateLoopbackPort();
+      const standalonePassword = randomBytes(24).toString("base64url");
+      secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, localNonce, standalonePassword);
+      proxyCtx.secretNeedles = secretNeedles;
+      childEnv.OPENCODE_PASSWORD = standalonePassword;
+    }
+
     const seatbeltProfile = buildSeatbeltProfile({
       opencodeBin,
       tmpDir,
       cwd,
       allowRw: opts.allowRw,
       proxyPort: resolvedPort,
+      ...(standalonePort !== undefined ? { standalonePort } : {}),
       secretDirs: [secretDir],
     });
 
     proxyCtx.peerCheck = opts.resolvePeerPid ?? defaultResolvePeerPid(opencodeBin);
 
+    let childArgs: string[];
+    let onChildSpawn: (pid: number) => void;
+    if (usePinnedStandaloneServer && standalonePort !== undefined) {
+      standaloneServer = await startSandboxedStandaloneServer({
+        bin: opencodeBin,
+        port: standalonePort,
+        cwd,
+        env: childEnv,
+        seatbeltProfile,
+        onSpawn: (pid) => { proxyCtx.spawnedPid = pid; },
+      });
+      childArgs = ["run", "--server", standaloneServer.url, "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])];
+      onChildSpawn = () => {
+        // Proxy peer PID is pinned to the sandboxed standalone server process.
+      };
+    } else {
+      childArgs = ["run", "--standalone", "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])];
+      onChildSpawn = (pid) => { proxyCtx.spawnedPid = pid; };
+    }
+
     const child = await (opts.runChild ?? defaultLaunchRunner)(
       {
         bin: opencodeBin,
-        args: ["run", "--standalone", "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])],
+        args: childArgs,
         cwd,
         env: childEnv,
         seatbeltProfile,
       },
-      (pid) => { proxyCtx.spawnedPid = pid; },
+      onChildSpawn,
     );
 
     if (child.spawned === false) {
@@ -1677,6 +1865,13 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     // Never leak raw OS/filesystem paths from unexpected errors.
     throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway launch failed");
   } finally {
+    if (standaloneServer) {
+      try {
+        await standaloneServer.stop();
+      } catch (error) {
+        if (cleanupError === undefined) cleanupError = error;
+      }
+    }
     try {
       releasePrivateGatewaySlot(slotLeaseId, slotOpts);
     } catch (error) {
