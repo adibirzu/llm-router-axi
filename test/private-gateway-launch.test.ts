@@ -4498,6 +4498,7 @@ describe("CodeRabbit PR #35 regressions (CR-1..CR-7)", () => {
   it("CR-6: propagates launch cancellation signal into /models verification and throws private_gateway_cancelled", async () => {
     const ac = new AbortController();
     let modelsSignalAborted = false;
+    let runChildCalled = false;
     const slowModelsFetch = async (_url: string | URL | Request, init?: RequestInit) => {
       return await new Promise<Response>((_resolve, reject) => {
         const onAbort = () => {
@@ -4517,9 +4518,14 @@ describe("CodeRabbit PR #35 regressions (CR-1..CR-7)", () => {
         launchPrivateGateway({
           ...baseLaunchArgs(),
           fetchImpl: slowModelsFetch as typeof fetch,
+          runChild: async () => {
+            runChildCalled = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
           signal: ac.signal,
         }),
       ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+      expect(runChildCalled).toBe(false);
       expect(modelsSignalAborted).toBe(true);
       expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
     } finally {
