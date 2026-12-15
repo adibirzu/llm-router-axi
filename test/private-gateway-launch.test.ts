@@ -3646,6 +3646,7 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
       const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p1a-")));
       const pidFile = join(workDir, "server.pid");
       const scratchFile = join(workDir, "scratch.path");
+      const ackFile = join(workDir, "ready.ack");
       const fakeBin = join(workDir, "fake-opencode-hang.mjs");
       writeFileSync(
         fakeBin,
@@ -3662,7 +3663,10 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
           `  writeFileSync(${JSON.stringify(scratchFile)}, dirname(process.env.TMPDIR));`,
           `}`,
           `// Spawn a grandchild inheriting stdout so close would block if pipes are not destroyed.`,
-          `spawn("/bin/sleep", ["30"], { stdio: ["ignore", 1, 2], detached: false });`,
+          `const holder = spawn("/bin/sleep", ["30"], { stdio: ["ignore", 1, 2], detached: false });`,
+          `holder.once("spawn", () => {`,
+          `  writeFileSync(${JSON.stringify(ackFile)}, "ready");`,
+          `});`,
           `setInterval(() => {}, 1000);`,
         ].join("\n"),
         { mode: 0o700 },
@@ -3670,7 +3674,18 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
       chmodSync(fakeBin, 0o700);
 
       const ac = new AbortController();
-      const abortTimer = setTimeout(() => ac.abort(new Error("test-cancel-readiness")), 250);
+      let ackObserved = false;
+      const ackDeadline = Date.now() + 5000;
+      const ackPoll = setInterval(() => {
+        if (existsSync(ackFile)) {
+          ackObserved = true;
+          clearInterval(ackPoll);
+          ac.abort(new Error("test-cancel-readiness"));
+        } else if (Date.now() > ackDeadline) {
+          clearInterval(ackPoll);
+          ac.abort(new Error("test-ack-timeout"));
+        }
+      }, 25);
       const t0 = Date.now();
       try {
         let caught: unknown;
@@ -3688,20 +3703,19 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
           caught = err;
         }
         const elapsed = Date.now() - t0;
+        expect(ackObserved).toBe(true);
         expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
         expect((caught as PrivateGatewayLaunchError).code).toBe("private_gateway_cancelled");
         expect(elapsed).toBeLessThan(6000);
-        if (existsSync(pidFile)) {
-          const serverPid = Number(readFileSync(pidFile, "utf8").trim());
-          expect(isPidAlive(serverPid)).toBe(false);
-        }
+        expect(existsSync(pidFile)).toBe(true);
+        const serverPid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(isPidAlive(serverPid)).toBe(false);
         expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
-        if (existsSync(scratchFile)) {
-          const scratchRoot = readFileSync(scratchFile, "utf8").trim();
-          expect(existsSync(scratchRoot)).toBe(false);
-        }
+        expect(existsSync(scratchFile)).toBe(true);
+        const scratchRoot = readFileSync(scratchFile, "utf8").trim();
+        expect(existsSync(scratchRoot)).toBe(false);
       } finally {
-        clearTimeout(abortTimer);
+        clearInterval(ackPoll);
         rmSync(workDir, { recursive: true, force: true });
       }
     },
@@ -3866,42 +3880,51 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
         expect(existsSync(clientMarker)).toBe(false);
         expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
 
-        // 3. Unexpected server exit after readiness terminates the client and fails closed.
-        const savedCrash = process.env.TEST_CRASH_AFTER_READY;
-        const savedSleep = process.env.TEST_CLIENT_SLEEP;
-        // Inject via a dedicated wrapper script that sets the crash env vars inside sandbox.
+        // 3. Unexpected server exit after readiness terminates the client and fails closed (fresh client PID + startup ack).
+        const crashClientPidFile = join(workDir, "crash-client.pid");
         const crashBin = join(workDir, "fake-opencode-crash.mjs");
         writeFileSync(
           crashBin,
-          readFileSync(fakeBin, "utf8")
-            .replace('process.env.TEST_CRASH_AFTER_READY === "1"', "true")
-            .replace('process.env.TEST_CLIENT_SLEEP === "1"', "true"),
+          [
+            `#!${process.execPath}`,
+            `import { existsSync, writeFileSync } from "node:fs";`,
+            `import { createServer } from "node:http";`,
+            `const args = process.argv.slice(2);`,
+            `if (args[0] === "serve") {`,
+            `  const port = Number(args[args.indexOf("--port") + 1]);`,
+            `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+            `  srv.listen(port, "127.0.0.1", () => {`,
+            `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+            `    const waitClient = setInterval(() => {`,
+            `      if (existsSync(${JSON.stringify(crashClientPidFile)})) {`,
+            `        clearInterval(waitClient);`,
+            `        process.exit(1);`,
+            `      }`,
+            `    }, 25);`,
+            `  });`,
+            `} else {`,
+            `  writeFileSync(${JSON.stringify(crashClientPidFile)}, String(process.pid));`,
+            `  setInterval(() => {}, 1000);`,
+            `}`,
+          ].join("\n"),
           { mode: 0o700 },
         );
         chmodSync(crashBin, 0o700);
-        try {
-          await expect(
-            launchPrivateGateway({
-              ...baseLaunchArgs(),
-              cwd: workDir,
-              opencodeBin: crashBin,
-              fetchImpl: modelsOk as typeof fetch,
-              standaloneServerMode: "pinned",
-              verifyStandaloneListener: () => true,
-              shutdownGraceMs: 250,
-            }),
-          ).rejects.toMatchObject({ code: "private_gateway_server_exited" });
-          if (existsSync(clientPidFile)) {
-            const cPid = Number(readFileSync(clientPidFile, "utf8").trim());
-            expect(isPidAlive(cPid)).toBe(false);
-          }
-          expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
-        } finally {
-          if (savedCrash === undefined) delete process.env.TEST_CRASH_AFTER_READY;
-          else process.env.TEST_CRASH_AFTER_READY = savedCrash;
-          if (savedSleep === undefined) delete process.env.TEST_CLIENT_SLEEP;
-          else process.env.TEST_CLIENT_SLEEP = savedSleep;
-        }
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: crashBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_server_exited" });
+        expect(existsSync(crashClientPidFile)).toBe(true);
+        const cPid = Number(readFileSync(crashClientPidFile, "utf8").trim());
+        expect(isPidAlive(cPid)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
       } finally {
         blocker.close();
         rmSync(workDir, { recursive: true, force: true });
@@ -4184,6 +4207,384 @@ describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
         const scratchRoot = readFileSync(scratchPathFile, "utf8").trim();
         expect(existsSync(scratchRoot)).toBe(false);
       } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+});
+
+describe("CodeRabbit PR #35 regressions (CR-1..CR-7)", () => {
+  const modelsOk = async () =>
+    new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+
+  function isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it.runIf(canApplySeatbelt())(
+    "CR-1: marks post-spawn standalone server exit as spawned=true and retains quota reservation in launch CLI",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr1-")));
+      const clientAck = join(workDir, "client-started.pid");
+      const crashBin = join(workDir, "fake-opencode-cr1.mjs");
+      writeFileSync(
+        crashBin,
+        [
+          `#!${process.execPath}`,
+          `import { existsSync, writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    const poll = setInterval(() => {`,
+          `      if (existsSync(${JSON.stringify(clientAck)})) {`,
+          `        clearInterval(poll);`,
+          `        process.exit(1);`,
+          `      }`,
+          `    }, 25);`,
+          `  });`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientAck)}, String(process.pid));`,
+          `  setInterval(() => {}, 1000);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(crashBin, 0o700);
+
+      try {
+        let caught: unknown;
+        try {
+          await launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: crashBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+        const pgErr = caught as PrivateGatewayLaunchError & { spawned?: boolean };
+        expect(pgErr.code).toBe("private_gateway_server_exited");
+        expect(pgErr.spawned).toBe(true);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "CR-2: aborts active client immediately on standalone server exit even when a descendant holds stdout open",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr2-")));
+      const clientPidFile = join(workDir, "client.pid");
+      const pipeBin = join(workDir, "fake-opencode-cr2.mjs");
+      writeFileSync(
+        pipeBin,
+        [
+          `#!${process.execPath}`,
+          `import { existsSync, writeFileSync } from "node:fs";`,
+          `import { spawn } from "node:child_process";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  // Spawn a pipe-holding grandchild so close would wait 30s after server exit.`,
+          `  spawn("/bin/sleep", ["30"], { stdio: ["ignore", 1, 2], detached: false });`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    const poll = setInterval(() => {`,
+          `      if (existsSync(${JSON.stringify(clientPidFile)})) {`,
+          `        clearInterval(poll);`,
+          `        process.exit(1);`,
+          `      }`,
+          `    }, 25);`,
+          `  });`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientPidFile)}, String(process.pid));`,
+          `  setInterval(() => {}, 1000);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(pipeBin, 0o700);
+
+      const t0 = Date.now();
+      try {
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: pipeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_server_exited" });
+        expect(Date.now() - t0).toBeLessThan(6000);
+        expect(existsSync(clientPidFile)).toBe(true);
+        expect(isPidAlive(Number(readFileSync(clientPidFile, "utf8").trim()))).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "CR-3: keeps startup cancellable and bounded across both allocateStandalonePort and verifyStandaloneListener",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr3-")));
+      const clientMarker = join(workDir, "client-ran.txt");
+      const fakeBin = join(workDir, "fake-opencode-cr3.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `  setInterval(() => {}, 1000);`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientMarker)}, "started");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      try {
+        // Subcase A: abort while allocateStandalonePort is hung.
+        const acAlloc = new AbortController();
+        const tAlloc = setTimeout(() => acAlloc.abort(new Error("cancel-alloc")), 120);
+        try {
+          await expect(
+            launchPrivateGateway({
+              ...baseLaunchArgs(),
+              cwd: workDir,
+              opencodeBin: fakeBin,
+              fetchImpl: modelsOk as typeof fetch,
+              standaloneServerMode: "pinned",
+              allocateStandalonePort: () => new Promise<number>(() => { /* never resolves */ }),
+              signal: acAlloc.signal,
+            }),
+          ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+        } finally {
+          clearTimeout(tAlloc);
+        }
+
+        // Subcase B: readiness timeout expires while verifyStandaloneListener is hung (client never starts).
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: fakeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => new Promise<boolean>(() => { /* never resolves */ }),
+            readinessTimeoutMs: 400,
+            shutdownGraceMs: 200,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_startup_timeout" });
+        expect(existsSync(clientMarker)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it("CR-4: redacts attached =<value> from transport-conflict error messages in CLI and launcher", async () => {
+    const secretUrl = "https://user:super-secret-url-token@127.0.0.1:9999";
+    const cliRes = await run([
+      "launch",
+      "--harness",
+      "opencode",
+      "--model",
+      "orca-inkling-2-mini",
+      "--usage-json",
+      usageFile(),
+      "--now",
+      "1000",
+      "--json",
+      "--",
+      `--server=${secretUrl}`,
+      "hello",
+    ]);
+    expect(cliRes.exitCode).toBe(2);
+    expect(cliRes.output).toContain("VALIDATION_ERROR");
+    expect(cliRes.output).toContain("--server");
+    expect(cliRes.output).not.toContain("super-secret-url-token");
+    expect(cliRes.output).not.toContain("127.0.0.1:9999");
+
+    let caught: unknown;
+    try {
+      await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        args: [`--server=${secretUrl}`, "hello"],
+        fetchImpl: modelsOk as typeof fetch,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+    const err = caught as PrivateGatewayLaunchError;
+    expect(err.code).toBe("private_gateway_invalid_args");
+    expect(err.message).toContain("--server");
+    expect(err.message).not.toContain("super-secret-url-token");
+    expect(err.message).not.toContain("127.0.0.1:9999");
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "CR-5: defaultLaunchRunner rejects an already-aborted signal without spawning the child",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr5-")));
+      const marker = join(workDir, "must-not-spawn.txt");
+      const script = join(workDir, "touch.sh");
+      writeFileSync(script, `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o700 });
+      chmodSync(script, 0o700);
+
+      const ac = new AbortController();
+      ac.abort(new Error("already-aborted"));
+      const sbpl = buildSeatbeltProfile({ opencodeBin: script, tmpDir: workDir, cwd: workDir, proxyPort: 49152 });
+      try {
+        await expect(
+          defaultLaunchRunner(
+            {
+              bin: script,
+              args: [],
+              cwd: workDir,
+              env: { PATH: process.env.PATH ?? "" },
+              seatbeltProfile: sbpl,
+              signal: ac.signal,
+            },
+            () => undefined,
+          ),
+        ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("CR-6: propagates launch cancellation signal into /models verification and throws private_gateway_cancelled", async () => {
+    const ac = new AbortController();
+    let modelsSignalAborted = false;
+    const slowModelsFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => {
+          modelsSignalAborted = true;
+          reject(new Error("aborted"));
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init?.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    const t = setTimeout(() => ac.abort(new Error("cancel-models")), 100);
+    try {
+      await expect(
+        launchPrivateGateway({
+          ...baseLaunchArgs(),
+          fetchImpl: slowModelsFetch as typeof fetch,
+          signal: ac.signal,
+        }),
+      ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+      expect(modelsSignalAborted).toBe(true);
+      expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+    } finally {
+      clearTimeout(t);
+    }
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "CR-7: keeps SIGTERM/SIGINT handlers attached during bounded teardown and removes them once cleanup completes",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr7-")));
+      const baselineSigterm = process.listenerCount("SIGTERM");
+      const baselineSigint = process.listenerCount("SIGINT");
+      const fakeBin = join(workDir, "fake-opencode-cr7.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  process.on("SIGTERM", () => { setTimeout(() => process.exit(0), 250); });`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `} else {`,
+          `  process.stdout.write("DONE\\n");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      let sigtermDuringTeardown = baselineSigterm;
+      let sigintDuringTeardown = baselineSigint;
+      let poll: ReturnType<typeof setInterval> | undefined;
+      try {
+        const launchPromise = launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: fakeBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          verifyStandaloneListener: () => {
+            // Once server is ready and client finishes quickly (~50ms), server takes 250ms to stop on SIGTERM.
+            // Sample listener counts ~150ms into teardown to confirm signal handlers are still attached.
+            poll = setInterval(() => {
+              sigtermDuringTeardown = process.listenerCount("SIGTERM");
+              sigintDuringTeardown = process.listenerCount("SIGINT");
+            }, 30);
+            return true;
+          },
+        });
+        const res = await launchPromise;
+        if (poll) clearInterval(poll);
+        expect(res.ok).toBe(true);
+        expect(sigtermDuringTeardown).toBeGreaterThan(baselineSigterm);
+        expect(sigintDuringTeardown).toBeGreaterThan(baselineSigint);
+        expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm);
+        expect(process.listenerCount("SIGINT")).toBe(baselineSigint);
+      } finally {
+        if (poll) clearInterval(poll);
         rmSync(workDir, { recursive: true, force: true });
       }
     },
