@@ -241,6 +241,7 @@ export async function verifyPrivateGatewayModel(
   config: PrivateGatewayConfig,
   fetchImpl: typeof fetch = globalThis.fetch,
   preloadedCreds?: { baseUrl: string; apiKey: string },
+  signal?: AbortSignal,
 ): Promise<VerifyGatewayModelResult> {
   const creds = preloadedCreds
     ? { ok: true as const, baseUrl: preloadedCreds.baseUrl, apiKey: preloadedCreds.apiKey }
@@ -250,6 +251,11 @@ export async function verifyPrivateGatewayModel(
   const unavailable = (reason: string): VerifyGatewayModelResult => ({ ok: false, code: "private_gateway_unavailable", reason });
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? 3000);
   try {
     const baseUrl = creds.baseUrl.replace(/\/+$/, "");
@@ -285,6 +291,7 @@ export async function verifyPrivateGatewayModel(
     };
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
 }
 

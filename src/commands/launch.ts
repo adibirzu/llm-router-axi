@@ -354,8 +354,9 @@ function rejectPrivateTransportConflicts(childArgs: string[]): void {
       arg.startsWith("--standalone=") ||
       arg.startsWith("--server=")
     ) {
+      const flagName = arg.startsWith("--server") ? "--server" : "--standalone";
       throw new AxiError(
-        `conflicting private-gateway transport argument (${arg}) is managed by llm-router-axi`,
+        `conflicting private-gateway transport argument (${flagName}) is managed by llm-router-axi`,
         "VALIDATION_ERROR",
         ["Remove --standalone and --server from child args after -- (or place literal prompt text after a second --)"],
       );
@@ -631,7 +632,16 @@ export async function launchCommand(args: string[]): Promise<string> {
       if (res.stderr.length > 0) process.stderr.write(res.stderr);
       return res.stdout;
     } catch (error) {
-      releaseReservationOnFailure();
+      const startedWorkload = error instanceof PrivateGatewayLaunchError && error.spawned === true;
+      if (startedWorkload) {
+        if (reservationId !== undefined && reservedPercent !== undefined) {
+          process.stderr.write(
+            `llm-router-axi: reservationId=${reservationId} reservedPercent=${reservedPercent}\n`,
+          );
+        }
+      } else {
+        releaseReservationOnFailure();
+      }
       process.exitCode = 1;
       if (error instanceof PrivateGatewayLaunchError) {
         return refuse(jsonFlag, { allowed: false, code: error.code, reason: error.message });
