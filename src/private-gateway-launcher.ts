@@ -17,7 +17,7 @@
  * included in any result.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   accessSync,
   chmodSync,
@@ -35,7 +35,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
@@ -53,11 +53,13 @@ import type { PrivateGatewayConfig } from "./policy/types.js";
 /** Hardened error type for every launch-time failure. The reason never carries raw secrets. */
 export class PrivateGatewayLaunchError extends Error {
   readonly code: string;
+  readonly spawned: boolean;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, opts?: { spawned?: boolean }) {
     super(message);
     this.name = "PrivateGatewayLaunchError";
     this.code = code;
+    this.spawned = opts?.spawned === true;
   }
 }
 
@@ -67,6 +69,8 @@ export interface SpawnedLaunchRequest {
   cwd: string;
   env: Record<string, string>;
   seatbeltProfile: string | null;
+  signal?: AbortSignal;
+  shutdownGraceMs?: number;
 }
 
 export interface LaunchRunnerResult {
@@ -93,6 +97,7 @@ export interface BuildSeatbeltProfileOptions {
   cwd: string;
   allowRw?: string[];
   proxyPort?: number;
+  standalonePort?: number;
   secretDirs?: string[];
 }
 
@@ -111,6 +116,18 @@ export interface LaunchPrivateGatewayOptions {
   fetchImpl?: typeof fetch;
   runChild?: LaunchRunner;
   resolvePeerPid?: PeerPidResolver;
+  signal?: AbortSignal;
+  executionTimeoutMs?: number;
+  readinessTimeoutMs?: number;
+  shutdownGraceMs?: number;
+  standaloneServerMode?: "auto" | "pinned" | "direct";
+  allocateStandalonePort?: () => Promise<number>;
+  verifyStandaloneListener?: (
+    port: number,
+    serverPid: number,
+    canonicalBin: string,
+    signal?: AbortSignal,
+  ) => boolean | Promise<boolean>;
 }
 
 export interface LaunchPrivateGatewayResult {
@@ -388,6 +405,17 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
     lines.push(`(allow network-outbound (remote tcp "localhost:${opts.proxyPort}"))`);
   }
 
+  if (
+    typeof opts.standalonePort === "number" &&
+    Number.isInteger(opts.standalonePort) &&
+    opts.standalonePort > 0 &&
+    opts.standalonePort <= 65535
+  ) {
+    lines.push(`(allow network-bind (local tcp "localhost:${opts.standalonePort}"))`);
+    lines.push(`(allow network-inbound (local tcp "localhost:${opts.standalonePort}"))`);
+    lines.push(`(allow network-outbound (remote tcp "localhost:${opts.standalonePort}"))`);
+  }
+
   // Deny all filesystem writes globally by default; only explicitly required
   // scratch/workspace paths and /dev/null are re-opened below.
   lines.push("(deny file-write*)");
@@ -399,7 +427,7 @@ export function buildSeatbeltProfile(opts: BuildSeatbeltProfileOptions): string 
   lines.push("(deny file-read*)");
   lines.push("(allow file-read-metadata)");
   lines.push(
-    '(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/run") (subpath "/var/run") (subpath "/dev") (subpath "/private/etc/ssl") (subpath "/etc/ssl") (literal "/etc/hosts") (literal "/private/etc/hosts") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf") (subpath "/opt/homebrew") (subpath "/usr/local"))',
+    '(allow file-read* (literal "/") (literal "/tmp") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/run") (subpath "/var/run") (subpath "/dev") (subpath "/private/etc/ssl") (subpath "/etc/ssl") (literal "/etc/hosts") (literal "/private/etc/hosts") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf") (subpath "/opt/homebrew") (subpath "/usr/local"))',
   );
 
   // Deny sibling workspace trees BEFORE allowPaths so only the explicitly
@@ -789,19 +817,21 @@ function resolveAndValidateExecutable(
   visited: Set<string>,
   depth: number,
   stopOnFirstCandidate: boolean,
-): boolean {
+): string | null {
   const candidates = resolveExecutableCandidates(bin, cwd, pathEnv);
-  if (candidates.length === 0) return false;
+  if (candidates.length === 0) return null;
   if (stopOnFirstCandidate) {
     const first = candidates[0];
-    return first !== undefined && validateExecutableHeader(first, cwd, env, visited, depth) === "valid";
+    return first !== undefined && validateExecutableHeader(first, cwd, env, visited, depth) === "valid"
+      ? first
+      : null;
   }
   for (const candidate of candidates) {
     const outcome = validateExecutableHeader(candidate, cwd, env, visited, depth);
-    if (outcome === "valid") return true;
-    if (outcome === "stop") return false;
+    if (outcome === "valid") return candidate;
+    if (outcome === "stop") return null;
   }
-  return false;
+  return null;
 }
 
 function validateExecutableHeader(
@@ -877,11 +907,11 @@ function validateExecutableHeader(
   return "valid";
 }
 
-function isResolvableExecutable(
+function resolveExecutableTarget(
   bin: string,
   cwd: string,
   env: Record<string, string | undefined>,
-): boolean {
+): string | null {
   const envMap = new Map<string, string>();
   for (const [key, value] of Object.entries(env)) {
     if (typeof value === "string") envMap.set(key, value);
@@ -895,6 +925,116 @@ function isResolvableExecutable(
     0,
     false,
   );
+}
+
+function isResolvableExecutable(
+  bin: string,
+  cwd: string,
+  env: Record<string, string | undefined>,
+): boolean {
+  return resolveExecutableTarget(bin, cwd, env) !== null;
+}
+
+const MACHO_MAGICS = new Set<number>([
+  0xfeedface, // MH_MAGIC
+  0xcefaedfe, // MH_CIGAM
+  0xfeedfacf, // MH_MAGIC_64
+  0xcffaedfe, // MH_CIGAM_64
+  0xcafebabe, // FAT_MAGIC
+  0xbebafeca, // FAT_CIGAM
+  0xcafebabf, // FAT_MAGIC_64
+  0xbfbafeca, // FAT_CIGAM_64
+]);
+
+/** Inspect an already-resolved executable path to classify its launcher capability. */
+function classifyExecutable(resolvedPath: string): { canonicalPath: string; kind: "script" | "native" | "other" } {
+  const canonicalPath = canonicalizePath(resolvedPath);
+  if (readShebangInterpreter(canonicalPath) !== null) {
+    return { canonicalPath, kind: "script" };
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(canonicalPath, fsConstants.O_RDONLY);
+    const buf = Buffer.alloc(4);
+    const bytes = readSync(fd, buf, 0, 4, 0);
+    if (bytes === 4) {
+      const magic = buf.readUInt32BE(0);
+      if (MACHO_MAGICS.has(magic)) {
+        return { canonicalPath, kind: "native" };
+      }
+    }
+  } catch {
+    // Fall through to "other".
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return { canonicalPath, kind: "other" };
+}
+
+/**
+ * Terminate a child process with a bounded grace period (`SIGTERM` -> `SIGKILL` ->
+ * forced stdio stream destruction) so inherited open pipes can never stall teardown.
+ */
+function terminateChildBounded(
+  child: ChildProcess,
+  isClosed: () => boolean,
+  graceMs = 2000,
+  killDrainMs = 500,
+): Promise<void> {
+  if (isClosed()) return Promise.resolve();
+  return new Promise<void>((resolveStop) => {
+    let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const destroyStreams = () => {
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      const extra = child.stdio[3];
+      if (extra && "destroy" in extra && typeof extra.destroy === "function") {
+        try { extra.destroy(); } catch { /* ignore */ }
+      }
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      if (drainTimer) clearTimeout(drainTimer);
+      child.removeListener("close", onClose);
+      resolveStop();
+    };
+
+    const onClose = () => finish();
+    child.once("close", onClose);
+
+    const killTimer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      drainTimer = setTimeout(() => {
+        destroyStreams();
+        finish();
+      }, killDrainMs);
+    }, graceMs);
+
+    try { child.stdin?.end(); } catch { /* ignore */ }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      // Process already exited; wait only for bounded pipe drain.
+      clearTimeout(killTimer);
+      drainTimer = setTimeout(() => {
+        destroyStreams();
+        finish();
+      }, killDrainMs);
+      return;
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      destroyStreams();
+      finish();
+    }
+  });
 }
 
 /**
@@ -932,6 +1072,14 @@ export function defaultLaunchRunner(
       ),
     );
   }
+  if (req.signal?.aborted) {
+    return Promise.reject(
+      new PrivateGatewayLaunchError(
+        "private_gateway_cancelled",
+        "private gateway launch cancelled before client start",
+      ),
+    );
+  }
   if (!isResolvableExecutable(req.bin, req.cwd, req.env)) {
     return Promise.resolve({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
   }
@@ -960,6 +1108,8 @@ export function defaultLaunchRunner(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let closed = false;
+    let aborted = false;
 
     const stdoutDecoder = new TextDecoder("utf-8");
     const stderrDecoder = new TextDecoder("utf-8");
@@ -972,17 +1122,47 @@ export function defaultLaunchRunner(
       childStderr.on("data", (chunk: Buffer) => { stderr += stderrDecoder.decode(chunk, { stream: true }); });
     }
 
+    const cleanupAbort = () => {
+      if (req.signal) req.signal.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      const graceMs = req.shutdownGraceMs ?? 2000;
+      void terminateChildBounded(child, () => closed, graceMs).then(() => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        stdout += stdoutDecoder.decode();
+        stderr += stderrDecoder.decode();
+        resolvePromise({ spawned: true, exitCode: 1, stdout, stderr });
+      });
+    };
+
+    if (req.signal) {
+      if (req.signal.aborted) {
+        onAbort();
+      } else {
+        req.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
     child.once("error", () => {
+      closed = true;
       if (settled) return;
       settled = true;
+      cleanupAbort();
       resolvePromise({ spawned: false, exitCode: 1, stdout: "", stderr: "" });
     });
     child.once("close", (code) => {
+      closed = true;
       if (settled) return;
       settled = true;
+      cleanupAbort();
       stdout += stdoutDecoder.decode();
       stderr += stderrDecoder.decode();
-      resolvePromise({ spawned: true, exitCode: code ?? 1, stdout, stderr });
+      resolvePromise({ spawned: true, exitCode: aborted ? 1 : (code ?? 1), stdout, stderr });
     });
   });
 }
@@ -1006,14 +1186,531 @@ interface ProxyContext {
 
 const REDACTED_MARKER = "[REDACTED]";
 
+/** Allocate a free loopback TCP port on 127.0.0.1 for a pinned standalone server. */
+async function allocateLoopbackPort(): Promise<number> {
+  const probe = createNetServer();
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      probe.once("error", rejectListen);
+      probe.listen(0, "127.0.0.1", () => {
+        probe.removeListener("error", rejectListen);
+        resolveListen();
+      });
+    });
+    const addr = probe.address();
+    if (!addr || typeof addr === "string") {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_unavailable",
+        "failed to allocate standalone loopback port",
+      );
+    }
+    return addr.port;
+  } finally {
+    await new Promise<void>((resolveClose) => {
+      probe.close(() => resolveClose());
+    });
+  }
+}
+
+const MAX_READINESS_LINE_BYTES = 16 * 1024;
+const MAX_SERVER_STDERR_BYTES = 8 * 1024;
+const MAX_STANDALONE_BIND_ATTEMPTS = 3;
+
+interface SandboxedStandaloneServer {
+  url: string;
+  pid: number;
+  stop: () => Promise<void>;
+  onUnexpectedExit: (listener: () => void) => () => void;
+}
+
+/** Parse `lsof -F pn` output for LISTEN sockets bound to the given loopback port. */
+function parseLsofListenerPids(text: string, port: number): Set<number> {
+  const matches = new Set<number>();
+  const allowedNames = new Set([
+    `127.0.0.1:${port}`,
+    `[::1]:${port}`,
+    `localhost:${port}`,
+    `*:${port}`,
+  ]);
+  let currentPid: number | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("p")) {
+      const pid = Number(line.slice(1).trim());
+      currentPid = Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    } else if (line.startsWith("n") && currentPid !== undefined && currentPid !== process.pid) {
+      if (allowedNames.has(line.slice(1).trim())) {
+        matches.add(currentPid);
+      }
+    }
+  }
+  return matches;
+}
+
+/** Run a short OS diagnostic command asynchronously with explicit timeout + AbortSignal cancellation. */
+function runBoundedCommandAsync(
+  bin: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ status: number | null; stdout: string }> {
+  if (signal?.aborted) return Promise.resolve({ status: null, stdout: "" });
+  return new Promise((resolveCmd) => {
+    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "";
+    let closed = false;
+    let settled = false;
+    const decoder = new TextDecoder("utf-8");
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += decoder.decode(chunk, { stream: true });
+    });
+
+    const finish = (status: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      stdout += decoder.decode();
+      resolveCmd({ status, stdout });
+    };
+
+    const killAndFinish = () => {
+      void terminateChildBounded(child, () => closed, 100, 150).then(() => finish(null));
+    };
+
+    const onAbort = () => killAndFinish();
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => killAndFinish(), timeoutMs);
+
+    child.once("error", () => {
+      closed = true;
+      finish(null);
+    });
+    child.once("close", (code) => {
+      closed = true;
+      finish(code);
+    });
+  });
+}
+
+function cancellableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolveDelay) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolveDelay();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolveDelay();
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function findListenerPidAsync(port: number, signal?: AbortSignal): Promise<number | null> {
+  const result = await runBoundedCommandAsync(
+    "/usr/sbin/lsof",
+    ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "pn"],
+    2000,
+    signal,
+  );
+  if (signal?.aborted) return null;
+  const matches = parseLsofListenerPids(result.stdout, port);
+  if (matches.size !== 1) return null;
+  const [pid] = [...matches];
+  return pid;
+}
+
+async function readParentPidAsync(pid: number, signal?: AbortSignal): Promise<number | null> {
+  const result = await runBoundedCommandAsync("/bin/ps", ["-o", "ppid=", "-p", String(pid)], 2000, signal);
+  if (signal?.aborted || result.status !== 0) return null;
+  const text = result.stdout.trim();
+  if (text.length === 0) return null;
+  const ppid = Number(text);
+  return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+}
+
+async function isDescendantOrSelfAsync(pid: number, spawned: number, signal?: AbortSignal): Promise<boolean> {
+  let current = pid;
+  const seen = new Set<number>();
+  while (current > 0 && seen.size < 64) {
+    if (signal?.aborted) return false;
+    if (current === spawned) return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const ppid = await readParentPidAsync(current, signal);
+    if (ppid === null) return false;
+    current = ppid;
+  }
+  return false;
+}
+
+async function peerUsesOpencodeAsync(pid: number, opencodeBin: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const result = await runBoundedCommandAsync(
+      "/usr/sbin/lsof",
+      ["-nP", "-p", String(pid), "-a", "-d", "txt", "-F", "n"],
+      2000,
+      signal,
+    );
+    if (signal?.aborted || result.status !== 0) return false;
+    let exe: string | undefined;
+    for (const line of result.stdout.split(/\r?\n/)) {
+      if (line.startsWith("n/")) {
+        exe = line.slice(1);
+        break;
+      }
+    }
+    if (exe === undefined) return false;
+    return realpathSync(exe) === realpathSync(opencodeBin);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify asynchronously that the loopback listener on `port` belongs to `serverPid` (or same-executable descendant). */
+async function defaultVerifyStandaloneListener(
+  port: number,
+  serverPid: number,
+  canonicalBin: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  let listenerPid = await findListenerPidAsync(port, signal);
+  if (listenerPid === null && !signal?.aborted) {
+    await cancellableDelay(10, signal);
+    listenerPid = await findListenerPidAsync(port, signal);
+  }
+  if (signal?.aborted || listenerPid === null) return false;
+  if (!(await isDescendantOrSelfAsync(listenerPid, serverPid, signal))) return false;
+  return peerUsesOpencodeAsync(listenerPid, canonicalBin, signal);
+}
+
+function looksLikeBindCollision(stderrTail: string): boolean {
+  return /EADDRINUSE|address already in use|Is port \d+ in use|Failed to start server/i.test(stderrTail);
+}
+
+/**
+ * Start a Seatbelt-sandboxed `opencode serve --stdio --hostname 127.0.0.1 --port <port>`
+ * pinned to a single pre-allocated loopback port so Seatbelt never needs `localhost:*`.
+ * Continuously drains stderr/stdout, caps readiness line bytes, verifies listener
+ * ownership, and supports coordinated cancellation and post-readiness exit supervision.
+ */
+async function startSandboxedStandaloneServer(opts: {
+  bin: string;
+  canonicalBin: string;
+  port: number;
+  cwd: string;
+  env: Record<string, string>;
+  seatbeltProfile: string;
+  signal: AbortSignal;
+  readinessTimeoutMs: number;
+  shutdownGraceMs: number;
+  verifyListener: (
+    port: number,
+    serverPid: number,
+    canonicalBin: string,
+    signal?: AbortSignal,
+  ) => boolean | Promise<boolean>;
+  onSpawn: (pid: number) => void;
+}): Promise<SandboxedStandaloneServer> {
+  if (opts.signal.aborted) {
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_cancelled",
+      "private gateway launch cancelled before standalone server start",
+    );
+  }
+
+  const child = spawn(
+    "/usr/bin/sandbox-exec",
+    [
+      "-f",
+      "/dev/fd/3",
+      opts.bin,
+      "serve",
+      "--stdio",
+      "--hostname",
+      "127.0.0.1",
+      "--port",
+      String(opts.port),
+    ],
+    {
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+      cwd: opts.cwd,
+      env: opts.env,
+    },
+  );
+  const fd3 = child.stdio[3] as Writable | undefined;
+  if (fd3) {
+    fd3.once("error", () => {
+      // Seatbelt profile write failure surfaces via child exit/error below.
+    });
+    fd3.end(opts.seatbeltProfile);
+  }
+  if (child.pid !== undefined) opts.onSpawn(child.pid);
+
+  let exited = false;
+  let closed = false;
+  let stopping = false;
+  let ready = false;
+  let notifiedUnexpectedExit = false;
+  const unexpectedExitListeners = new Set<() => void>();
+
+  const notifyUnexpectedExit = () => {
+    if (!ready || stopping || notifiedUnexpectedExit) return;
+    notifiedUnexpectedExit = true;
+    for (const listener of unexpectedExitListeners) {
+      try { listener(); } catch { /* ignore */ }
+    }
+  };
+
+  child.once("exit", () => {
+    exited = true;
+    notifyUnexpectedExit();
+  });
+  child.once("close", () => {
+    exited = true;
+    closed = true;
+    notifyUnexpectedExit();
+  });
+  child.once("error", () => {
+    notifyUnexpectedExit();
+  });
+
+  // Continuously drain server stderr into a bounded tail buffer so OS pipe buffers never stall.
+  let stderrTail = "";
+  const stderrDecoder = new TextDecoder("utf-8");
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail += stderrDecoder.decode(chunk, { stream: true });
+    if (stderrTail.length > MAX_SERVER_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(stderrTail.length - MAX_SERVER_STDERR_BYTES);
+    }
+  });
+
+  const stop = async (): Promise<void> => {
+    stopping = true;
+    await terminateChildBounded(child, () => closed, opts.shutdownGraceMs);
+  };
+
+  const expectedUrl = `http://127.0.0.1:${opts.port}`;
+  type StartupFailureKind = "cancelled" | "spawn" | "timeout" | "oversized" | "exited" | "invalid" | "mismatch";
+  const failureState: { kind: StartupFailureKind | null } = { kind: null };
+
+  // Single startup AbortController that stays active across stdout readiness AND listener verification.
+  const startupAbort = new AbortController();
+  const onParentAbort = () => {
+    if (!failureState.kind) failureState.kind = "cancelled";
+    if (!startupAbort.signal.aborted) startupAbort.abort();
+  };
+  opts.signal.addEventListener("abort", onParentAbort, { once: true });
+  const startupTimer = setTimeout(() => {
+    if (!failureState.kind) failureState.kind = "timeout";
+    if (!startupAbort.signal.aborted) startupAbort.abort();
+  }, opts.readinessTimeoutMs);
+
+  try {
+    const readyLine = await new Promise<string>((resolveReady, rejectReady) => {
+      let stdoutBuf = "";
+      let stdoutBytes = 0;
+      let settled = false;
+      let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const onStartupAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectReady(new Error("standalone server startup aborted"));
+      };
+
+      const onSpawnError = () => {
+        if (settled) return;
+        settled = true;
+        failureState.kind = "spawn";
+        cleanup();
+        rejectReady(new Error("standalone server spawn failed"));
+      };
+
+      const onEarlyClose = () => {
+        if (settled) return;
+        settled = true;
+        failureState.kind = "exited";
+        cleanup();
+        rejectReady(new Error("standalone server exited before readiness"));
+      };
+
+      const onEarlyExit = () => {
+        if (settled) return;
+        // Allow brief bounded stderr drain before classifying bind failure, even if a grandchild holds stdout open.
+        exitDrainTimer = setTimeout(onEarlyClose, 250);
+      };
+
+      const cleanup = () => {
+        if (exitDrainTimer) clearTimeout(exitDrainTimer);
+        startupAbort.signal.removeEventListener("abort", onStartupAbort);
+        child.removeListener("error", onSpawnError);
+        child.removeListener("close", onEarlyClose);
+        child.removeListener("exit", onEarlyExit);
+      };
+
+      if (startupAbort.signal.aborted) {
+        onStartupAbort();
+        return;
+      }
+      startupAbort.signal.addEventListener("abort", onStartupAbort, { once: true });
+      child.once("error", onSpawnError);
+      child.once("close", onEarlyClose);
+      child.once("exit", onEarlyExit);
+
+      // Keep draining stdout after readiness so subsequent server logs never stall the pipe.
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        stdoutBytes += chunk.length;
+        stdoutBuf += chunk.toString("utf8");
+        const nl = stdoutBuf.indexOf("\n");
+        if (nl !== -1) {
+          const line = stdoutBuf.slice(0, nl);
+          if (Buffer.byteLength(line, "utf8") > MAX_READINESS_LINE_BYTES) {
+            settled = true;
+            failureState.kind = "oversized";
+            cleanup();
+            rejectReady(new Error("standalone server readiness line exceeded limit"));
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolveReady(line.trim());
+          return;
+        }
+        if (stdoutBytes > MAX_READINESS_LINE_BYTES) {
+          settled = true;
+          failureState.kind = "oversized";
+          cleanup();
+          rejectReady(new Error("standalone server readiness output exceeded limit"));
+        }
+      });
+    });
+
+    let parsed: { url?: unknown };
+    try {
+      parsed = JSON.parse(readyLine) as { url?: unknown };
+    } catch {
+      failureState.kind = "invalid";
+      throw new Error("standalone server emitted non-JSON readiness");
+    }
+    if (parsed.url !== expectedUrl) {
+      failureState.kind = "invalid";
+      throw new Error("standalone server reported unexpected url");
+    }
+    if (child.pid === undefined) {
+      failureState.kind = "spawn";
+      throw new Error("standalone server missing pid");
+    }
+
+    const ownerOk = await new Promise<boolean>((resolveOwner, rejectOwner) => {
+      if (startupAbort.signal.aborted) {
+        rejectOwner(new Error("standalone server verification aborted"));
+        return;
+      }
+      const onVerifyAbort = () => rejectOwner(new Error("standalone server verification aborted"));
+      startupAbort.signal.addEventListener("abort", onVerifyAbort, { once: true });
+      Promise.resolve(opts.verifyListener(opts.port, child.pid as number, opts.canonicalBin, startupAbort.signal))
+        .then((ok) => {
+          startupAbort.signal.removeEventListener("abort", onVerifyAbort);
+          if (startupAbort.signal.aborted) {
+            rejectOwner(new Error("standalone server verification aborted"));
+            return;
+          }
+          resolveOwner(ok === true);
+        })
+        .catch((err) => {
+          startupAbort.signal.removeEventListener("abort", onVerifyAbort);
+          rejectOwner(err);
+        });
+    });
+    if (!ownerOk) {
+      failureState.kind = "mismatch";
+      throw new Error("standalone server listener ownership mismatch");
+    }
+    if (exited || closed) {
+      failureState.kind = "exited";
+      throw new Error("standalone server exited during verification");
+    }
+
+    clearTimeout(startupTimer);
+    opts.signal.removeEventListener("abort", onParentAbort);
+    ready = true;
+    return {
+      url: expectedUrl,
+      pid: child.pid,
+      stop,
+      onUnexpectedExit(listener: () => void): () => void {
+        unexpectedExitListeners.add(listener);
+        if ((exited || closed) && !stopping) {
+          try { listener(); } catch { /* ignore */ }
+        }
+        return () => { unexpectedExitListeners.delete(listener); };
+      },
+    };
+  } catch {
+    clearTimeout(startupTimer);
+    opts.signal.removeEventListener("abort", onParentAbort);
+    await stop();
+    if (failureState.kind === "cancelled" || opts.signal.aborted) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_cancelled",
+        "private gateway launch cancelled before client start",
+      );
+    }
+    if (failureState.kind === "spawn") {
+      throw new PrivateGatewayLaunchError(
+        "LAUNCH_SPAWN_FAILED",
+        "failed to spawn private gateway standalone server executable",
+      );
+    }
+    if (failureState.kind === "timeout") {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_startup_timeout",
+        "private gateway standalone server timed out before readiness",
+      );
+    }
+    if (failureState.kind === "mismatch") {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_listener_mismatch",
+        "private gateway standalone server listener ownership check failed",
+      );
+    }
+    if (failureState.kind === "exited" && looksLikeBindCollision(stderrTail)) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_bind_failed",
+        "private gateway standalone server failed to bind loopback port",
+      );
+    }
+    throw new PrivateGatewayLaunchError(
+      "private_gateway_unsupported_executable",
+      "private gateway executable does not support required serve --stdio readiness protocol",
+    );
+  }
+}
+
+/** Collect plaintext and Base64 HTTP Basic auth encodings for a credential value. */
+function collectBasicAuthNeedles(secret: string, usernames: readonly string[] = ["opencode", ""]): string[] {
+  if (secret.length === 0) return [];
+  const out = new Set<string>([secret]);
+  out.add(Buffer.from(secret, "utf8").toString("base64"));
+  for (const user of usernames) {
+    out.add(Buffer.from(`${user}:${secret}`, "utf8").toString("base64"));
+  }
+  return [...out];
+}
+
 /** Collect all secret literals (longest first) that must never reach child traffic or output. */
-function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: string): string[] {
+function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: string, ...extras: string[]): string[] {
   const raw = new Set<string>();
   const add = (value: string | undefined): void => {
     if (typeof value === "string" && value.length > 0) raw.add(value);
   };
   add(apiKey);
   add(apiKey.trim());
+  for (const needle of collectBasicAuthNeedles(apiKey.trim())) add(needle);
   try {
     add(encodeURIComponent(apiKey));
   } catch {
@@ -1026,11 +1723,17 @@ function collectSecretNeedles(baseUrl: string, apiKey: string, localNonce: strin
     const parsed = new URL(trimmedUrl);
     if (parsed.origin && parsed.origin !== "null") add(parsed.origin);
     if (parsed.username) add(parsed.username);
-    if (parsed.password) add(parsed.password);
+    if (parsed.password) {
+      add(parsed.password);
+      for (const needle of collectBasicAuthNeedles(parsed.password, [parsed.username, ""])) add(needle);
+    }
   } catch {
     // ignore invalid URL
   }
   add(localNonce);
+  for (const extra of extras) {
+    for (const needle of collectBasicAuthNeedles(extra)) add(needle);
+  }
   return [...raw].sort((a, b) => b.length - a.length);
 }
 
@@ -1438,12 +2141,35 @@ interface ChildOutcome {
   stderr: string;
 }
 
+/** Reject router-owned transport flags in caller passthrough args before `--`. */
+function validatePrivateGatewayPassthroughArgs(args: readonly string[] | undefined): void {
+  if (!args) return;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (
+      arg === "--standalone" ||
+      arg === "--server" ||
+      arg.startsWith("--standalone=") ||
+      arg.startsWith("--server=")
+    ) {
+      const flagName = arg.startsWith("--server") ? "--server" : "--standalone";
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_invalid_args",
+        `conflicting private-gateway transport argument (${flagName}) is managed by llm-router-axi`,
+      );
+    }
+  }
+}
+
 /**
  * Validate, lease, verify, proxy, and spawn one private-gateway child.
  * The slot lease, HTTP proxy, and tmp tree are always released in the finally.
  */
 export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): Promise<LaunchPrivateGatewayResult> {
   const config = opts.config;
+
+  // Step 0 — reject conflicting passthrough transport flags before any credential/slot work.
+  validatePrivateGatewayPassthroughArgs(opts.args);
 
   // Step A — strict credential validation (redacted failures).
   const creds = loadPrivateGatewayCredentials(config);
@@ -1487,6 +2213,9 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
   let tmpDir: string | undefined;
   let proxy: Server | undefined;
   let proxyListening = false;
+  let standaloneServer: SandboxedStandaloneServer | undefined;
+  let detachUnexpectedServerExit: (() => void) | undefined;
+  let serverExitedUnexpectedly = false;
   let secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, "");
   let runState: {
     proxyPort: number;
@@ -1494,23 +2223,60 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     child: ChildOutcome;
   } | undefined;
 
+  // Shared cancellation lifecycle across readiness, client execution, and OS signals.
+  const launchAbort = new AbortController();
+  const abortLaunch = () => {
+    if (!launchAbort.signal.aborted) launchAbort.abort();
+  };
+  const onExternalAbort = () => abortLaunch();
+  if (opts.signal) {
+    if (opts.signal.aborted) abortLaunch();
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const onProcessSignal = () => abortLaunch();
+  process.on("SIGTERM", onProcessSignal);
+  process.on("SIGINT", onProcessSignal);
+  const executionTimer =
+    typeof opts.executionTimeoutMs === "number" && opts.executionTimeoutMs > 0
+      ? setTimeout(abortLaunch, opts.executionTimeoutMs)
+      : undefined;
+
   let cleanupError: unknown;
   const postRunWarnings: string[] = [];
   const addPostRunWarning = (warning: string): void => {
     if (!postRunWarnings.includes(warning)) postRunWarnings.push(warning);
   };
   try {
-    // Step C — verify the exact credential snapshot the proxy will use.
-    const check = await verifyPrivateGatewayModel(config, opts.fetchImpl, {
-      baseUrl: creds.baseUrl,
-      apiKey: creds.apiKey,
-    });
+    // Step C — verify the exact credential snapshot the proxy will use (cancellable via launchAbort).
+    if (launchAbort.signal.aborted) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_cancelled",
+        "private gateway launch cancelled before client start",
+      );
+    }
+    const check = await verifyPrivateGatewayModel(
+      config,
+      opts.fetchImpl,
+      {
+        baseUrl: creds.baseUrl,
+        apiKey: creds.apiKey,
+      },
+      launchAbort.signal,
+    );
+    if (launchAbort.signal.aborted) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_cancelled",
+        "private gateway launch cancelled before client start",
+      );
+    }
     if (!check.ok) throw new PrivateGatewayLaunchError(check.code, check.reason);
 
     // Step D — isolated tree + one-shot nonce.
     tmpDir = mkdtempSync(join(tmpdir(), "llm-router-pg-"));
     chmodSync(tmpDir, 0o700);
     mkdirSync(join(tmpDir, "home"));
+    const childTmpDir = join(tmpDir, "tmp");
+    mkdirSync(childTmpDir);
     for (const sub of ["cfg", "data", "cache", "state"]) {
       mkdirSync(join(tmpDir, "xdg", sub), { recursive: true });
     }
@@ -1617,6 +2383,7 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       XDG_DATA_HOME: join(tmpDir, "xdg", "data"),
       XDG_CACHE_HOME: join(tmpDir, "xdg", "cache"),
       XDG_STATE_HOME: join(tmpDir, "xdg", "state"),
+      TMPDIR: childTmpDir,
       OPENCODE_CONFIG: cfgPath,
       ...spec.env,
       OPENCODE_DISABLE_MODELS_FETCH: "1",
@@ -1626,27 +2393,193 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
       OPENCODE_DISABLE_CHANNEL_DB: "1",
     };
 
-    const seatbeltProfile = buildSeatbeltProfile({
-      opencodeBin,
-      tmpDir,
-      cwd,
-      allowRw: opts.allowRw,
-      proxyPort: resolvedPort,
-      secretDirs: [secretDir],
-    });
+    const resolvedOpencodeBin = resolveExecutableTarget(opencodeBin, cwd, childEnv);
+    const effectiveOpencodeBin = resolvedOpencodeBin ?? opencodeBin;
+    const executableClass = resolvedOpencodeBin !== null ? classifyExecutable(resolvedOpencodeBin) : null;
+    const standaloneMode = opts.standaloneServerMode ?? "auto";
+    const usePinnedStandaloneServer =
+      !opts.runChild &&
+      resolvedOpencodeBin !== null &&
+      (standaloneMode === "pinned" || (standaloneMode === "auto" && executableClass?.kind === "native"));
 
-    proxyCtx.peerCheck = opts.resolvePeerPid ?? defaultResolvePeerPid(opencodeBin);
+    const shutdownGraceMs = opts.shutdownGraceMs ?? 2000;
+    const readinessTimeoutMs = opts.readinessTimeoutMs ?? 15_000;
+    proxyCtx.peerCheck = opts.resolvePeerPid ?? defaultResolvePeerPid(effectiveOpencodeBin);
+
+    let seatbeltProfile: string;
+    let childArgs: string[];
+    let onChildSpawn: (pid: number) => void;
+
+    if (usePinnedStandaloneServer && executableClass !== null) {
+      const standalonePassword = randomBytes(24).toString("base64url");
+      secretNeedles = collectSecretNeedles(creds.baseUrl, creds.apiKey, localNonce, standalonePassword);
+      proxyCtx.secretNeedles = secretNeedles;
+      childEnv.OPENCODE_PASSWORD = standalonePassword;
+
+      const allocatePort = opts.allocateStandalonePort ?? allocateLoopbackPort;
+      const verifyListener = opts.verifyStandaloneListener ?? defaultVerifyStandaloneListener;
+
+      let startedServer: SandboxedStandaloneServer | undefined;
+      let startedProfile = "";
+      let lastError: unknown;
+      for (let attempt = 0; attempt < MAX_STANDALONE_BIND_ATTEMPTS; attempt += 1) {
+        if (launchAbort.signal.aborted) {
+          throw new PrivateGatewayLaunchError(
+            "private_gateway_cancelled",
+            "private gateway launch cancelled before client start",
+          );
+        }
+        const candidatePort = await new Promise<number>((resolvePort, rejectPort) => {
+          if (launchAbort.signal.aborted) {
+            rejectPort(
+              new PrivateGatewayLaunchError(
+                "private_gateway_cancelled",
+                "private gateway launch cancelled before client start",
+              ),
+            );
+            return;
+          }
+          const allocTimer = setTimeout(() => {
+            launchAbort.signal.removeEventListener("abort", onAllocAbort);
+            rejectPort(
+              new PrivateGatewayLaunchError(
+                "private_gateway_startup_timeout",
+                "private gateway standalone port allocation timed out",
+              ),
+            );
+          }, readinessTimeoutMs);
+          const onAllocAbort = () => {
+            clearTimeout(allocTimer);
+            rejectPort(
+              new PrivateGatewayLaunchError(
+                "private_gateway_cancelled",
+                "private gateway launch cancelled before client start",
+              ),
+            );
+          };
+          launchAbort.signal.addEventListener("abort", onAllocAbort, { once: true });
+          allocatePort()
+            .then((port) => {
+              clearTimeout(allocTimer);
+              launchAbort.signal.removeEventListener("abort", onAllocAbort);
+              if (launchAbort.signal.aborted) {
+                rejectPort(
+                  new PrivateGatewayLaunchError(
+                    "private_gateway_cancelled",
+                    "private gateway launch cancelled before client start",
+                  ),
+                );
+                return;
+              }
+              resolvePort(port);
+            })
+            .catch((err) => {
+              clearTimeout(allocTimer);
+              launchAbort.signal.removeEventListener("abort", onAllocAbort);
+              rejectPort(err);
+            });
+        });
+        const candidateProfile = buildSeatbeltProfile({
+          opencodeBin: effectiveOpencodeBin,
+          tmpDir,
+          cwd,
+          allowRw: opts.allowRw,
+          proxyPort: resolvedPort,
+          standalonePort: candidatePort,
+          secretDirs: [secretDir],
+        });
+        try {
+          startedServer = await startSandboxedStandaloneServer({
+            bin: effectiveOpencodeBin,
+            canonicalBin: executableClass.canonicalPath,
+            port: candidatePort,
+            cwd,
+            env: childEnv,
+            seatbeltProfile: candidateProfile,
+            signal: launchAbort.signal,
+            readinessTimeoutMs,
+            shutdownGraceMs,
+            verifyListener,
+            onSpawn: (pid) => { proxyCtx.spawnedPid = pid; },
+          });
+          startedProfile = candidateProfile;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (
+            err instanceof PrivateGatewayLaunchError &&
+            err.code === "private_gateway_bind_failed" &&
+            attempt + 1 < MAX_STANDALONE_BIND_ATTEMPTS
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!startedServer) {
+        throw lastError ?? new PrivateGatewayLaunchError(
+          "private_gateway_bind_failed",
+          "private gateway standalone server failed to bind loopback port",
+        );
+      }
+      standaloneServer = startedServer;
+      seatbeltProfile = startedProfile;
+      detachUnexpectedServerExit = standaloneServer.onUnexpectedExit(() => {
+        serverExitedUnexpectedly = true;
+        abortLaunch();
+      });
+      childArgs = ["run", "--server", standaloneServer.url, "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])];
+      onChildSpawn = () => {
+        // Proxy peer PID is pinned to the sandboxed standalone server process.
+      };
+    } else {
+      seatbeltProfile = buildSeatbeltProfile({
+        opencodeBin: effectiveOpencodeBin,
+        tmpDir,
+        cwd,
+        allowRw: opts.allowRw,
+        proxyPort: resolvedPort,
+        secretDirs: [secretDir],
+      });
+      childArgs = ["run", "--standalone", "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])];
+      onChildSpawn = (pid) => { proxyCtx.spawnedPid = pid; };
+    }
+
+    if (serverExitedUnexpectedly) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_server_exited",
+        "private gateway standalone server exited unexpectedly",
+        { spawned: false },
+      );
+    }
+
+    if (launchAbort.signal.aborted) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_cancelled",
+        "private gateway launch cancelled before client start",
+      );
+    }
 
     const child = await (opts.runChild ?? defaultLaunchRunner)(
       {
-        bin: opencodeBin,
-        args: ["run", "--standalone", "-m", `${providerId}/${opts.model}`, ...(opts.args ?? [])],
+        bin: effectiveOpencodeBin,
+        args: childArgs,
         cwd,
         env: childEnv,
         seatbeltProfile,
+        signal: launchAbort.signal,
+        shutdownGraceMs,
       },
-      (pid) => { proxyCtx.spawnedPid = pid; },
+      onChildSpawn,
     );
+
+    if (serverExitedUnexpectedly) {
+      throw new PrivateGatewayLaunchError(
+        "private_gateway_server_exited",
+        "private gateway standalone server exited unexpectedly",
+        { spawned: child.spawned !== false },
+      );
+    }
 
     if (child.spawned === false) {
       throw new PrivateGatewayLaunchError(
@@ -1672,32 +2605,51 @@ export async function launchPrivateGateway(opts: LaunchPrivateGatewayOptions): P
     };
   } catch (error) {
     if (error instanceof PrivateGatewayLaunchError) {
-      throw new PrivateGatewayLaunchError(error.code, redactSecrets(error.message, secretNeedles));
+      throw new PrivateGatewayLaunchError(error.code, redactSecrets(error.message, secretNeedles), {
+        spawned: error.spawned,
+      });
     }
     // Never leak raw OS/filesystem paths from unexpected errors.
     throw new PrivateGatewayLaunchError("private_gateway_unavailable", "private gateway launch failed");
   } finally {
     try {
-      releasePrivateGatewaySlot(slotLeaseId, slotOpts);
-    } catch (error) {
-      cleanupError = error;
-    }
-    if (proxy && proxyListening) {
-      try {
-        proxy.closeAllConnections?.();
-        await new Promise<void>((resolveClose) => {
-          proxy!.close(() => resolveClose());
-        });
-      } catch (error) {
-        if (cleanupError === undefined) cleanupError = error;
+      if (executionTimer) clearTimeout(executionTimer);
+      if (detachUnexpectedServerExit) {
+        try { detachUnexpectedServerExit(); } catch { /* ignore */ }
       }
-    }
-    if (tmpDir) {
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch (error) {
-        if (cleanupError === undefined) cleanupError = error;
+      if (standaloneServer) {
+        try {
+          await standaloneServer.stop();
+        } catch (error) {
+          if (cleanupError === undefined) cleanupError = error;
+        }
       }
+      try {
+        releasePrivateGatewaySlot(slotLeaseId, slotOpts);
+      } catch (error) {
+        cleanupError = error;
+      }
+      if (proxy && proxyListening) {
+        try {
+          proxy.closeAllConnections?.();
+          await new Promise<void>((resolveClose) => {
+            proxy!.close(() => resolveClose());
+          });
+        } catch (error) {
+          if (cleanupError === undefined) cleanupError = error;
+        }
+      }
+      if (tmpDir) {
+        try {
+          rmSync(tmpDir, { recursive: true, force: true });
+        } catch (error) {
+          if (cleanupError === undefined) cleanupError = error;
+        }
+      }
+    } finally {
+      if (opts.signal) opts.signal.removeEventListener("abort", onExternalAbort);
+      process.removeListener("SIGTERM", onProcessSignal);
+      process.removeListener("SIGINT", onProcessSignal);
     }
   }
   if (!runState) {

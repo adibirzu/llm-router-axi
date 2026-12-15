@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { loadLedger } from "../src/daily-ceiling.js";
@@ -193,6 +194,24 @@ describe("buildSeatbeltProfile", () => {
       else process.env.HOME = savedHome;
       rmSync(altHome, { recursive: true, force: true });
     }
+  });
+
+  it('allows /tmp symlink literal without granting /tmp or /private/tmp subpaths and supports pinned standalonePort', () => {
+    const tmpDir = join(dir, "sbpl-tmp");
+    const cwd = join(dir, "sbpl-cwd");
+    const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir, cwd });
+    expect(sbpl).toContain('(literal "/tmp")');
+    expect(sbpl).not.toContain('(subpath "/tmp")');
+    expect(sbpl).not.toContain('(subpath "/private/tmp")');
+    expect(sbpl).not.toContain("localhost:*");
+
+    const sbplWithStandalone = buildSeatbeltProfile({ proxyPort: 49152, standalonePort: 49153, tmpDir, cwd });
+    expect(sbplWithStandalone).toContain('(allow network-bind (local tcp "localhost:49153"))');
+    expect(sbplWithStandalone).toContain('(allow network-inbound (local tcp "localhost:49153"))');
+    expect(sbplWithStandalone).toContain('(allow network-outbound (remote tcp "localhost:49153"))');
+    expect(sbplWithStandalone).not.toContain("localhost:*");
+    expect(sbplWithStandalone).not.toContain('(subpath "/tmp")');
+    expect(sbplWithStandalone).not.toContain('(subpath "/private/tmp")');
   });
 });
 
@@ -3419,4 +3438,1162 @@ describe("hardened workspace bounds, proxy boundaries, and error shaping", () =>
     expect(result.cleanupWarning).not.toContain("secret-postrun-dir");
     expect(result.cleanupWarning).not.toContain(postRunSlots);
   });
+
+  it("sets an isolated child TMPDIR inside the per-launch tmpDir so OpenCode never falls back to /tmp", async () => {
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+    let observedTmpDir: string | undefined;
+    let observedHome: string | undefined;
+    let observedProfile: string | null = null;
+    const result = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      fetchImpl: modelsOk as typeof fetch,
+      runChild: async (req, onSpawn) => {
+        onSpawn(process.pid);
+        observedTmpDir = req.env.TMPDIR;
+        observedHome = req.env.HOME;
+        observedProfile = req.seatbeltProfile;
+        expect(typeof req.env.TMPDIR).toBe("string");
+        expect(existsSync(req.env.TMPDIR as string)).toBe(true);
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(typeof observedTmpDir).toBe("string");
+    expect(observedTmpDir).not.toBe("/tmp");
+    expect(observedTmpDir).not.toBe("/private/tmp");
+    expect(dirname(observedTmpDir as string)).toBe(dirname(observedHome as string));
+    expect(observedProfile).toContain('(literal "/tmp")');
+    expect(observedProfile).not.toContain('(subpath "/tmp")');
+    expect(observedProfile).not.toContain('(subpath "/private/tmp")');
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "allows /tmp symlink realpath and isolated TMPDIR under real Seatbelt while denying sibling /tmp files, /tmp listing, and secrets",
+    async () => {
+      const allowedCwd = realpathSync(mkdtempSync("/private/tmp/llm-router-sbpl-tmp-cwd-"));
+      const siblingTmpFile = `/private/tmp/llm-router-sbpl-sibling-${process.pid}-${Date.now()}.txt`;
+      writeFileSync(siblingTmpFile, "sibling-tmp-secret-marker", { mode: 0o600 });
+      const secretPath = realpathSync(envFile());
+
+      const forbiddenServer = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain" }).end("forbidden-loopback");
+      });
+      await new Promise<void>((resolveListen) => forbiddenServer.listen(0, "127.0.0.1", resolveListen));
+      const forbiddenPort = (forbiddenServer.address() as AddressInfo).port;
+
+      const scriptPath = join(allowedCwd, "tmp-isolation-probe.mjs");
+      writeFileSync(
+        scriptPath,
+        [
+          `#!${process.execPath}`,
+          `import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";`,
+          `import { join } from "node:path";`,
+          `const out = {};`,
+          `out.tmpdir = process.env.TMPDIR ?? null;`,
+          `if (process.env.TMPDIR) {`,
+          `  try {`,
+          `    const oc = join(process.env.TMPDIR, "opencode");`,
+          `    mkdirSync(oc, { recursive: true });`,
+          `    writeFileSync(join(oc, "probe.txt"), "ok");`,
+          `    out.tmpdirOpencodeRealpath = realpathSync(oc);`,
+          `  } catch (e) { out.tmpdirOpencodeRealpath = e?.code || String(e); }`,
+          `}`,
+          `try { out.readlinkTmp = readlinkSync("/tmp"); } catch (e) { out.readlinkTmp = e?.code || String(e); }`,
+          `try { out.realpathAllowedViaTmp = realpathSync("/tmp/" + ${JSON.stringify(basename(allowedCwd))}); } catch (e) { out.realpathAllowedViaTmp = e?.code || String(e); }`,
+          `try { readdirSync("/tmp"); out.readdirTmp = "ALLOWED"; } catch (e) { out.readdirTmp = e?.code || String(e); }`,
+          `try { readdirSync("/private/tmp"); out.readdirPrivateTmp = "ALLOWED"; } catch (e) { out.readdirPrivateTmp = e?.code || String(e); }`,
+          `try { readFileSync("/tmp/" + ${JSON.stringify(basename(siblingTmpFile))}, "utf8"); out.readSiblingViaTmp = "ALLOWED"; } catch (e) { out.readSiblingViaTmp = e?.code || String(e); }`,
+          `try { readFileSync(${JSON.stringify(siblingTmpFile)}, "utf8"); out.readSiblingDirect = "ALLOWED"; } catch (e) { out.readSiblingDirect = e?.code || String(e); }`,
+          `try { writeFileSync("/tmp/llm-router-sbpl-escape-" + process.pid + ".txt", "nope"); out.writeTmpEscape = "ALLOWED"; } catch (e) { out.writeTmpEscape = e?.code || String(e); }`,
+          `try { readFileSync(${JSON.stringify(secretPath)}, "utf8"); out.secretRead = "ALLOWED"; } catch (e) { out.secretRead = e?.code || String(e); }`,
+          `try {`,
+          `  const r = await fetch("http://127.0.0.1:${forbiddenPort}/");`,
+          `  out.forbiddenPort = "reached:" + r.status;`,
+          `} catch (e) { out.forbiddenPort = e?.cause?.code || e?.code || String(e); }`,
+          `process.stdout.write(JSON.stringify(out));`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(scriptPath, 0o700);
+
+      const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+      try {
+        const result = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: allowedCwd,
+          opencodeBin: scriptPath,
+          fetchImpl: modelsOk as typeof fetch,
+        });
+        expect(result.ok).toBe(true);
+        const report = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+        expect(typeof report.tmpdir).toBe("string");
+        expect(report.tmpdir).not.toBe("/tmp");
+        expect(report.tmpdir).not.toBe("/private/tmp");
+        expect(String(report.tmpdirOpencodeRealpath)).toMatch(/\/opencode$/);
+        expect(report.readlinkTmp).toBe("private/tmp");
+        expect(report.realpathAllowedViaTmp).toBe(allowedCwd);
+        expect(report.readdirTmp).toBe("EPERM");
+        expect(report.readdirPrivateTmp).toBe("EPERM");
+        expect(report.readSiblingViaTmp).toBe("EPERM");
+        expect(report.readSiblingDirect).toBe("EPERM");
+        expect(report.writeTmpEscape).toBe("EPERM");
+        expect(report.secretRead).toBe("EPERM");
+        expect(report.forbiddenPort).toBe("EPERM");
+      } finally {
+        forbiddenServer.close();
+        rmSync(siblingTmpFile, { force: true });
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
+  const installedOpencodeBin = join(userInfo().homedir, ".opencode", "bin", "opencode");
+  it.runIf(canApplySeatbelt() && existsSync(installedOpencodeBin))(
+    "launches real installed OpenCode under Seatbelt past realpath /tmp/opencode to reach mock upstream inference",
+    async () => {
+      const workBase = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-oc-wt-")));
+      const repoDir = join(workBase, "repo");
+      const wtDir = join(workBase, "wt");
+      mkdirSync(repoDir);
+      spawnSync("git", ["init", "-q"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "synthetic\n");
+      spawnSync("git", ["add", "."], { cwd: repoDir });
+      spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+      spawnSync("git", ["worktree", "add", "-q", wtDir, "-b", "wt-probe"], { cwd: repoDir });
+
+      let chatHits = 0;
+      const fetchImpl = async (url: string | URL | Request) => {
+        const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+        if (target.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        chatHits += 1;
+        const c1 = {
+          id: "chatcmpl-seatbelt-probe",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "orca-inkling-2-mini",
+          choices: [{ index: 0, delta: { role: "assistant", content: "SEATBELT_PROBE_OK" }, finish_reason: null }],
+        };
+        const c2 = {
+          id: "chatcmpl-seatbelt-probe",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "orca-inkling-2-mini",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        };
+        const sse = `data: ${JSON.stringify(c1)}\n\ndata: ${JSON.stringify(c2)}\n\ndata: [DONE]\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+
+      try {
+        const result = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: wtDir,
+          opencodeBin: installedOpencodeBin,
+          args: ["Reply with SEATBELT_PROBE_OK"],
+          fetchImpl: fetchImpl as typeof fetch,
+        });
+        expect(result.stderr).not.toContain("realpath '/tmp/opencode'");
+        expect(result.stderr).not.toContain("Standalone server exited");
+        expect(result.ok).toBe(true);
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain("SEATBELT_PROBE_OK");
+        expect(chatHits).toBeGreaterThanOrEqual(1);
+        expect(result.activeSlotsAfter).toBe(0);
+      } finally {
+        rmSync(workBase, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
+});
+
+describe("Codex R1 Seatbelt & standalone lifecycle regressions", () => {
+  const modelsOk = async () =>
+    new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+
+  function isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it.runIf(canApplySeatbelt())(
+    "P1-A: cancels cleanly during readiness with bounded teardown, kills stalled server holding inherited pipe, releases slot, and removes scratch dir",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p1a-")));
+      const pidFile = join(workDir, "server.pid");
+      const scratchFile = join(workDir, "scratch.path");
+      const ackFile = join(workDir, "ready.ack");
+      const fakeBin = join(workDir, "fake-opencode-hang.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { mkdirSync, writeFileSync } from "node:fs";`,
+          `import { spawn } from "node:child_process";`,
+          `import { dirname, join } from "node:path";`,
+          `process.on("SIGTERM", () => { /* intentionally ignore SIGTERM to test SIGKILL + pipe destroy bound */ });`,
+          `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          `if (process.env.TMPDIR) {`,
+          `  mkdirSync(join(process.env.TMPDIR, "opencode"), { recursive: true });`,
+          `  writeFileSync(join(process.env.TMPDIR, "opencode", "nested.txt"), "x");`,
+          `  writeFileSync(${JSON.stringify(scratchFile)}, dirname(process.env.TMPDIR));`,
+          `}`,
+          `// Spawn a grandchild inheriting stdout so close would block if pipes are not destroyed.`,
+          `const holder = spawn("/bin/sleep", ["30"], { stdio: ["ignore", 1, 2], detached: false });`,
+          `holder.once("spawn", () => {`,
+          `  writeFileSync(${JSON.stringify(ackFile)}, "ready");`,
+          `});`,
+          `setInterval(() => {}, 1000);`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      const ac = new AbortController();
+      let ackObserved = false;
+      const ackDeadline = Date.now() + 5000;
+      const ackPoll = setInterval(() => {
+        if (existsSync(ackFile)) {
+          ackObserved = true;
+          clearInterval(ackPoll);
+          ac.abort(new Error("test-cancel-readiness"));
+        } else if (Date.now() > ackDeadline) {
+          clearInterval(ackPoll);
+          ac.abort(new Error("test-ack-timeout"));
+        }
+      }, 25);
+      const t0 = Date.now();
+      try {
+        let caught: unknown;
+        try {
+          await launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: fakeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            signal: ac.signal,
+            shutdownGraceMs: 200,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        const elapsed = Date.now() - t0;
+        expect(ackObserved).toBe(true);
+        expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+        expect((caught as PrivateGatewayLaunchError).code).toBe("private_gateway_cancelled");
+        expect(elapsed).toBeLessThan(6000);
+        expect(existsSync(pidFile)).toBe(true);
+        const serverPid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(isPidAlive(serverPid)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+        expect(existsSync(scratchFile)).toBe(true);
+        const scratchRoot = readFileSync(scratchFile, "utf8").trim();
+        expect(existsSync(scratchRoot)).toBe(false);
+      } finally {
+        clearInterval(ackPoll);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "P1-B: cancels cleanly mid-run, terminates both server and client, preserves started-workload result, releases slot, and removes scratch dir",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p1b-")));
+      const serverPidFile = join(workDir, "server.pid");
+      const clientPidFile = join(workDir, "client.pid");
+      const scratchFile = join(workDir, "scratch.path");
+      const fakeBin = join(workDir, "fake-opencode-midrun.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { mkdirSync, writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `import { dirname, join } from "node:path";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const portIdx = args.indexOf("--port");`,
+          `  const port = Number(args[portIdx + 1]);`,
+          `  writeFileSync(${JSON.stringify(serverPidFile)}, String(process.pid));`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `  setInterval(() => {}, 1000);`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientPidFile)}, String(process.pid));`,
+          `  if (process.env.TMPDIR) {`,
+          `    mkdirSync(join(process.env.TMPDIR, "opencode"), { recursive: true });`,
+          `    writeFileSync(join(process.env.TMPDIR, "opencode", "nested.txt"), "midrun");`,
+          `    writeFileSync(${JSON.stringify(scratchFile)}, dirname(process.env.TMPDIR));`,
+          `  }`,
+          `  setInterval(() => {}, 1000);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      const ac = new AbortController();
+      const poll = setInterval(() => {
+        if (existsSync(clientPidFile)) {
+          clearInterval(poll);
+          ac.abort(new Error("test-cancel-midrun"));
+        }
+      }, 40);
+      try {
+        const res = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: fakeBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          verifyStandaloneListener: () => true,
+          signal: ac.signal,
+          shutdownGraceMs: 250,
+        });
+        expect(res.spawned).toBe(true);
+        expect(res.ok).toBe(false);
+        expect(res.exitCode).toBe(1);
+        expect(res.activeSlotsAfter).toBe(0);
+        const serverPid = Number(readFileSync(serverPidFile, "utf8").trim());
+        const clientPid = Number(readFileSync(clientPidFile, "utf8").trim());
+        expect(isPidAlive(serverPid)).toBe(false);
+        expect(isPidAlive(clientPid)).toBe(false);
+        const scratchRoot = readFileSync(scratchFile, "utf8").trim();
+        expect(existsSync(scratchRoot)).toBe(false);
+      } finally {
+        clearInterval(poll);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "P2-1: retries loopback bind collision, rejects listener ownership mismatch before client start, and fails closed on post-readiness server exit",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p21-")));
+      const clientMarker = join(workDir, "client-ran.txt");
+      const clientPidFile = join(workDir, "client-exit.pid");
+      const fakeBin = join(workDir, "fake-opencode-p21.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.on("error", (e) => {`,
+          `    process.stderr.write("ServeError: Failed to start server. Is port " + port + " in use? " + e.code + "\\n");`,
+          `    process.exit(1);`,
+          `  });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    if (process.env.TEST_CRASH_AFTER_READY === "1") {`,
+          `      setTimeout(() => process.exit(1), 250);`,
+          `    }`,
+          `  });`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientMarker)}, "started");`,
+          `  writeFileSync(${JSON.stringify(clientPidFile)}, String(process.pid));`,
+          `  if (process.env.TEST_CLIENT_SLEEP === "1") {`,
+          `    setInterval(() => {}, 1000);`,
+          `  } else {`,
+          `    process.stdout.write("BOUND_OK\\n");`,
+          `    process.exit(0);`,
+          `  }`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      // Occupy one port to force a real EADDRINUSE bind collision on attempt 1.
+      const blocker = createNetServer();
+      await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", r));
+      const busyPort = (blocker.address() as AddressInfo).port;
+      const freeProbe = createNetServer();
+      await new Promise<void>((r) => freeProbe.listen(0, "127.0.0.1", r));
+      const freePort = (freeProbe.address() as AddressInfo).port;
+      await new Promise<void>((r) => freeProbe.close(() => r()));
+
+      try {
+        // 1. Bind collision retries on a fresh port and succeeds.
+        const ports = [busyPort, freePort];
+        let allocCalls = 0;
+        const retryRes = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: fakeBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          allocateStandalonePort: async () => ports[allocCalls++] ?? freePort,
+          verifyStandaloneListener: () => true,
+        });
+        expect(retryRes.ok).toBe(true);
+        expect(retryRes.stdout).toContain("BOUND_OK");
+        expect(allocCalls).toBe(2);
+
+        // 2. Listener ownership mismatch fails closed BEFORE spawning the client.
+        rmSync(clientMarker, { force: true });
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: fakeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => false,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_listener_mismatch" });
+        expect(existsSync(clientMarker)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+
+        // 3. Unexpected server exit after readiness terminates the client and fails closed (fresh client PID + startup ack).
+        const crashClientPidFile = join(workDir, "crash-client.pid");
+        const crashBin = join(workDir, "fake-opencode-crash.mjs");
+        writeFileSync(
+          crashBin,
+          [
+            `#!${process.execPath}`,
+            `import { existsSync, writeFileSync } from "node:fs";`,
+            `import { createServer } from "node:http";`,
+            `const args = process.argv.slice(2);`,
+            `if (args[0] === "serve") {`,
+            `  const port = Number(args[args.indexOf("--port") + 1]);`,
+            `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+            `  srv.listen(port, "127.0.0.1", () => {`,
+            `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+            `    const waitClient = setInterval(() => {`,
+            `      if (existsSync(${JSON.stringify(crashClientPidFile)})) {`,
+            `        clearInterval(waitClient);`,
+            `        process.exit(1);`,
+            `      }`,
+            `    }, 25);`,
+            `  });`,
+            `} else {`,
+            `  writeFileSync(${JSON.stringify(crashClientPidFile)}, String(process.pid));`,
+            `  setInterval(() => {}, 1000);`,
+            `}`,
+          ].join("\n"),
+          { mode: 0o700 },
+        );
+        chmodSync(crashBin, 0o700);
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: crashBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_server_exited" });
+        expect(existsSync(crashClientPidFile)).toBe(true);
+        const cPid = Number(readFileSync(crashClientPidFile, "utf8").trim());
+        expect(isPidAlive(cPid)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        blocker.close();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "P2-2: drains large server stderr without deadlock and enforces a strict byte cap on readiness stdout",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p22-")));
+      const noisyBin = join(workDir, "fake-opencode-noisy.mjs");
+      writeFileSync(
+        noisyBin,
+        [
+          `#!${process.execPath}`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  // Write 192 KiB to stderr before readiness (exceeds 64 KiB macOS pipe buffer).`,
+          `  const chunk = "D".repeat(4096) + "\\n";`,
+          `  for (let i = 0; i < 48; i++) process.stderr.write(chunk);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    for (let i = 0; i < 48; i++) process.stdout.write(chunk);`,
+          `  });`,
+          `} else {`,
+          `  process.stdout.write("NOISY_OK\\n");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(noisyBin, 0o700);
+
+      const floodBin = join(workDir, "fake-opencode-flood.mjs");
+      writeFileSync(
+        floodBin,
+        [
+          `#!${process.execPath}`,
+          `// Emit >24 KiB without a newline to trigger readiness byte cap.`,
+          `process.stdout.write("X".repeat(28 * 1024));`,
+          `setInterval(() => {}, 1000);`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(floodBin, 0o700);
+
+      try {
+        const res = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: noisyBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          verifyStandaloneListener: () => true,
+        });
+        expect(res.ok).toBe(true);
+        expect(res.stdout).toContain("NOISY_OK");
+
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: floodBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            shutdownGraceMs: 200,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_unsupported_executable" });
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "P2-3: resolves relative/PATH wrappers against admitted cwd/PATH and classifies native binaries lacking serve --stdio protocol",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p23-")));
+      const relWrapper = join(workDir, "rel-wrapper.sh");
+      writeFileSync(relWrapper, "#!/bin/sh\necho REL_OK\nexit 0\n", { mode: 0o700 });
+      chmodSync(relWrapper, 0o700);
+
+      const pathDir = join(workDir, "bin-on-path");
+      mkdirSync(pathDir);
+      const pathWrapper = join(pathDir, "custom-opencode-wrapper");
+      writeFileSync(pathWrapper, "#!/bin/sh\necho PATH_OK\nexit 0\n", { mode: 0o700 });
+      chmodSync(pathWrapper, 0o700);
+
+      const trueSymlink = join(workDir, "true-symlink");
+      symlinkSync("/usr/bin/true", trueSymlink);
+
+      const savedPath = process.env.PATH;
+      try {
+        // 1. Relative wrapper in admitted cwd (NOT router process.cwd()).
+        const relRes = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: "./rel-wrapper.sh",
+          fetchImpl: modelsOk as typeof fetch,
+        });
+        expect(relRes.ok).toBe(true);
+        expect(relRes.stdout).toContain("REL_OK");
+
+        // 2. PATH-resolved wrapper.
+        process.env.PATH = `${pathDir}:${savedPath ?? ""}`;
+        const pathRes = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: "custom-opencode-wrapper",
+          fetchImpl: modelsOk as typeof fetch,
+        });
+        expect(pathRes.ok).toBe(true);
+        expect(pathRes.stdout).toContain("PATH_OK");
+
+        // 3. Native binary lacking serve --stdio protocol (/usr/bin/true).
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: "/usr/bin/true",
+            fetchImpl: modelsOk as typeof fetch,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_unsupported_executable" });
+
+        // 4. Absolute symlink pointing to a native binary lacking serve --stdio protocol.
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: trueSymlink,
+            fetchImpl: modelsOk as typeof fetch,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_unsupported_executable" });
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH;
+        else process.env.PATH = savedPath;
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it("P2-4: rejects caller passthrough transport conflicts (--standalone, --server) before acquiring slots or quota reservations, while preserving args after --", async () => {
+    const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
+    const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "Europe/Bucharest",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { easy: 3, medium: 5, hard: 8, review: 4, crossCheck: 6, default: 5 },
+      reservationTtlSeconds: 7200,
+      onExpiry: "disable-cap",
+      accounts: {
+        "local-primary": { provider: "local", aliases: ["local@acct0001"] },
+      },
+    };
+    writeFileSync(policyPath(), JSON.stringify(policy));
+
+    const conflictCases: string[][] = [
+      ["--standalone", "hello"],
+      ["--server", "http://127.0.0.1:9999", "hello"],
+      ["--server=http://127.0.0.1:9999", "hello"],
+    ];
+    for (const badArgs of conflictCases) {
+      const cliRes = await run([
+        "launch",
+        "--harness",
+        "opencode",
+        "--model",
+        "orca-inkling-2-mini",
+        "--reserve",
+        "--task",
+        "t-transport-conflict",
+        "--usage-json",
+        usageFile(),
+        "--now",
+        decNow,
+        "--json",
+        "--",
+        ...badArgs,
+      ]);
+      expect(cliRes.exitCode).toBe(2);
+      expect(cliRes.output).toContain("VALIDATION_ERROR");
+      expect(cliRes.output).toContain("transport");
+      expect(Object.keys(loadLedger().reservations)).toHaveLength(0);
+      expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+    }
+
+    await expect(
+      launchPrivateGateway({
+        ...baseLaunchArgs(),
+        args: ["--standalone", "hello"],
+        fetchImpl: modelsOk as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ code: "private_gateway_invalid_args" });
+
+    // Arguments after an explicit -- end-of-options marker are literal prompt text and must be allowed.
+    let capturedArgs: string[] = [];
+    const okRes = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      args: ["--", "--standalone", "--server=http://example.invalid"],
+      fetchImpl: modelsOk as typeof fetch,
+      runChild: async (req, onSpawn) => {
+        onSpawn(process.pid);
+        capturedArgs = req.args;
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    expect(capturedArgs.slice(-3)).toEqual(["--", "--standalone", "--server=http://example.invalid"]);
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "P3-1 & Seatbelt containment: redacts Base64-encoded Basic auth credentials, denies direct /private/tmp writes, and recursively removes per-launch scratch dir",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-r1-p31-")));
+      const scratchPathFile = join(workDir, "scratch-root.txt");
+      const fakeBin = join(workDir, "fake-opencode-p31.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { mkdirSync, writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `import { dirname, join } from "node:path";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `} else {`,
+          `  const pw = process.env.OPENCODE_PASSWORD || "";`,
+          `  const b64User = Buffer.from("opencode:" + pw, "utf8").toString("base64");`,
+          `  const b64Empty = Buffer.from(":" + pw, "utf8").toString("base64");`,
+          `  const b64Raw = Buffer.from(pw, "utf8").toString("base64");`,
+          `  let directPrivateTmpWrite = "ALLOWED";`,
+          `  try {`,
+          `    writeFileSync("/private/tmp/llm-router-sbpl-direct-escape-" + process.pid + ".txt", "nope");`,
+          `  } catch (e) { directPrivateTmpWrite = e?.code || String(e); }`,
+          `  if (process.env.TMPDIR) {`,
+          `    mkdirSync(join(process.env.TMPDIR, "opencode", "deep"), { recursive: true });`,
+          `    writeFileSync(join(process.env.TMPDIR, "opencode", "deep", "state.txt"), "x");`,
+          `    writeFileSync(${JSON.stringify(scratchPathFile)}, dirname(process.env.TMPDIR));`,
+          `  }`,
+          `  process.stdout.write(JSON.stringify({ directPrivateTmpWrite, u: b64User, e: b64Empty, r: b64Raw, pwLen: pw.length }) + "\\n");`,
+          `  process.stderr.write("Authorization: Basic " + b64User + "\\n");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      try {
+        const res = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: fakeBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          verifyStandaloneListener: () => true,
+        });
+        expect(res.ok).toBe(true);
+        const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+        expect(parsed.pwLen).toBeGreaterThan(16);
+        expect(parsed.directPrivateTmpWrite).toBe("EPERM");
+        expect(parsed.u).toBe("[REDACTED]");
+        expect(parsed.e).toBe("[REDACTED]");
+        expect(parsed.r).toBe("[REDACTED]");
+        expect(res.stderr).toContain("Authorization: Basic [REDACTED]");
+        const scratchRoot = readFileSync(scratchPathFile, "utf8").trim();
+        expect(existsSync(scratchRoot)).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+});
+
+describe("CodeRabbit PR #35 regressions (CR-1..CR-7)", () => {
+  const modelsOk = async () =>
+    new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+
+  function isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it.runIf(canApplySeatbelt())(
+    "CR-1: marks post-spawn standalone server exit as spawned=true and retains quota reservation in launch CLI",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr1-")));
+      const clientAck = join(workDir, "client-started.pid");
+      const crashBin = join(workDir, "fake-opencode-cr1.mjs");
+      writeFileSync(
+        crashBin,
+        [
+          `#!${process.execPath}`,
+          `import { existsSync, writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    const poll = setInterval(() => {`,
+          `      if (existsSync(${JSON.stringify(clientAck)})) {`,
+          `        clearInterval(poll);`,
+          `        process.exit(1);`,
+          `      }`,
+          `    }, 25);`,
+          `  });`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientAck)}, String(process.pid));`,
+          `  setInterval(() => {}, 1000);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(crashBin, 0o700);
+
+      try {
+        let caught: unknown;
+        try {
+          await launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: crashBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+        const pgErr = caught as PrivateGatewayLaunchError & { spawned?: boolean };
+        expect(pgErr.code).toBe("private_gateway_server_exited");
+        expect(pgErr.spawned).toBe(true);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "CR-2: aborts active client immediately on standalone server exit even when a descendant holds stdout open",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr2-")));
+      const clientPidFile = join(workDir, "client.pid");
+      const pipeBin = join(workDir, "fake-opencode-cr2.mjs");
+      writeFileSync(
+        pipeBin,
+        [
+          `#!${process.execPath}`,
+          `import { existsSync, writeFileSync } from "node:fs";`,
+          `import { spawn } from "node:child_process";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  // Spawn a pipe-holding grandchild so close would wait 30s after server exit.`,
+          `  spawn("/bin/sleep", ["30"], { stdio: ["ignore", 1, 2], detached: false });`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `    const poll = setInterval(() => {`,
+          `      if (existsSync(${JSON.stringify(clientPidFile)})) {`,
+          `        clearInterval(poll);`,
+          `        process.exit(1);`,
+          `      }`,
+          `    }, 25);`,
+          `  });`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientPidFile)}, String(process.pid));`,
+          `  setInterval(() => {}, 1000);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(pipeBin, 0o700);
+
+      const t0 = Date.now();
+      try {
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: pipeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => true,
+            shutdownGraceMs: 250,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_server_exited" });
+        expect(Date.now() - t0).toBeLessThan(6000);
+        expect(existsSync(clientPidFile)).toBe(true);
+        expect(isPidAlive(Number(readFileSync(clientPidFile, "utf8").trim()))).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(canApplySeatbelt())(
+    "CR-3: keeps startup cancellable and bounded across both allocateStandalonePort and verifyStandaloneListener",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr3-")));
+      const clientMarker = join(workDir, "client-ran.txt");
+      const fakeBin = join(workDir, "fake-opencode-cr3.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { writeFileSync } from "node:fs";`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `  setInterval(() => {}, 1000);`,
+          `} else {`,
+          `  writeFileSync(${JSON.stringify(clientMarker)}, "started");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      try {
+        // Subcase A: abort while allocateStandalonePort is hung.
+        const acAlloc = new AbortController();
+        const tAlloc = setTimeout(() => acAlloc.abort(new Error("cancel-alloc")), 120);
+        try {
+          await expect(
+            launchPrivateGateway({
+              ...baseLaunchArgs(),
+              cwd: workDir,
+              opencodeBin: fakeBin,
+              fetchImpl: modelsOk as typeof fetch,
+              standaloneServerMode: "pinned",
+              allocateStandalonePort: () => new Promise<number>(() => { /* never resolves */ }),
+              signal: acAlloc.signal,
+            }),
+          ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+        } finally {
+          clearTimeout(tAlloc);
+        }
+
+        // Subcase B: readiness timeout expires while verifyStandaloneListener is hung (client never starts).
+        await expect(
+          launchPrivateGateway({
+            ...baseLaunchArgs(),
+            cwd: workDir,
+            opencodeBin: fakeBin,
+            fetchImpl: modelsOk as typeof fetch,
+            standaloneServerMode: "pinned",
+            verifyStandaloneListener: () => new Promise<boolean>(() => { /* never resolves */ }),
+            readinessTimeoutMs: 400,
+            shutdownGraceMs: 200,
+          }),
+        ).rejects.toMatchObject({ code: "private_gateway_startup_timeout" });
+        expect(existsSync(clientMarker)).toBe(false);
+        expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it("CR-4: redacts attached =<value> from transport-conflict error messages in CLI and launcher", async () => {
+    const secretUrl = "https://user:super-secret-url-token@127.0.0.1:9999";
+    const cliRes = await run([
+      "launch",
+      "--harness",
+      "opencode",
+      "--model",
+      "orca-inkling-2-mini",
+      "--usage-json",
+      usageFile(),
+      "--now",
+      "1000",
+      "--json",
+      "--",
+      `--server=${secretUrl}`,
+      "hello",
+    ]);
+    expect(cliRes.exitCode).toBe(2);
+    expect(cliRes.output).toContain("VALIDATION_ERROR");
+    expect(cliRes.output).toContain("--server");
+    expect(cliRes.output).not.toContain("super-secret-url-token");
+    expect(cliRes.output).not.toContain("127.0.0.1:9999");
+
+    let caught: unknown;
+    try {
+      await launchPrivateGateway({
+        ...baseLaunchArgs(),
+        args: [`--server=${secretUrl}`, "hello"],
+        fetchImpl: modelsOk as typeof fetch,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PrivateGatewayLaunchError);
+    const err = caught as PrivateGatewayLaunchError;
+    expect(err.code).toBe("private_gateway_invalid_args");
+    expect(err.message).toContain("--server");
+    expect(err.message).not.toContain("super-secret-url-token");
+    expect(err.message).not.toContain("127.0.0.1:9999");
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "CR-5: defaultLaunchRunner rejects an already-aborted signal without spawning the child",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr5-")));
+      const marker = join(workDir, "must-not-spawn.txt");
+      const script = join(workDir, "touch.sh");
+      writeFileSync(script, `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o700 });
+      chmodSync(script, 0o700);
+
+      const ac = new AbortController();
+      ac.abort(new Error("already-aborted"));
+      const sbpl = buildSeatbeltProfile({ opencodeBin: script, tmpDir: workDir, cwd: workDir, proxyPort: 49152 });
+      try {
+        await expect(
+          defaultLaunchRunner(
+            {
+              bin: script,
+              args: [],
+              cwd: workDir,
+              env: { PATH: process.env.PATH ?? "" },
+              seatbeltProfile: sbpl,
+              signal: ac.signal,
+            },
+            () => undefined,
+          ),
+        ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("CR-6: propagates launch cancellation signal into /models verification and throws private_gateway_cancelled", async () => {
+    const ac = new AbortController();
+    let modelsSignalAborted = false;
+    let runChildCalled = false;
+    const slowModelsFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => {
+          modelsSignalAborted = true;
+          reject(new Error("aborted"));
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init?.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    const t = setTimeout(() => ac.abort(new Error("cancel-models")), 100);
+    try {
+      await expect(
+        launchPrivateGateway({
+          ...baseLaunchArgs(),
+          fetchImpl: slowModelsFetch as typeof fetch,
+          runChild: async () => {
+            runChildCalled = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+          signal: ac.signal,
+        }),
+      ).rejects.toMatchObject({ code: "private_gateway_cancelled" });
+      expect(runChildCalled).toBe(false);
+      expect(modelsSignalAborted).toBe(true);
+      expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: stateFile(), config: loadGatewayConfig() })).toBe(0);
+    } finally {
+      clearTimeout(t);
+    }
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "CR-7: keeps SIGTERM/SIGINT handlers attached during bounded teardown and removes them once cleanup completes",
+    async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-cr7-")));
+      const baselineSigterm = process.listenerCount("SIGTERM");
+      const baselineSigint = process.listenerCount("SIGINT");
+      const fakeBin = join(workDir, "fake-opencode-cr7.mjs");
+      writeFileSync(
+        fakeBin,
+        [
+          `#!${process.execPath}`,
+          `import { createServer } from "node:http";`,
+          `const args = process.argv.slice(2);`,
+          `if (args[0] === "serve") {`,
+          `  const port = Number(args[args.indexOf("--port") + 1]);`,
+          `  process.on("SIGTERM", () => { setTimeout(() => process.exit(0), 250); });`,
+          `  const srv = createServer((_req, res) => { res.writeHead(200).end("ok"); });`,
+          `  srv.listen(port, "127.0.0.1", () => {`,
+          `    process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + port }) + "\\n");`,
+          `  });`,
+          `} else {`,
+          `  process.stdout.write("DONE\\n");`,
+          `  process.exit(0);`,
+          `}`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+
+      let sigtermDuringTeardown = baselineSigterm;
+      let sigintDuringTeardown = baselineSigint;
+      let poll: ReturnType<typeof setInterval> | undefined;
+      try {
+        const launchPromise = launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: workDir,
+          opencodeBin: fakeBin,
+          fetchImpl: modelsOk as typeof fetch,
+          standaloneServerMode: "pinned",
+          verifyStandaloneListener: () => {
+            // Once server is ready and client finishes quickly (~50ms), server takes 250ms to stop on SIGTERM.
+            // Sample listener counts ~150ms into teardown to confirm signal handlers are still attached.
+            poll = setInterval(() => {
+              sigtermDuringTeardown = process.listenerCount("SIGTERM");
+              sigintDuringTeardown = process.listenerCount("SIGINT");
+            }, 30);
+            return true;
+          },
+        });
+        const res = await launchPromise;
+        if (poll) clearInterval(poll);
+        expect(res.ok).toBe(true);
+        expect(sigtermDuringTeardown).toBeGreaterThan(baselineSigterm);
+        expect(sigintDuringTeardown).toBeGreaterThan(baselineSigint);
+        expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm);
+        expect(process.listenerCount("SIGINT")).toBe(baselineSigint);
+      } finally {
+        if (poll) clearInterval(poll);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
 });
