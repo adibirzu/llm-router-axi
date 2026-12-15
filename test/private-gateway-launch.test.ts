@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:http";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { loadLedger } from "../src/daily-ceiling.js";
@@ -193,6 +193,24 @@ describe("buildSeatbeltProfile", () => {
       else process.env.HOME = savedHome;
       rmSync(altHome, { recursive: true, force: true });
     }
+  });
+
+  it('allows /tmp symlink literal without granting /tmp or /private/tmp subpaths and supports pinned standalonePort', () => {
+    const tmpDir = join(dir, "sbpl-tmp");
+    const cwd = join(dir, "sbpl-cwd");
+    const sbpl = buildSeatbeltProfile({ proxyPort: 49152, tmpDir, cwd });
+    expect(sbpl).toContain('(literal "/tmp")');
+    expect(sbpl).not.toContain('(subpath "/tmp")');
+    expect(sbpl).not.toContain('(subpath "/private/tmp")');
+    expect(sbpl).not.toContain("localhost:*");
+
+    const sbplWithStandalone = buildSeatbeltProfile({ proxyPort: 49152, standalonePort: 49153, tmpDir, cwd });
+    expect(sbplWithStandalone).toContain('(allow network-bind (local tcp "localhost:49153"))');
+    expect(sbplWithStandalone).toContain('(allow network-inbound (local tcp "localhost:49153"))');
+    expect(sbplWithStandalone).toContain('(allow network-outbound (remote tcp "localhost:49153"))');
+    expect(sbplWithStandalone).not.toContain("localhost:*");
+    expect(sbplWithStandalone).not.toContain('(subpath "/tmp")');
+    expect(sbplWithStandalone).not.toContain('(subpath "/private/tmp")');
   });
 });
 
@@ -3419,4 +3437,188 @@ describe("hardened workspace bounds, proxy boundaries, and error shaping", () =>
     expect(result.cleanupWarning).not.toContain("secret-postrun-dir");
     expect(result.cleanupWarning).not.toContain(postRunSlots);
   });
+
+  it("sets an isolated child TMPDIR inside the per-launch tmpDir so OpenCode never falls back to /tmp", async () => {
+    const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+    let observedTmpDir: string | undefined;
+    let observedHome: string | undefined;
+    let observedProfile: string | null = null;
+    const result = await launchPrivateGateway({
+      ...baseLaunchArgs(),
+      fetchImpl: modelsOk as typeof fetch,
+      runChild: async (req, onSpawn) => {
+        onSpawn(process.pid);
+        observedTmpDir = req.env.TMPDIR;
+        observedHome = req.env.HOME;
+        observedProfile = req.seatbeltProfile;
+        expect(typeof req.env.TMPDIR).toBe("string");
+        expect(existsSync(req.env.TMPDIR as string)).toBe(true);
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(typeof observedTmpDir).toBe("string");
+    expect(observedTmpDir).not.toBe("/tmp");
+    expect(observedTmpDir).not.toBe("/private/tmp");
+    expect(dirname(observedTmpDir as string)).toBe(dirname(observedHome as string));
+    expect(observedProfile).toContain('(literal "/tmp")');
+    expect(observedProfile).not.toContain('(subpath "/tmp")');
+    expect(observedProfile).not.toContain('(subpath "/private/tmp")');
+  });
+
+  it.runIf(canApplySeatbelt())(
+    "allows /tmp symlink realpath and isolated TMPDIR under real Seatbelt while denying sibling /tmp files, /tmp listing, and secrets",
+    async () => {
+      const allowedCwd = realpathSync(mkdtempSync("/private/tmp/llm-router-sbpl-tmp-cwd-"));
+      const siblingTmpFile = `/private/tmp/llm-router-sbpl-sibling-${process.pid}-${Date.now()}.txt`;
+      writeFileSync(siblingTmpFile, "sibling-tmp-secret-marker", { mode: 0o600 });
+      const secretPath = realpathSync(envFile());
+
+      const forbiddenServer = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain" }).end("forbidden-loopback");
+      });
+      await new Promise<void>((resolveListen) => forbiddenServer.listen(0, "127.0.0.1", resolveListen));
+      const forbiddenPort = (forbiddenServer.address() as AddressInfo).port;
+
+      const scriptPath = join(allowedCwd, "tmp-isolation-probe.mjs");
+      writeFileSync(
+        scriptPath,
+        [
+          `#!${process.execPath}`,
+          `import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";`,
+          `import { join } from "node:path";`,
+          `const out = {};`,
+          `out.tmpdir = process.env.TMPDIR ?? null;`,
+          `if (process.env.TMPDIR) {`,
+          `  try {`,
+          `    const oc = join(process.env.TMPDIR, "opencode");`,
+          `    mkdirSync(oc, { recursive: true });`,
+          `    writeFileSync(join(oc, "probe.txt"), "ok");`,
+          `    out.tmpdirOpencodeRealpath = realpathSync(oc);`,
+          `  } catch (e) { out.tmpdirOpencodeRealpath = e?.code || String(e); }`,
+          `}`,
+          `try { out.readlinkTmp = readlinkSync("/tmp"); } catch (e) { out.readlinkTmp = e?.code || String(e); }`,
+          `try { out.realpathAllowedViaTmp = realpathSync("/tmp/" + ${JSON.stringify(basename(allowedCwd))}); } catch (e) { out.realpathAllowedViaTmp = e?.code || String(e); }`,
+          `try { readdirSync("/tmp"); out.readdirTmp = "ALLOWED"; } catch (e) { out.readdirTmp = e?.code || String(e); }`,
+          `try { readdirSync("/private/tmp"); out.readdirPrivateTmp = "ALLOWED"; } catch (e) { out.readdirPrivateTmp = e?.code || String(e); }`,
+          `try { readFileSync("/tmp/" + ${JSON.stringify(basename(siblingTmpFile))}, "utf8"); out.readSiblingViaTmp = "ALLOWED"; } catch (e) { out.readSiblingViaTmp = e?.code || String(e); }`,
+          `try { readFileSync(${JSON.stringify(siblingTmpFile)}, "utf8"); out.readSiblingDirect = "ALLOWED"; } catch (e) { out.readSiblingDirect = e?.code || String(e); }`,
+          `try { writeFileSync("/tmp/llm-router-sbpl-escape-" + process.pid + ".txt", "nope"); out.writeTmpEscape = "ALLOWED"; } catch (e) { out.writeTmpEscape = e?.code || String(e); }`,
+          `try { readFileSync(${JSON.stringify(secretPath)}, "utf8"); out.secretRead = "ALLOWED"; } catch (e) { out.secretRead = e?.code || String(e); }`,
+          `try {`,
+          `  const r = await fetch("http://127.0.0.1:${forbiddenPort}/");`,
+          `  out.forbiddenPort = "reached:" + r.status;`,
+          `} catch (e) { out.forbiddenPort = e?.cause?.code || e?.code || String(e); }`,
+          `process.stdout.write(JSON.stringify(out));`,
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      chmodSync(scriptPath, 0o700);
+
+      const modelsOk = async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+      try {
+        const result = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: allowedCwd,
+          opencodeBin: scriptPath,
+          fetchImpl: modelsOk as typeof fetch,
+        });
+        expect(result.ok).toBe(true);
+        const report = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+        expect(typeof report.tmpdir).toBe("string");
+        expect(report.tmpdir).not.toBe("/tmp");
+        expect(report.tmpdir).not.toBe("/private/tmp");
+        expect(String(report.tmpdirOpencodeRealpath)).toMatch(/\/opencode$/);
+        expect(report.readlinkTmp).toBe("private/tmp");
+        expect(report.realpathAllowedViaTmp).toBe(allowedCwd);
+        expect(report.readdirTmp).toBe("EPERM");
+        expect(report.readdirPrivateTmp).toBe("EPERM");
+        expect(report.readSiblingViaTmp).toBe("EPERM");
+        expect(report.readSiblingDirect).toBe("EPERM");
+        expect(report.writeTmpEscape).toBe("EPERM");
+        expect(report.secretRead).toBe("EPERM");
+        expect(report.forbiddenPort).toBe("EPERM");
+      } finally {
+        forbiddenServer.close();
+        rmSync(siblingTmpFile, { force: true });
+        rmSync(allowedCwd, { recursive: true, force: true });
+      }
+    },
+  );
+
+  const installedOpencodeBin = join(userInfo().homedir, ".opencode", "bin", "opencode");
+  it.runIf(canApplySeatbelt() && existsSync(installedOpencodeBin))(
+    "launches real installed OpenCode under Seatbelt past realpath /tmp/opencode to reach mock upstream inference",
+    async () => {
+      const workBase = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-oc-wt-")));
+      const repoDir = join(workBase, "repo");
+      const wtDir = join(workBase, "wt");
+      mkdirSync(repoDir);
+      spawnSync("git", ["init", "-q"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "synthetic\n");
+      spawnSync("git", ["add", "."], { cwd: repoDir });
+      spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+      spawnSync("git", ["worktree", "add", "-q", wtDir, "-b", "wt-probe"], { cwd: repoDir });
+
+      let chatHits = 0;
+      const fetchImpl = async (url: string | URL | Request) => {
+        const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+        if (target.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        chatHits += 1;
+        const c1 = {
+          id: "chatcmpl-seatbelt-probe",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "orca-inkling-2-mini",
+          choices: [{ index: 0, delta: { role: "assistant", content: "SEATBELT_PROBE_OK" }, finish_reason: null }],
+        };
+        const c2 = {
+          id: "chatcmpl-seatbelt-probe",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "orca-inkling-2-mini",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        };
+        const sse = `data: ${JSON.stringify(c1)}\n\ndata: ${JSON.stringify(c2)}\n\ndata: [DONE]\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+
+      try {
+        const result = await launchPrivateGateway({
+          ...baseLaunchArgs(),
+          cwd: wtDir,
+          opencodeBin: installedOpencodeBin,
+          args: ["Reply with SEATBELT_PROBE_OK"],
+          fetchImpl: fetchImpl as typeof fetch,
+        });
+        expect(result.stderr).not.toContain("realpath '/tmp/opencode'");
+        expect(result.stderr).not.toContain("Standalone server exited");
+        expect(result.ok).toBe(true);
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain("SEATBELT_PROBE_OK");
+        expect(chatHits).toBeGreaterThanOrEqual(1);
+        expect(result.activeSlotsAfter).toBe(0);
+      } finally {
+        rmSync(workBase, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 });
