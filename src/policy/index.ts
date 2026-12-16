@@ -33,6 +33,7 @@ export {
   configDir,
   configPath,
   loadEffectivePolicy,
+  PolicyWriteTargetError,
   readPolicyFile,
   stateDir,
   writePolicyFile,

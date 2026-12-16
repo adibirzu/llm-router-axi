@@ -14,6 +14,7 @@ import {
   configPath,
   defaultPolicyJson,
   loadEffectivePolicy,
+  PolicyWriteTargetError,
   readDefaultPolicy,
   readPolicyFile,
   resolveLaneCandidates,
@@ -181,10 +182,12 @@ function policyInit(args: string[]): string {
     );
   }
 
+  const defaultLabel =
+    calibration === null ? "bundled default" : `${calibration.tier}-calibrated default`;
   const messages: Record<"written" | "unchanged" | "differs", string> = {
-    written: `policy: wrote the bundled default to ${rendered}`,
+    written: `policy: wrote the ${defaultLabel} to ${rendered}`,
     unchanged: `policy: already initialized at ${rendered} (no-op)`,
-    differs: `policy: already initialized at ${rendered}, differs from the bundled default`,
+    differs: `policy: already initialized at ${rendered}, differs from the ${defaultLabel}`,
   };
   const message = messages[outcome.action];
 
@@ -198,7 +201,7 @@ function policyInit(args: string[]): string {
     },
     helpBlock([
       outcome.action === "differs"
-        ? "Run `llm-router-axi policy init --force` to overwrite with the bundled default"
+        ? `Run \`llm-router-axi policy init --force\` to overwrite with the ${defaultLabel}`
         : "Run `llm-router-axi policy show` to inspect the effective policy",
       "Run `llm-router-axi policy validate` to check the file",
     ]),
@@ -224,7 +227,14 @@ function writeDefault(
       return { action: "differs" };
     }
   }
-  writePolicyFile(path, contents);
+  try {
+    writePolicyFile(path, contents);
+  } catch (error) {
+    if (error instanceof PolicyWriteTargetError) {
+      throwPolicyError(error.message, []);
+    }
+    throw error;
+  }
   return { action: "written" };
 }
 
@@ -352,7 +362,9 @@ function policyCalibrate(args: string[]): string {
   const apply = booleans.has("--apply");
   const json = booleans.has("--json");
 
-  const read = file ? readPolicyFile(file) : loadEffectivePolicy();
+  const read = file
+    ? readPolicyFile(file, { noFollow: apply })
+    : loadEffectivePolicy(process.env, { noFollow: apply });
   if (!read.ok) {
     throwPolicyError(read.message, read.issues);
   }
@@ -376,7 +388,14 @@ function policyCalibrate(args: string[]): string {
           validated.issues,
         );
       }
-      writePolicyFile(targetPath, `${JSON.stringify(updated, null, 2)}\n`);
+      try {
+        writePolicyFile(targetPath, `${JSON.stringify(updated, null, 2)}\n`);
+      } catch (error) {
+        if (error instanceof PolicyWriteTargetError) {
+          throwPolicyError(error.message, []);
+        }
+        throw error;
+      }
       action = "applied";
       applied = true;
     }

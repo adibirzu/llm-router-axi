@@ -52,7 +52,7 @@ inputs:
                                 suite enforces maxConcurrentSuites; local-llm
                                 refuses when every llama.cpp parallel slot
                                 is busy
-  --json                        emit {ok, measured, reasons, signals[], roots[]}
+  --json                        emit {ok, measured, reasons, signals[], roots[], hardware, calibration}
                                 as JSON
 flags[${CAPACITY_FLAGS.length + 1}]:
 ${CAPACITY_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
