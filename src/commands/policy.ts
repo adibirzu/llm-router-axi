@@ -5,12 +5,20 @@ import { AxiError } from "axi-sdk-js";
 import { suiteLimit } from "../capacity.js";
 import { parseArgs, type FlagSpec } from "../args.js";
 import {
+  applyCalibratedCapacity,
+  calibrateCapacity,
+  detectHostHardware,
+  diffCapacitySettings,
+} from "../hardware.js";
+import {
   configPath,
   defaultPolicyJson,
   loadEffectivePolicy,
+  readDefaultPolicy,
   readPolicyFile,
   resolveLaneCandidates,
   stateDir,
+  validatePolicy,
   writePolicyFile,
 } from "../policy/index.js";
 import type { Policy } from "../policy/types.js";
@@ -22,6 +30,23 @@ const DIFFICULTIES = ["easy", "medium", "hard"] as const;
 
 const INIT_FLAGS: FlagSpec[] = [
   { name: "--force", description: "Overwrite an existing policy file" },
+  {
+    name: "--no-calibrate",
+    description: "Write the raw bundled default capacity without host calibration",
+  },
+  { name: "--json", description: "Emit JSON instead of TOON" },
+];
+
+const CALIBRATE_FLAGS: FlagSpec[] = [
+  {
+    name: "--file",
+    value: "path",
+    description: "Calibrate this policy file instead of the active policy",
+  },
+  {
+    name: "--apply",
+    description: "Write the calibrated capacity to the target policy file",
+  },
   { name: "--json", description: "Emit JSON instead of TOON" },
 ];
 
@@ -35,31 +60,48 @@ const VALIDATE_FLAGS: FlagSpec[] = [
   { name: "--json", description: "Emit JSON instead of TOON" },
 ];
 
-export const POLICY_HELP = `usage: llm-router-axi policy <init|show|validate> [flags]
+export const POLICY_HELP = `usage: llm-router-axi policy <init|show|validate|calibrate> [flags]
 description: Inspect and validate the routing doctrine policy file.
-subcommands[3]:
-  init      write the bundled default policy to the config path (idempotent)
-  show      print the effective policy and its lanes
-  validate  check a policy file against policy.schema.json
+subcommands[4]:
+  init       write the host-calibrated default policy to the config path (idempotent)
+  show       print the effective policy and its lanes
+  validate   check a policy file against policy.schema.json
+  calibrate  map capacity thresholds to the detected host hardware tier
 flags[1]:
   --help
 examples:
   llm-router-axi policy init
+  llm-router-axi policy init --no-calibrate
+  llm-router-axi policy calibrate --json
   llm-router-axi policy show --full
   llm-router-axi policy validate --file ./policy.json
 config path: ${configPath()}
 state path:  ${stateDir()}
 `;
 
-const INIT_HELP = `usage: llm-router-axi policy init [--force] [--json]
-description: Write the bundled default policy to the config path.
+const INIT_HELP = `usage: llm-router-axi policy init [--force] [--no-calibrate] [--json]
+description: Write the bundled default policy to the config path, calibrated
+  to the detected host hardware tier unless --no-calibrate is passed.
   Idempotent: an existing byte-identical file is a silent no-op.
-flags[3]:
+flags[${INIT_FLAGS.length + 1}]:
 ${INIT_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}  ${flag.description}`).join("\n")}
   --help
 examples:
   llm-router-axi policy init
+  llm-router-axi policy init --no-calibrate
   llm-router-axi policy init --force
+`;
+
+const CALIBRATE_HELP = `usage: llm-router-axi policy calibrate [--file <path>] [--apply] [--json]
+description: Compare capacity thresholds with the detected host hardware tier
+  and recommend calibrated values. Dry-run by default; --apply writes them.
+flags[${CALIBRATE_FLAGS.length + 1}]:
+${CALIBRATE_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}  ${flag.description}`).join("\n")}
+  --help
+examples:
+  llm-router-axi policy calibrate --json
+  llm-router-axi policy calibrate --file ./policy.json --json
+  llm-router-axi policy calibrate --apply
 `;
 
 const SHOW_HELP = `usage: llm-router-axi policy show [--full] [--json]
@@ -96,9 +138,11 @@ export async function policyCommand(args: string[]): Promise<string> {
       return policyShow(rest);
     case "validate":
       return policyValidate(rest);
+    case "calibrate":
+      return policyCalibrate(rest);
     default:
       throw new AxiError(`unknown policy subcommand: ${sub}`, "VALIDATION_ERROR", [
-        "Valid subcommands: init, show, validate",
+        "Valid subcommands: init, show, validate, calibrate",
         "Run `llm-router-axi policy --help`",
       ]);
   }
@@ -110,9 +154,14 @@ function policyInit(args: string[]): string {
   }
   const { booleans } = parseArgs("policy init", args, INIT_FLAGS);
   const force = booleans.has("--force");
+  const noCalibrate = booleans.has("--no-calibrate");
   const json = booleans.has("--json");
   const path = configPath();
-  const defaultJson = defaultPolicyJson();
+  const calibration = noCalibrate ? null : calibrateCapacity(detectHostHardware());
+  const defaultJson =
+    calibration === null
+      ? defaultPolicyJson()
+      : `${JSON.stringify(applyCalibratedCapacity(readDefaultPolicy(), calibration), null, 2)}\n`;
 
   const outcome = writeDefault(path, defaultJson, force);
   const rendered = collapseHome(path);
@@ -124,6 +173,8 @@ function policyInit(args: string[]): string {
         path,
         version: 1,
         force,
+        calibrated: !noCalibrate,
+        ...(calibration ? { tier: calibration.tier } : {}),
       },
       null,
       2,
@@ -288,6 +339,89 @@ function policyValidate(args: string[]): string {
     helpBlock([
       "Run `llm-router-axi policy show --full` to inspect every lane",
       "Run `llm-router-axi route --kind ship --difficulty medium --surface backend` to route a task",
+    ]),
+  );
+}
+
+function policyCalibrate(args: string[]): string {
+  if (args.includes("--help") || args.includes("-h")) {
+    return CALIBRATE_HELP;
+  }
+  const { values, booleans } = parseArgs("policy calibrate", args, CALIBRATE_FLAGS);
+  const file = values.get("--file");
+  const apply = booleans.has("--apply");
+  const json = booleans.has("--json");
+
+  const read = file ? readPolicyFile(file) : loadEffectivePolicy();
+  if (!read.ok) {
+    throwPolicyError(read.message, read.issues);
+  }
+
+  const targetPath = file ?? configPath();
+  const hardware = detectHostHardware();
+  const calibration = calibrateCapacity(hardware);
+  const diff = diffCapacitySettings(read.policy.capacity, calibration.recommended);
+
+  let action: "dry-run" | "applied" | "unchanged" = "dry-run";
+  let applied = false;
+  if (apply) {
+    if (diff.length === 0 && (Boolean(file) || read.source === "file")) {
+      action = "unchanged";
+    } else {
+      const updated = applyCalibratedCapacity(read.policy, calibration);
+      const validated = validatePolicy(updated);
+      if (!validated.ok) {
+        throwPolicyError(
+          `calibrated policy failed validation: ${targetPath}`,
+          validated.issues,
+        );
+      }
+      writePolicyFile(targetPath, `${JSON.stringify(updated, null, 2)}\n`);
+      action = "applied";
+      applied = true;
+    }
+  }
+
+  const source = file ? "file" : read.source;
+  if (json) {
+    return JSON.stringify(
+      {
+        action,
+        applied,
+        path: targetPath,
+        source,
+        hardware: { ...calibration.hardware, tier: calibration.tier },
+        tier: calibration.tier,
+        current: read.policy.capacity,
+        recommended: calibration.recommended,
+        diff,
+        rationale: calibration.rationale,
+      },
+      null,
+      2,
+    );
+  }
+
+  return toon(
+    {
+      calibration: {
+        action,
+        applied,
+        path: collapseHome(targetPath),
+        source: source === "file" ? "file" : "built-in default",
+        tier: calibration.tier,
+        hardware: `${calibration.hardware.totalMemGiB} GiB / ${calibration.hardware.cpuCount} cores (${calibration.hardware.platform})`,
+        matches: diff.length === 0,
+        changes: diff.length,
+      },
+    },
+    diff.length > 0 ? { diff } : undefined,
+    { rationale: calibration.rationale },
+    helpBlock([
+      apply
+        ? "Run `llm-router-axi policy validate` to verify the file"
+        : "Run `llm-router-axi policy calibrate --apply` to write the recommended capacity",
+      "Run `llm-router-axi capacity check` to inspect the host verdict",
     ]),
   );
 }

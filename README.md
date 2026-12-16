@@ -46,9 +46,12 @@ and difficulty, reserve percent, cooldown, telemetry max age, spendPriority
 weighting, per-pool windows, agent ceiling and the one-suite rule.
 
 ```sh
-llm-router-axi policy init          # write the bundled default (idempotent)
-llm-router-axi policy show --full   # every lane and candidate chain
-llm-router-axi policy validate      # schema + group-reference check
+llm-router-axi policy init                # write host-calibrated default (idempotent)
+llm-router-axi policy init --no-calibrate # write the raw bundled default
+llm-router-axi policy calibrate           # dry-run hardware-aware capacity diff
+llm-router-axi policy calibrate --apply   # write calibrated capacity thresholds
+llm-router-axi policy show --full         # every lane and candidate chain
+llm-router-axi policy validate            # schema + group-reference check
 ```
 
 `policy validate` refuses a malformed file with exit `2` and a JSON pointer per
@@ -197,8 +200,20 @@ llm-router-axi shadow report
   slot is busy. `check`, `--for suite`, and `--for local-llm` exit `1` when the
   selected purpose would refuse.
 
+  Capacity is hardware-aware: `policy init` calibrates thresholds to the
+  detected host tier (`small`, `standard`, `workstation`, `studio`) from memory
+  and core count, with extra spawn headroom on Darwin. `policy calibrate`
+  previews the diff against the active (or `--file`) policy; only `--apply`
+  writes the calibrated `capacity` block, preserving every other section.
+  Optional `maxLoadPerCoreSuite` gates test-suite starts and tightens
+  spawn/local-llm admission when free memory drops below twice the reserve or
+  memory pressure is critical; when omitted, `maxLoadPerCore` governs all
+  purposes. `capacity check --json` includes the detected `hardware` and
+  `calibration` context.
+
   Capacity ceilings accept these documented bounds: `agentCeiling` 1-256,
-  `maxConcurrentSuites` 1-32, `maxLoadPerCore` 0-128, and `llamaParallel` 1-64.
+  `maxConcurrentSuites` 1-32, `maxLoadPerCore` 0-128,
+  `maxLoadPerCoreSuite` 0-128, and `llamaParallel` 1-64.
   The shipped default policy keeps conservative values; raise them only in a
   user policy on a host that has the headroom. For `--for local-llm`, the slot
   total comes from the live llama.cpp `/slots` probe when it reports one, and

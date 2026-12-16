@@ -113,6 +113,13 @@ export const POLICY_SCHEMA = {
           maximum: 128,
           description: "Maximum 1-minute load per core before routing refuses.",
         },
+        maxLoadPerCoreSuite: {
+          type: "number",
+          minimum: 0,
+          maximum: 128,
+          description:
+            "Maximum 1-minute load per core for test-suite admission (and spawn/local-llm when memory headroom is tight). Omitted keeps maxLoadPerCore governing every purpose.",
+        },
         memoryPressureMax: {
           enum: ["normal", "warn", "ignore"],
           description:

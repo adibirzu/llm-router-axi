@@ -112,6 +112,31 @@ export function suiteLimit(settings: Policy["capacity"]): number | null {
  * least one suite, so the larger of the two readings is used. Null when
  * neither is readable.
  */
+/**
+ * Effective load-per-core ceiling for one admission purpose. When
+ * `maxLoadPerCoreSuite` is unset, `maxLoadPerCore` governs every purpose for
+ * backwards compatibility. Otherwise suites always use the suite ceiling, and
+ * spawn/local-llm keep the spawn ceiling while memory headroom is healthy
+ * (memory free unreadable or at least twice the reserve, and pressure not
+ * critical), tightening to the lower of the two ceilings otherwise.
+ */
+export function effectiveMaxLoadPerCore(
+  settings: Policy["capacity"],
+  gauges: Pick<MachineGauges, "memoryFreePct" | "memoryPressure">,
+  purpose: CapacityPurpose,
+): number {
+  if (settings.maxLoadPerCoreSuite === undefined) return settings.maxLoadPerCore;
+  if (purpose === "suite") return settings.maxLoadPerCoreSuite;
+  if (
+    gauges.memoryPressure !== "critical" &&
+    (gauges.memoryFreePct === null ||
+      gauges.memoryFreePct >= settings.memoryFreeReservePercent * 2)
+  ) {
+    return settings.maxLoadPerCore;
+  }
+  return Math.min(settings.maxLoadPerCore, settings.maxLoadPerCoreSuite);
+}
+
 export function runningSuites(gauges: MachineGauges): number | null {
   const counted = typeof gauges.suiteCount === "number" ? gauges.suiteCount : null;
   const implied = gauges.suiteSlotFree === false ? 1 : gauges.suiteSlotFree === true ? 0 : null;
@@ -180,12 +205,13 @@ export function evaluateGauges(
   } = gauges;
   const suiteMax = suiteLimit(settings);
   const suites = runningSuites(gauges);
+  const loadCeiling = effectiveMaxLoadPerCore(settings, gauges, purpose);
 
   if (typeof agents === "number" && agents >= settings.agentCeiling) {
     reasons.push(`fleet is at or above the ${settings.agentCeiling}-agent ceiling (agents=${agents})`);
   }
-  if (typeof loadPerCore === "number" && loadPerCore > settings.maxLoadPerCore) {
-    reasons.push(`load per core ${loadPerCore} exceeds the ${settings.maxLoadPerCore} ceiling`);
+  if (typeof loadPerCore === "number" && loadPerCore > loadCeiling) {
+    reasons.push(`load per core ${loadPerCore} exceeds the ${loadCeiling} ceiling`);
   }
   if (typeof memoryFreePct === "number" && memoryFreePct < settings.memoryFreeReservePercent) {
     reasons.push(
@@ -229,6 +255,8 @@ export function evaluateGauges(
       agentCeiling: settings.agentCeiling,
       loadPerCore,
       maxLoadPerCore: settings.maxLoadPerCore,
+      maxLoadPerCoreSuite: settings.maxLoadPerCoreSuite ?? null,
+      effectiveMaxLoadPerCore: loadCeiling,
       memoryFreePct,
       memoryFreeReservePercent: settings.memoryFreeReservePercent,
       memoryPressure,
