@@ -1,8 +1,14 @@
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -839,5 +845,152 @@ describe("CLI capacity check hardware context", () => {
     writeMachineFixture({ loadPerCore: 3.5, memoryFreePct: 45, memoryPressure: "warn" });
     const suiteUnder = await run(["capacity", "check", "--for", "suite", "--json"]);
     expect(suiteUnder.exitCode).toBe(0);
+  });
+});
+
+describe("policy write safety (Round 2)", () => {
+  function tempLeftovers(directory: string): string[] {
+    return readdirSync(directory).filter((name) => name.includes(".tmp-"));
+  }
+
+  it("atomically replaces an existing 0600 policy on calibrate --apply", async () => {
+    const original = policyWithProject();
+    const file = writePolicyFixture(original, "mode-600.json");
+    chmodSync(file, 0o600);
+    const beforeIno = statSync(file).ino;
+
+    const { output, exitCode } = await run([
+      "policy",
+      "calibrate",
+      "--file",
+      file,
+      "--apply",
+      "--json",
+    ]);
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(output)).toMatchObject({ action: "applied", applied: true, path: file });
+
+    const after = statSync(file);
+    expect(after.ino).not.toBe(beforeIno);
+    expect(after.mode & 0o777).toBe(0o600);
+
+    const updated = JSON.parse(readFileSync(file, "utf8")) as Policy;
+    expect(updated.capacity).toEqual(calibrateCapacity(ADI0).recommended);
+    expect(updated.routing).toEqual(original.routing);
+    expect(updated.projects).toEqual(original.projects);
+    expect(updated.candidateGroups).toEqual(original.candidateGroups);
+    expect(validatePolicy(updated).ok).toBe(true);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("refuses calibrate --apply through a symlink and leaves link and target untouched", async () => {
+    const target = writePolicyFixture(policyWithProject(), "target-policy.json");
+    chmodSync(target, 0o600);
+    const before = readFileSync(target, "utf8");
+    const beforeIno = statSync(target).ino;
+    const link = join(dir, "link-policy.json");
+    symlinkSync(target, link);
+
+    const { output, exitCode } = await run([
+      "policy",
+      "calibrate",
+      "--file",
+      link,
+      "--apply",
+      "--json",
+    ]);
+    expect(exitCode).toBe(2);
+    expect(output).toContain("VALIDATION_ERROR");
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe(before);
+    expect(statSync(target).ino).toBe(beforeIno);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("refuses calibrate --apply when the default config path is a dangling symlink", async () => {
+    const configDir = join(dir, "llm-router-axi");
+    mkdirSync(configDir, { recursive: true });
+    const path = join(configDir, "policy.json");
+    const missingTarget = join(dir, "does-not-exist.json");
+    symlinkSync(missingTarget, path);
+
+    const { output, exitCode } = await run(["policy", "calibrate", "--apply", "--json"]);
+    expect(exitCode).toBe(2);
+    expect(output).toContain("VALIDATION_ERROR");
+    expect(lstatSync(path).isSymbolicLink()).toBe(true);
+    expect(existsSync(missingTarget)).toBe(false);
+    expect(readdirSync(configDir)).toEqual(["policy.json"]);
+  });
+
+  it("refuses calibrate --apply when --file is a directory", async () => {
+    const target = join(dir, "policy-dir");
+    mkdirSync(target);
+
+    const { output, exitCode } = await run([
+      "policy",
+      "calibrate",
+      "--file",
+      target,
+      "--apply",
+      "--json",
+    ]);
+    expect(exitCode).toBe(2);
+    expect(output).toContain("VALIDATION_ERROR");
+    expect(lstatSync(target).isDirectory()).toBe(true);
+  });
+
+  it("refuses policy init --force through a symlink and leaves the target untouched", async () => {
+    const configDir = join(dir, "llm-router-axi");
+    mkdirSync(configDir, { recursive: true });
+    const target = writePolicyFixture(readDefaultPolicy(), "init-target.json");
+    chmodSync(target, 0o600);
+    const before = readFileSync(target, "utf8");
+    const beforeIno = statSync(target).ino;
+    const path = join(configDir, "policy.json");
+    symlinkSync(target, path);
+
+    const { output, exitCode } = await run(["policy", "init", "--force", "--json"]);
+    expect(exitCode).toBe(2);
+    expect(output).toContain("VALIDATION_ERROR");
+    expect(lstatSync(path).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe(before);
+    expect(statSync(target).ino).toBe(beforeIno);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(readdirSync(configDir)).toEqual(["policy.json"]);
+  });
+});
+
+describe("operator help and skill text (Round 2)", () => {
+  it("lists calibrate in top-level help and hardware/calibration in capacity help", async () => {
+    const topHelp = await run(["--help"]);
+    expect(topHelp.exitCode).toBe(0);
+    expect(topHelp.output).toContain("policy=<init|show|validate|calibrate>");
+
+    const capacityHelp = await run(["capacity", "--help"]);
+    expect(capacityHelp.exitCode).toBe(0);
+    expect(capacityHelp.output).toContain("hardware");
+    expect(capacityHelp.output).toContain("calibration");
+  });
+
+  it("documents the maxLoadPerCoreSuite bound in the generated skill", () => {
+    const skill = readFileSync(
+      join(process.cwd(), "skills", "llm-router-axi", "SKILL.md"),
+      "utf8",
+    );
+    const boundsLine = skill.split("\n").find((line) => line.includes("schema bounds"));
+    expect(boundsLine).toBeDefined();
+    expect(boundsLine).toContain("maxLoadPerCoreSuite");
+  });
+
+  it("reports the calibrated tier in policy init text and bundled default for --no-calibrate", async () => {
+    const calibrated = await run(["policy", "init"]);
+    expect(calibrated.exitCode).toBe(0);
+    expect(calibrated.output).toContain("wrote the studio-calibrated default");
+
+    const bundled = await run(["policy", "init", "--no-calibrate"]);
+    expect(bundled.exitCode).toBe(0);
+    expect(bundled.output).toContain("bundled default");
+    expect(bundled.output).not.toContain("studio-calibrated");
   });
 });
