@@ -1,6 +1,13 @@
 import { AxiError } from "axi-sdk-js";
 
-import { evaluateGauges, runningSuites, suiteLimit, type CapacityPurpose } from "../capacity.js";
+import {
+  effectiveMaxLoadPerCore,
+  evaluateGauges,
+  runningSuites,
+  suiteLimit,
+  type CapacityPurpose,
+} from "../capacity.js";
+import { calibrateCapacity, detectHostHardware, diffCapacitySettings } from "../hardware.js";
 import { measureMachine, type MachineGauges } from "../machine.js";
 import { parseArgs, requireEnum, type FlagSpec } from "../args.js";
 import { loadEffectivePolicy } from "../policy/index.js";
@@ -45,7 +52,7 @@ inputs:
                                 suite enforces maxConcurrentSuites; local-llm
                                 refuses when every llama.cpp parallel slot
                                 is busy
-  --json                        emit {ok, measured, reasons, signals[], roots[]}
+  --json                        emit {ok, measured, reasons, signals[], roots[], hardware, calibration}
                                 as JSON
 flags[${CAPACITY_FLAGS.length + 1}]:
 ${CAPACITY_FLAGS.map((flag) => `  ${flag.name}${flag.value ? ` <${flag.value}>` : ""}`).join(", ")}, --help
@@ -79,6 +86,9 @@ export async function capacityCommand(args: string[]): Promise<string> {
   const verdict = evaluateGauges(read.policy, gauges, purpose);
   const signals = signalRows(read.policy, gauges, verdict, purpose);
   const roots = gauges.roots ?? [];
+  const hardware = detectHostHardware();
+  const calibration = calibrateCapacity(hardware);
+  const diff = diffCapacitySettings(read.policy.capacity, calibration.recommended);
 
   // A `suite`/`local-llm` request is itself an admission check, so a bare
   // `--for suite`/`--for local-llm` fails closed just like `check`; a bare
@@ -87,7 +97,23 @@ export async function capacityCommand(args: string[]): Promise<string> {
     process.exitCode = 1;
   }
   if (booleans.has("--json")) {
-    return JSON.stringify({ ...verdict, signals, roots }, null, 2);
+    return JSON.stringify(
+      {
+        ...verdict,
+        signals,
+        roots,
+        hardware: { ...calibration.hardware, tier: calibration.tier },
+        calibration: {
+          tier: calibration.tier,
+          recommended: calibration.recommended,
+          configured: read.policy.capacity,
+          diff,
+          matches: diff.length === 0,
+        },
+      },
+      null,
+      2,
+    );
   }
   return toon(
     {
@@ -99,6 +125,16 @@ export async function capacityCommand(args: string[]): Promise<string> {
           : `no headroom: ${verdict.reasons.join("; ")}`,
       },
     },
+    {
+      hardware: {
+        totalMemGiB: calibration.hardware.totalMemGiB,
+        cpuCount: calibration.hardware.cpuCount,
+        platform: calibration.hardware.platform,
+        cpuModel: calibration.hardware.cpuModel,
+        tier: calibration.tier,
+        calibrated: diff.length === 0,
+      },
+    },
     { signals },
     gauges.idleByAdapter && Object.keys(gauges.idleByAdapter).length > 0
       ? { idleByAdapter: gauges.idleByAdapter } : undefined,
@@ -106,6 +142,9 @@ export async function capacityCommand(args: string[]): Promise<string> {
     helpBlock([
       "Run `llm-router-axi route --kind ship --difficulty medium --surface backend --flags` to dispatch",
       "Run `llm-router-axi capacity --for suite` before starting a test suite",
+      ...(diff.length > 0
+        ? ["Run `llm-router-axi policy calibrate` to match capacity thresholds to this host"]
+        : []),
       "Raise or switch off a threshold in `llm-router-axi policy show --json`",
     ]),
   );
@@ -123,6 +162,7 @@ function signalRows(
   const suites = runningSuites(gauges);
   const suiteMax = suiteLimit(settings);
   const suiteEnforced = suiteMax !== null && purpose === "suite";
+  const loadCeiling = effectiveMaxLoadPerCore(settings, gauges, purpose);
   return [
     {
       signal: "memory free",
@@ -164,7 +204,7 @@ function signalRows(
     {
       signal: "load per core",
       measured: gauges.loadPerCore ?? "unknown",
-      wanted: `at most ${settings.maxLoadPerCore}`,
+      wanted: `at most ${loadCeiling}`,
       verdict: status("load per core"),
     },
     {

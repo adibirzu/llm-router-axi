@@ -162,6 +162,16 @@ export interface CapacitySettings {
   memoryFreeReservePercent: number;
   maxLoadPerCore: number;
   /**
+   * Load-per-core ceiling for test-suite admission, and for spawn/local-llm
+   * when memory headroom is tight. When set, `suite` admission uses it
+   * directly; `spawn` and `local-llm` keep `maxLoadPerCore` while memory is
+   * healthy and fall back to `min(maxLoadPerCore, maxLoadPerCoreSuite)` when
+   * free memory drops below twice `memoryFreeReservePercent` or pressure is
+   * critical. Optional for older policy files; when omitted, `maxLoadPerCore`
+   * governs every purpose.
+   */
+  maxLoadPerCoreSuite?: number;
+  /**
    * Worst kernel memory-pressure level still admitted. `normal` refuses on
    * `warn`, `warn` refuses only on `critical`, `ignore` never refuses on
    * pressure. An unreadable pressure reading never refuses. Optional for a

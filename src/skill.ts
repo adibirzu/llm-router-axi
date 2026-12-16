@@ -44,9 +44,12 @@ The doctrine is a JSON file, not code:
 - state: \`${STATE_PATH}\`
 
 \`\`\`sh
-npx -y ${BIN} policy init          # write the bundled default (idempotent)
-npx -y ${BIN} policy show --full   # every lane and candidate chain
-npx -y ${BIN} policy validate      # check the file against policy.schema.json
+npx -y ${BIN} policy init                # write host-calibrated default (idempotent)
+npx -y ${BIN} policy init --no-calibrate # write the raw bundled default
+npx -y ${BIN} policy calibrate           # dry-run hardware-aware capacity diff
+npx -y ${BIN} policy calibrate --apply   # write calibrated capacity thresholds
+npx -y ${BIN} policy show --full         # every lane and candidate chain
+npx -y ${BIN} policy validate            # check the file against policy.schema.json
 \`\`\`
 
 Lanes are keyed by kind (\`ship\`, \`scout\`, \`review\`, \`architecture\`,
@@ -76,8 +79,14 @@ The same file carries the in-run step-down doctrine under \`modelFallback\`
 \`modelFallbackCycles\`, using the exact keys firstmate's
 \`config/crew-dispatch.json\` uses. It also carries the \`capacity\` thresholds
 (\`memoryFreeReservePercent\` 10, \`memoryPressureMax\`, \`maxSwapUsedPercent\`,
-\`agentCeiling\`, \`maxLoadPerCore\`, \`maxConcurrentSuites\`, \`oneSuiteAtATime\`,
-\`llamaParallel\`).
+\`agentCeiling\`, \`maxLoadPerCore\`, optional \`maxLoadPerCoreSuite\`,
+\`maxConcurrentSuites\`, \`oneSuiteAtATime\`, \`llamaParallel\`). The optional
+\`maxLoadPerCoreSuite\` gates test-suite starts directly and tightens
+spawn/local-llm admission when free memory is tight; omitted keeps
+\`maxLoadPerCore\` governing every purpose. \`policy init\` calibrates capacity
+to the detected host hardware tier (small, standard, workstation, studio)
+unless \`--no-calibrate\` is passed, and \`policy calibrate\` previews or applies
+the same mapping to an existing policy.
 
 ## Commands
 
@@ -163,13 +172,15 @@ reports the machine gauges (memory free percent, memory pressure, swap, agent
 count, load, running test suites, llama.cpp parallel slots busy/total) against the
 policy thresholds. Only active workers count toward \`agentCeiling\`.
 Use \`capacity check --json\` to see \`totalAgents\`, \`idleAgents\`, \`idleByAdapter\`,
-\`excludedHelpers\`, and each root's \`state\` and \`stateReason\`.
+\`excludedHelpers\`, each root's \`state\` and \`stateReason\`, plus host
+\`hardware\` (memory, cores, platform, model, tier) and \`calibration\`
+(recommended capacity, diff, matches).
 Spawn admission (the default, and the only thing \`route\`
 uses) never refuses because a test suite is running or a llama slot is busy;
 \`capacity --for suite\` is the gate a suite start calls, and it refuses when the
 running suite count (one per run, not per child process) reaches
 \`maxConcurrentSuites\` (default 1; the legacy \`oneSuiteAtATime\` true means 1,
-false means no cap, and \`maxConcurrentSuites\` wins when both are set; the schema bounds are \`agentCeiling\` 1-256, \`maxConcurrentSuites\` 1-32, \`maxLoadPerCore\` 0-128, \`llamaParallel\` 1-64);
+false means no cap, and \`maxConcurrentSuites\` wins when both are set; the schema bounds are \`agentCeiling\` 1-256, \`maxConcurrentSuites\` 1-32, \`maxLoadPerCore\` 0-128, \`maxLoadPerCoreSuite\` 0-128, \`llamaParallel\` 1-64);
 \`capacity --for local-llm\`
 is the gate a local-Qwen agent launch on adi1 calls, and it refuses when every
 configured \`llamaParallel\` slot is busy (probed from
