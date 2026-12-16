@@ -9,6 +9,7 @@ import {
   calibrateCapacity,
   detectHostHardware,
   diffCapacitySettings,
+  type HostHardwareProfile,
 } from "../hardware.js";
 import {
   configPath,
@@ -126,7 +127,21 @@ examples:
   llm-router-axi policy validate --file ./policy.json
 `;
 
-export async function policyCommand(args: string[]): Promise<string> {
+export interface PolicyCommandDeps {
+  detectHardware?: () => HostHardwareProfile;
+}
+
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_./:@%+=][A-Za-z0-9_./:@%+=,-]*$/.test(value)) {
+    return value;
+  }
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export async function policyCommand(
+  args: string[],
+  deps?: PolicyCommandDeps,
+): Promise<string> {
   const sub = args[0];
   if (sub === undefined || sub === "--help" || sub === "-h") {
     return POLICY_HELP;
@@ -140,7 +155,7 @@ export async function policyCommand(args: string[]): Promise<string> {
     case "validate":
       return policyValidate(rest);
     case "calibrate":
-      return policyCalibrate(rest);
+      return policyCalibrate(rest, deps);
     default:
       throw new AxiError(`unknown policy subcommand: ${sub}`, "VALIDATION_ERROR", [
         "Valid subcommands: init, show, validate, calibrate",
@@ -184,6 +199,9 @@ function policyInit(args: string[]): string {
 
   const defaultLabel =
     calibration === null ? "bundled default" : `${calibration.tier}-calibrated default`;
+  const forceCommand = noCalibrate
+    ? "llm-router-axi policy init --no-calibrate --force"
+    : "llm-router-axi policy init --force";
   const messages: Record<"written" | "unchanged" | "differs", string> = {
     written: `policy: wrote the ${defaultLabel} to ${rendered}`,
     unchanged: `policy: already initialized at ${rendered} (no-op)`,
@@ -201,7 +219,7 @@ function policyInit(args: string[]): string {
     },
     helpBlock([
       outcome.action === "differs"
-        ? `Run \`llm-router-axi policy init --force\` to overwrite with the ${defaultLabel}`
+        ? `Run \`${forceCommand}\` to overwrite with the ${defaultLabel}`
         : "Run `llm-router-axi policy show` to inspect the effective policy",
       "Run `llm-router-axi policy validate` to check the file",
     ]),
@@ -353,7 +371,7 @@ function policyValidate(args: string[]): string {
   );
 }
 
-function policyCalibrate(args: string[]): string {
+function policyCalibrate(args: string[], deps?: PolicyCommandDeps): string {
   if (args.includes("--help") || args.includes("-h")) {
     return CALIBRATE_HELP;
   }
@@ -361,6 +379,7 @@ function policyCalibrate(args: string[]): string {
   const file = values.get("--file");
   const apply = booleans.has("--apply");
   const json = booleans.has("--json");
+  const fileFlag = file ? ` --file ${shellQuote(file)}` : "";
 
   const read = file
     ? readPolicyFile(file, { noFollow: apply })
@@ -370,7 +389,7 @@ function policyCalibrate(args: string[]): string {
   }
 
   const targetPath = file ?? configPath();
-  const hardware = detectHostHardware();
+  const hardware = (deps?.detectHardware ?? detectHostHardware)();
   const calibration = calibrateCapacity(hardware);
   const diff = diffCapacitySettings(read.policy.capacity, calibration.recommended);
 
@@ -389,7 +408,9 @@ function policyCalibrate(args: string[]): string {
         );
       }
       try {
-        writePolicyFile(targetPath, `${JSON.stringify(updated, null, 2)}\n`);
+        writePolicyFile(targetPath, `${JSON.stringify(updated, null, 2)}\n`, {
+          expectedPreviousContent: read.exists ? (read.rawContent ?? null) : null,
+        });
       } catch (error) {
         if (error instanceof PolicyWriteTargetError) {
           throwPolicyError(error.message, []);
@@ -438,8 +459,8 @@ function policyCalibrate(args: string[]): string {
     { rationale: calibration.rationale },
     helpBlock([
       apply
-        ? "Run `llm-router-axi policy validate` to verify the file"
-        : "Run `llm-router-axi policy calibrate --apply` to write the recommended capacity",
+        ? `Run \`llm-router-axi policy validate${fileFlag}\` to verify the file`
+        : `Run \`llm-router-axi policy calibrate${fileFlag} --apply\` to write the recommended capacity`,
       "Run `llm-router-axi capacity check` to inspect the host verdict",
     ]),
   );

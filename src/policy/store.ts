@@ -51,6 +51,10 @@ export function stateDir(env: Env = process.env): string {
   return join(base, "llm-router-axi");
 }
 
+export interface WritePolicyOptions {
+  expectedPreviousContent?: string | null;
+}
+
 export type PolicyRead =
   | {
       ok: true;
@@ -58,6 +62,7 @@ export type PolicyRead =
       source: "file" | "default";
       path: string;
       exists: boolean;
+      rawContent?: string;
     }
   | {
       ok: false;
@@ -154,7 +159,7 @@ export function readPolicyFile(
       issues: result.issues,
     };
   }
-  return { ok: true, policy: result.policy, source: "file", path, exists: true };
+  return { ok: true, policy: result.policy, source: "file", path, exists: true, rawContent: raw };
 }
 
 function readDefaultPolicyAt(path: string): PolicyRead {
@@ -213,10 +218,63 @@ function assertWritableRegularTarget(
   }
 }
 
-export function writePolicyFile(path: string, json: string): void {
+function assertExpectedTargetContent(path: string, expected: string | null): void {
+  const st = lstatTarget(path);
+  assertWritableRegularTarget(path, st);
+  if (expected === null) {
+    if (st !== null) {
+      throw new PolicyWriteTargetError(
+        `policy file was created concurrently before write: ${path}`,
+      );
+    }
+    return;
+  }
+  if (st === null) {
+    throw new PolicyWriteTargetError(
+      `policy file was removed concurrently before write: ${path}`,
+    );
+  }
+  let fd = -1;
+  let current: Buffer;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    if (!fstatSync(fd).isFile()) {
+      throw new PolicyWriteTargetError(`policy target is not a regular file: ${path}`);
+    }
+    current = readFileSync(fd);
+  } catch (error) {
+    if (error instanceof PolicyWriteTargetError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") {
+      throw new PolicyWriteTargetError(`refusing to write policy through symlink: ${path}`);
+    }
+    if (code === "ENOENT") {
+      throw new PolicyWriteTargetError(
+        `policy file was removed concurrently before write: ${path}`,
+      );
+    }
+    throw new PolicyWriteTargetError(`policy file became unreadable before write: ${path}`);
+  } finally {
+    if (fd >= 0) closeSync(fd);
+  }
+  if (!current.equals(Buffer.from(expected, "utf8"))) {
+    throw new PolicyWriteTargetError(
+      `policy file changed concurrently before write: ${path}`,
+    );
+  }
+}
+
+export function writePolicyFile(path: string, json: string, options?: WritePolicyOptions): void {
   const existing = lstatTarget(path);
   assertWritableRegularTarget(path, existing);
   const existingMode = existing === null ? undefined : existing.mode & 0o777;
+
+  if (typeof options?.expectedPreviousContent === "string" && existing === null) {
+    throw new PolicyWriteTargetError(`policy file was removed concurrently before write: ${path}`);
+  }
 
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
@@ -244,8 +302,13 @@ export function writePolicyFile(path: string, json: string): void {
     fd = -1;
 
     // Re-check right before rename so a TOCTOU swap onto a symlink or
-    // non-regular target fails closed before the rename can replace it.
-    assertWritableRegularTarget(path, lstatTarget(path));
+    // non-regular target fails closed before the rename can replace it, and
+    // compare expected bytes when the caller supplied a read snapshot.
+    if (options?.expectedPreviousContent !== undefined) {
+      assertExpectedTargetContent(path, options.expectedPreviousContent);
+    } else {
+      assertWritableRegularTarget(path, lstatTarget(path));
+    }
     renameSync(tmpPath, path);
   } catch (error) {
     if (fd >= 0) {

@@ -61,15 +61,16 @@ function totalMemGiB(profile: HostHardwareProfile): number {
   return Math.round((clampTotalMemBytes(profile.totalMemBytes) / 1024 ** 3) * 10) / 10;
 }
 
-function fixtureHardware(path: string): HostHardwareProfile {
-  let raw: Record<string, unknown> = {};
+function fixtureHardware(path: string): HostHardwareProfile | null {
+  let raw: Record<string, unknown>;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      raw = parsed as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
     }
+    raw = parsed as Record<string, unknown>;
   } catch {
-    raw = {};
+    return null;
   }
   const platform = typeof raw.platform === "string" && raw.platform.trim().length > 0
     ? raw.platform.trim()
@@ -88,15 +89,19 @@ function fixtureHardware(path: string): HostHardwareProfile {
 /**
  * Read the host hardware profile, or a JSON fixture named by
  * `LLM_ROUTER_HARDWARE_JSON` (same measurement seam doctrine as
- * `LLM_ROUTER_MACHINE_JSON`). Readings are clamped: at least one CPU and a
- * non-negative memory size.
+ * `LLM_ROUTER_MACHINE_JSON`). Fixture readings are clamped: at least one CPU
+ * and a non-negative memory size. A missing, unreadable, malformed, or
+ * non-object fixture falls back to the live `node:os` readings.
  */
 export function detectHostHardware(
   env: Record<string, string | undefined> = process.env,
 ): HostHardwareProfile {
   const fixture = env.LLM_ROUTER_HARDWARE_JSON;
   if (fixture && fixture.length > 0) {
-    return fixtureHardware(fixture);
+    const loaded = fixtureHardware(fixture);
+    if (loaded !== null) {
+      return loaded;
+    }
   }
   const cores = cpus();
   const model = cores[0]?.model?.trim();
@@ -213,7 +218,11 @@ export function calibrateCapacity(
 
 /**
  * Compare a policy's capacity block with a calibration recommendation in a
- * stable field order, normalizing optional legacy defaults before diffing.
+ * stable field order. Legacy omitted defaults that match the code fallback
+ * are normalized (`maxConcurrentSuites` from `oneSuiteAtATime`,
+ * `memoryPressureMax` to `warn`, `maxSwapUsedPercent` to `null`); omitted
+ * `maxLoadPerCoreSuite` and `llamaParallel` stay undefined because their code
+ * fallback (the governing ceiling / live llama gauges) is not a policy value.
  */
 export function diffCapacitySettings(
   current: CapacitySettings,
@@ -229,7 +238,7 @@ export function diffCapacitySettings(
     maxLoadPerCoreSuite: current.maxLoadPerCoreSuite,
     memoryPressureMax: current.memoryPressureMax ?? "warn",
     maxSwapUsedPercent: current.maxSwapUsedPercent ?? null,
-    llamaParallel: current.llamaParallel ?? 2,
+    llamaParallel: current.llamaParallel,
   };
   const diff: CapacityDiffEntry[] = [];
   for (const field of CAPACITY_DIFF_FIELDS) {

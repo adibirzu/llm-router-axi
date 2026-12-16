@@ -39,5 +39,6 @@ export {
   writePolicyFile,
   type Env,
   type PolicyRead,
+  type WritePolicyOptions,
 } from "./store.js";
 export { validatePolicy, type PolicyIssue, type PolicyValidation } from "./validate.js";
