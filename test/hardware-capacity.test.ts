@@ -14,10 +14,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { AxiError, exitCodeForError } from "axi-sdk-js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { effectiveMaxLoadPerCore, evaluateGauges } from "../src/capacity.js";
 import { main } from "../src/cli.js";
+import { policyCommand } from "../src/commands/policy.js";
 import {
   applyCalibratedCapacity,
   calibrateCapacity,
@@ -27,7 +29,13 @@ import {
   type HostHardwareProfile,
 } from "../src/hardware.js";
 import type { MachineGauges } from "../src/machine.js";
-import { readDefaultPolicy, validatePolicy } from "../src/policy/index.js";
+import {
+  PolicyWriteTargetError,
+  readDefaultPolicy,
+  readPolicyFile,
+  validatePolicy,
+  writePolicyFile,
+} from "../src/policy/index.js";
 import type { CapacitySettings, Policy } from "../src/policy/types.js";
 
 const GIB = 1024 ** 3;
@@ -348,6 +356,7 @@ describe("hardware tier classification and calibration", () => {
     ).recommended;
     expect(diffCapacitySettings(legacyOn, smallLinux)).toEqual([
       { field: "maxLoadPerCoreSuite", current: undefined, recommended: 1.5 },
+      { field: "llamaParallel", current: undefined, recommended: 2 },
     ]);
 
     const legacyOff: CapacitySettings = {
@@ -366,11 +375,17 @@ describe("hardware tier classification and calibration", () => {
       "maxConcurrentSuites",
       "maxLoadPerCore",
       "maxLoadPerCoreSuite",
+      "llamaParallel",
     ]);
     expect(offDiff[2]).toEqual({
       field: "maxConcurrentSuites",
       current: undefined,
       recommended: 1,
+    });
+    expect(offDiff[5]).toEqual({
+      field: "llamaParallel",
+      current: undefined,
+      recommended: 2,
     });
   });
 
@@ -992,5 +1007,277 @@ describe("operator help and skill text (Round 2)", () => {
     expect(bundled.exitCode).toBe(0);
     expect(bundled.output).toContain("bundled default");
     expect(bundled.output).not.toContain("studio-calibrated");
+  });
+});
+
+describe("Round 3 CodeRabbit regressions", () => {
+  function tempLeftovers(directory: string): string[] {
+    return readdirSync(directory).filter((name) => name.includes(".tmp-"));
+  }
+
+  function nextPolicyJson(): string {
+    const policy = applyCalibratedCapacity(policyWithProject(), calibrateCapacity(ADI0));
+    return `${JSON.stringify(policy, null, 2)}\n`;
+  }
+
+  it("preserves --no-calibrate in the differing policy init overwrite hint", async () => {
+    const initial = await run(["policy", "init", "--json"]);
+    expect(initial.exitCode).toBe(0);
+
+    const noCalibrateDiffers = await run(["policy", "init", "--no-calibrate"]);
+    expect(noCalibrateDiffers.exitCode).toBe(0);
+    expect(noCalibrateDiffers.output).toContain(
+      "Run `llm-router-axi policy init --no-calibrate --force` to overwrite with the bundled default",
+    );
+
+    rmSync(join(dir, "llm-router-axi"), { recursive: true, force: true });
+    const bundled = await run(["policy", "init", "--no-calibrate", "--json"]);
+    expect(bundled.exitCode).toBe(0);
+
+    const calibratedDiffers = await run(["policy", "init"]);
+    expect(calibratedDiffers.exitCode).toBe(0);
+    expect(calibratedDiffers.output).toContain(
+      "Run `llm-router-axi policy init --force` to overwrite with the studio-calibrated default",
+    );
+    expect(calibratedDiffers.output).not.toContain("--no-calibrate --force");
+  });
+
+  it("includes a shell-quoted --file in explicit policy calibrate hints and omits it by default", async () => {
+    mkdirSync(join(dir, "custom dir"), { recursive: true });
+    const quotedFile = writePolicyFixture(
+      policyWithProject(),
+      join("custom dir", "o'malley policy.json"),
+    );
+    const quoted = quotedFile.replace(/'/g, "'\\''");
+
+    const dryRun = await run(["policy", "calibrate", "--file", quotedFile]);
+    expect(dryRun.exitCode).toBe(0);
+    expect(dryRun.output).toContain(`policy calibrate --file '${quoted}' --apply`);
+
+    const applied = await run(["policy", "calibrate", "--file", quotedFile, "--apply"]);
+    expect(applied.exitCode).toBe(0);
+    expect(applied.output).toContain(`policy validate --file '${quoted}'`);
+
+    const plainPath = writePolicyFixture(policyWithProject(), "plain.json");
+    const plainDryRun = await run(["policy", "calibrate", "--file", plainPath]);
+    expect(plainDryRun.exitCode).toBe(0);
+    expect(plainDryRun.output).toContain(`--file ${plainPath} --apply`);
+    expect(plainDryRun.output).not.toContain(`--file '${plainPath}'`);
+
+    const defaultDryRun = await run(["policy", "calibrate"]);
+    expect(defaultDryRun.exitCode).toBe(0);
+    expect(defaultDryRun.output).toContain("Run `llm-router-axi policy calibrate --apply`");
+    expect(defaultDryRun.output).not.toContain("--file");
+
+    const defaultApply = await run(["policy", "calibrate", "--apply"]);
+    expect(defaultApply.exitCode).toBe(0);
+    expect(defaultApply.output).toContain("Run `llm-router-axi policy validate`");
+    expect(defaultApply.output).not.toContain("--file");
+  });
+
+  it("falls back to live hardware when the fixture is missing, unreadable, malformed, or not an object", () => {
+    const live = detectHostHardware({});
+    expect(live.totalMemBytes).toBeGreaterThan(0);
+    expect(live.cpuCount).toBeGreaterThanOrEqual(1);
+
+    const missing = join(dir, "missing-hardware.json");
+    expect(detectHostHardware({ LLM_ROUTER_HARDWARE_JSON: missing })).toEqual(live);
+    expect(detectHostHardware({ LLM_ROUTER_HARDWARE_JSON: dir })).toEqual(live);
+
+    const malformed = join(dir, "malformed-hardware.json");
+    writeFileSync(malformed, "{broken");
+    expect(detectHostHardware({ LLM_ROUTER_HARDWARE_JSON: malformed })).toEqual(live);
+
+    const nonObjects: unknown[] = [[], null, 42, "text", true];
+    for (const [index, value] of nonObjects.entries()) {
+      const path = join(dir, `non-object-hardware-${index}.json`);
+      writeFileSync(path, JSON.stringify(value));
+      expect(detectHostHardware({ LLM_ROUTER_HARDWARE_JSON: path })).toEqual(live);
+    }
+
+    const clamped = join(dir, "clamped-hardware.json");
+    writeFileSync(
+      clamped,
+      JSON.stringify({ totalMemBytes: -5, cpuCount: 0, platform: "linux" }),
+    );
+    expect(detectHostHardware({ LLM_ROUTER_HARDWARE_JSON: clamped })).toEqual({
+      totalMemBytes: 0,
+      cpuCount: 1,
+      platform: "linux",
+      cpuModel: "unknown",
+    });
+  });
+
+  it("reports omitted llamaParallel as a difference and writes it on calibrate --apply", async () => {
+    const smallLinuxRecommended = calibrateCapacity(
+      profile({ totalMemBytes: 8 * GIB, cpuCount: 4, platform: "linux" }),
+    ).recommended;
+    const policy = cloneDefault();
+    policy.capacity = {
+      agentCeiling: 10,
+      oneSuiteAtATime: true,
+      maxConcurrentSuites: 1,
+      memoryFreeReservePercent: 10,
+      maxLoadPerCore: 2,
+      maxLoadPerCoreSuite: 1.5,
+      memoryPressureMax: "warn",
+      maxSwapUsedPercent: null,
+    };
+    expect(diffCapacitySettings(policy.capacity, smallLinuxRecommended)).toEqual([
+      { field: "llamaParallel", current: undefined, recommended: 2 },
+    ]);
+
+    const file = writePolicyFixture(policy);
+    writeHardwareFixture({
+      totalMemBytes: 8 * GIB,
+      cpuCount: 4,
+      platform: "linux",
+      cpuModel: "TestCPU",
+    });
+    const { output, exitCode } = await run([
+      "policy",
+      "calibrate",
+      "--file",
+      file,
+      "--apply",
+      "--json",
+    ]);
+    expect(exitCode).toBe(0);
+    const parsed = JSON.parse(output) as { action: string; applied: boolean };
+    expect(parsed).toMatchObject({ action: "applied", applied: true });
+    const written = JSON.parse(readFileSync(file, "utf8")) as Policy;
+    expect(written.capacity.llamaParallel).toBe(2);
+  });
+
+  it("readPolicyFile exposes rawContent byte-for-byte equal to the file", () => {
+    const file = writePolicyFixture(policyWithProject(), "raw-content.json");
+    const raw = readFileSync(file, "utf8");
+    const read = readPolicyFile(file);
+    expect(read.ok).toBe(true);
+    if (!read.ok) throw new Error("expected fixture policy to be readable");
+    expect(read.rawContent).toBe(raw);
+  });
+
+  it("refuses a policy write when the file changed concurrently", () => {
+    const original = policyWithProject();
+    const file = writePolicyFixture(original, "concurrent-edit.json");
+    chmodSync(file, 0o600);
+    const before = readFileSync(file, "utf8");
+    const beforeIno = statSync(file).ino;
+
+    expect(() =>
+      writePolicyFile(file, nextPolicyJson(), { expectedPreviousContent: "stale-content" }),
+    ).toThrow(PolicyWriteTargetError);
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(statSync(file).ino).toBe(beforeIno);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("refuses a policy write when the target was created concurrently", () => {
+    const newFile = join(dir, "created-concurrently.json");
+    const concurrentRaw = `${JSON.stringify(policyWithProject(), null, 2)}\n`;
+    writeFileSync(newFile, concurrentRaw);
+    chmodSync(newFile, 0o600);
+    const beforeIno = statSync(newFile).ino;
+
+    expect(() =>
+      writePolicyFile(newFile, nextPolicyJson(), { expectedPreviousContent: null }),
+    ).toThrow(PolicyWriteTargetError);
+    expect(readFileSync(newFile, "utf8")).toBe(concurrentRaw);
+    expect(statSync(newFile).ino).toBe(beforeIno);
+    expect(statSync(newFile).mode & 0o777).toBe(0o600);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("refuses a policy write when the target was removed concurrently", () => {
+    const missingFile = join(dir, "removed-concurrently.json");
+
+    expect(() =>
+      writePolicyFile(missingFile, nextPolicyJson(), { expectedPreviousContent: "{}" }),
+    ).toThrow(PolicyWriteTargetError);
+    expect(existsSync(missingFile)).toBe(false);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("writes atomically when expectedPreviousContent matches the file bytes", () => {
+    const file = writePolicyFixture(policyWithProject(), "expected-match.json");
+    chmodSync(file, 0o600);
+    const raw = readFileSync(file, "utf8");
+    const beforeIno = statSync(file).ino;
+    const read = readPolicyFile(file);
+    expect(read.ok).toBe(true);
+    if (!read.ok) throw new Error("expected fixture policy to be readable");
+    expect(read.rawContent).toBe(raw);
+
+    const nextJson = nextPolicyJson();
+    writePolicyFile(file, nextJson, { expectedPreviousContent: raw });
+    const after = statSync(file);
+    expect(after.ino).not.toBe(beforeIno);
+    expect(after.mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, "utf8")).toBe(nextJson);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("rejects calibrate --apply when an existing --file changes during calibration", async () => {
+    const original = policyWithProject();
+    const file = writePolicyFixture(original, "concurrent-cli.json");
+    chmodSync(file, 0o600);
+    const newerRaw = nextPolicyJson();
+
+    let caught: unknown;
+    try {
+      await policyCommand(["calibrate", "--file", file, "--apply", "--json"], {
+        detectHardware: () => {
+          writeFileSync(file, newerRaw);
+          chmodSync(file, 0o600);
+          return ADI0;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AxiError);
+    if (!(caught instanceof AxiError)) {
+      throw new Error("expected policyCommand to reject with AxiError");
+    }
+    expect(caught.code).toBe("VALIDATION_ERROR");
+    expect(exitCodeForError(caught)).toBe(2);
+    expect(readFileSync(file, "utf8")).toBe(newerRaw);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(tempLeftovers(dir)).toEqual([]);
+  });
+
+  it("rejects calibrate --apply when the absent default config is created concurrently", async () => {
+    const configDir = join(dir, "llm-router-axi");
+    const defaultPath = join(configDir, "policy.json");
+    expect(existsSync(defaultPath)).toBe(false);
+    const concurrentRaw = `${JSON.stringify(policyWithProject(), null, 2)}\n`;
+
+    let caught: unknown;
+    try {
+      await policyCommand(["calibrate", "--apply", "--json"], {
+        detectHardware: () => {
+          mkdirSync(configDir, { recursive: true });
+          writeFileSync(defaultPath, concurrentRaw);
+          chmodSync(defaultPath, 0o600);
+          return ADI0;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AxiError);
+    if (!(caught instanceof AxiError)) {
+      throw new Error("expected policyCommand to reject with AxiError");
+    }
+    expect(caught.code).toBe("VALIDATION_ERROR");
+    expect(exitCodeForError(caught)).toBe(2);
+    expect(readFileSync(defaultPath, "utf8")).toBe(concurrentRaw);
+    expect(statSync(defaultPath).mode & 0o777).toBe(0o600);
+    expect(tempLeftovers(configDir)).toEqual([]);
+    expect(tempLeftovers(dir)).toEqual([]);
   });
 });
