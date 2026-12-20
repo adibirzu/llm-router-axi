@@ -133,6 +133,19 @@ describe("cloud gateway policy", () => {
     expect(identityRefusal("opencode", provider, "oci-grok/custom-alias")).toMatch(/metered/i);
   });
 
+  it("rejects a subscription pin matching a cloud inventory model", () => {
+    const matching = "fixture-cloud/model";
+    expect(validatePolicy(policy({ allowedModels: [matching] }, {
+      harness: "opencode", provider: "opencode", model: matching,
+    }))).toMatchObject({
+      ok: false,
+      issues: expect.arrayContaining([expect.objectContaining({
+        path: "/candidateGroups/workers/0/model",
+        message: expect.stringMatching(/metered.*binding/),
+      })]),
+    });
+  });
+
   it("keeps local Grok refusals and identifies both the OpenCode and Grok families", () => {
     expect(identityRefusal("opencode", "local", model)).toContain("oci-grok/ prefix");
     expect(identityRefusal("opencode", "local", "litellm/xai.grok-4.7")).toContain("grok family");
@@ -330,6 +343,87 @@ describe("cloud gateway admission", () => {
       "--agent", "opencode", "--model", unlisted, "--repo", "name:aetherops",
     ], { cwd: sandbox.dir() });
     expect(guard.exitCode).toBe(1);
+  });
+
+  it("selects only the cloud gateway bound in policy and enforces the worker cap", async () => {
+    const current = policy({ baseUrl }, candidate);
+    sandbox.writePolicy({
+      ...current,
+      cloudGateways: { ...current.cloudGateways, other: { baseUrl } },
+    });
+    const select = (cloudGateway: string, count = 0) => run([
+      "select", "--quota-json", fixture(count), ...descriptor,
+      JSON.stringify({ ...candidate, cloudGateway }),
+    ]);
+
+    expect(await select("oci-litellm")).toMatchObject({
+      exitCode: 0,
+      output: expect.stringContaining(model),
+    });
+    expect(seen).toHaveLength(2);
+    expect((await select("other")).exitCode).toBe(3);
+    expect((await select("oci-litellm", 4)).exitCode).toBe(3);
+    expect(seen).toHaveLength(2);
+  });
+
+  it("preserves the operator config only for an admitted metered OpenCode child", async () => {
+    const configPath = sandbox.writeJson("operator-opencode.json", {});
+    const privateGateway = {
+      alias: "fixture-private",
+      envFile: join(sandbox.dir(), "unused-private.env"),
+      baseUrlVar: "FIXTURE_PRIVATE_URL",
+      apiKeyVar: "FIXTURE_PRIVATE_KEY",
+      maxConcurrent: 1,
+      noFallback: true,
+    };
+    sandbox.writePolicy({
+      ...policy({ baseUrl }),
+      privateGateways: { fixture: privateGateway },
+    });
+    const child = join(sandbox.dir(), "mock-child");
+    writeFileSync(child, '#!/bin/sh\nprintf "%s\\n" "${OPENCODE_CONFIG:-unset}" "${FIXTURE_PRIVATE_KEY:-unset}"\n', { mode: 0o700 });
+    vi.stubEnv("LLM_ROUTER_HARNESS_BIN", child);
+    vi.stubEnv("OPENCODE_CONFIG", configPath);
+    vi.stubEnv("FIXTURE_PRIVATE_KEY", "fixture-only");
+    const flags = ["--json", "--usage-json", fixture()];
+
+    const launched = await run(["launch", ...override, ...flags]);
+    expect.soft(launched.exitCode).toBe(0);
+    expect.soft(launched.output.trim().split("\n")).toEqual([configPath, "unset"]);
+    const fallbackLaunch = await run([
+      "launch", "--harness", fallback.harness, "--model", fallback.model, ...descriptor, ...flags,
+    ]);
+    expect(fallbackLaunch.output.trim().split("\n")).toEqual(["unset", "unset"]);
+    health = 503;
+    const refused = await run(["launch", ...override, ...flags]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).not.toContain(configPath);
+  });
+
+  it("accounts for cloud health and cooldown before reporting reservation eligibility", async () => {
+    configure();
+    const flags = ["reserve", ...override, "--json", "--usage-json", fixture()];
+    const healthy = await run(flags);
+    expect.soft(healthy.exitCode).toBe(1);
+    expect.soft(JSON.parse(healthy.output)).toMatchObject({
+      reserved: false,
+      code: "no_reservation_persisted",
+    });
+    health = 503;
+    const unavailable = await run(flags);
+    expect.soft(JSON.parse(unavailable.output)).toMatchObject({
+      reserved: false,
+      reason: expect.stringMatching(/health.*503/i),
+    });
+    health = 200;
+    expect((await run([
+      "record", "--provider", "litellm-cloud", "--outcome", "rate_limit", "--task", "fixture", "--now", NOW,
+    ])).exitCode).toBe(0);
+    const cooled = await run(flags);
+    expect(JSON.parse(cooled.output)).toMatchObject({
+      reserved: false,
+      reason: expect.stringMatching(/cooldown|429 at/),
+    });
   });
 
   it("uses configured probe paths under the base URL", async () => {

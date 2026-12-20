@@ -125,6 +125,19 @@ describe("custom provider policy", () => {
     expect(identityRefusal("opencode", provider, "console-venice-ai/unlisted")).toMatch(/metered/i);
   });
 
+  it.each(["opencode", "opencode-go"])("rejects a %s pin under a declared custom namespace", (provider) => {
+    const customPrefix = provider === "opencode-go" ? "opencode-go/" : "fixture-console/";
+    expect(validatePolicy(policy({ prefix: customPrefix }, {
+      harness: "opencode", provider, model: customPrefix + "model",
+    }))).toMatchObject({
+      ok: false,
+      issues: expect.arrayContaining([expect.objectContaining({
+        path: "/candidateGroups/workers/0/model",
+        message: expect.stringMatching(/metered.*binding/),
+      })]),
+    });
+  });
+
   it("keeps the Venice console prefix metered even with a valid local endpoint", () => {
     expect(identityRefusal("opencode", "local", model, { localEndpoint: "http://127.0.0.1:4000" }))
       .toContain("console-venice-ai/ prefix");
@@ -247,6 +260,65 @@ describe("custom provider admission", () => {
       });
     },
   );
+
+  it("selects a policy-pinned custom connection only for an allowed project", async () => {
+    const flags = configure();
+    const quota = flags[1]!;
+    const select = (project: string, profile = candidate) => run([
+      "select", "--now", NOW, "--quota-json", quota, "--project", project, JSON.stringify(profile),
+    ]);
+    expect(await select("aetherops")).toMatchObject({
+      exitCode: 0,
+      output: expect.stringContaining(model),
+    });
+    expect((await select("unrelated")).exitCode).toBe(3);
+    expect((await select("aetherops", { ...candidate, model: prefix + "unlisted" })).exitCode).toBe(3);
+  });
+
+  it.each([true, false])("refuses ambiguous custom bindings with explicit model %s", async (explicit) => {
+    configure();
+    const input = policy();
+    sandbox.writePolicy({
+      ...input,
+      candidateGroups: {
+        ...input.candidateGroups,
+        workers: [candidate, { ...candidate, customProvider: "other" }],
+      },
+      customProviders: { ...input.customProviders, other: input.customProviders.venice },
+    });
+    const guard = await guardMainWithExit([
+      "--json", "--dry-run", "--now", NOW, "--", "orchestration", "worker-start",
+      "--agent", "opencode", "--repo", "name:aetherops", ...(explicit ? ["--model", model] : []),
+    ], { cwd: sandbox.dir() });
+    expect(guard.exitCode).toBe(1);
+    expect(JSON.parse(guard.output)).toMatchObject({ reason: expect.stringMatching(/ambiguous.*binding/) });
+  });
+
+  it("suggests an eligible metered alternative on reserve refusal but suppresses it on cooldown", async () => {
+    const telemetry = configure();
+    const input = policy();
+    sandbox.writePolicy({
+      ...input,
+      candidateGroups: { ...input.candidateGroups, workers: [fallback, candidate] },
+      admissionHolds: {
+        holds: {
+          codex: { active: true, target: { harness: "codex" }, reason: "fixture hold", noAutoExpiry: true },
+        },
+      },
+    });
+    const reserve = () => run([
+      "reserve", "--harness", fallback.harness, "--model", fallback.model, "--project", "aetherops", "--json", ...telemetry,
+    ]);
+    expect.soft(JSON.parse((await reserve()).output)).toMatchObject({
+      reserved: false,
+      code: "admission_hold",
+      next: { provider: "opencode-custom", model },
+    });
+    expect((await run([
+      "record", "--provider", "opencode-custom", "--outcome", "rate_limit", "--task", "fixture", "--now", NOW,
+    ])).exitCode).toBe(0);
+    expect(JSON.parse((await reserve()).output)).not.toHaveProperty("next");
+  });
 
   it("allows a policy with no project allowlist and excludes vendor families from model IDs", async () => {
     const pinned = { ...candidate, model: prefix + "gemini-helium" };
