@@ -19,7 +19,7 @@ import { loadEffectivePolicy, resolveLaneCandidates, stateDir } from "../policy/
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
-import { selectProfiles, type CandidateEvaluation, type EngineProfile, type QuotaRead } from "../selector.js";
+import { isMeteredOpencodeProvider, selectProfiles, type CandidateEvaluation, type EngineProfile, type QuotaRead } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { candidatePoolName, candidateToProfile, loadUsage } from "../usage.js";
 
@@ -398,13 +398,19 @@ function candidateBindingKey(candidate: Candidate): string {
   });
 }
 
-function resolveOverrideInChains(chains: Candidate[][], harness: string, model: string): Candidate[] | null {
+function resolveOverrideInChains(
+  chains: Candidate[][],
+  harness: string,
+  model: string,
+  meteredOnly: boolean,
+): Candidate[] | null {
   const exactMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
   const genericMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
 
   for (const chain of chains) {
     for (const candidate of chain) {
       if (candidate.harness !== harness) continue;
+      if (meteredOnly && !isMeteredOpencodeProvider(candidate.provider)) continue;
       if (candidate.model === model) {
         exactMatches.push({ candidate, chain });
       } else if (candidate.model === undefined) {
@@ -449,23 +455,6 @@ function resolveOverrideInChains(chains: Candidate[][], harness: string, model: 
  * seat lanes, and fails closed on ambiguous bindings.
  */
 export function overrideChain(policy: Policy, harness: string, model: string, project?: string): Candidate[] {
-  // When --project names a project with its own declared chain, resolve within
-  // that project chain first if it represents the override.
-  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
-    const projectRule = policy.projects?.[project];
-    const own = projectRule?.candidateGroup
-      ? [projectRule.candidateGroup]
-      : projectRule?.candidates;
-    if (own) {
-      const resolvedProjectChain = resolveLaneCandidates(policy, {
-        effort: projectRule?.effort ?? "medium",
-        candidates: own,
-      });
-      const projectMatch = resolveOverrideInChains([resolvedProjectChain], harness, model);
-      if (projectMatch) return projectMatch;
-    }
-  }
-
   const allChains: Candidate[][] = [];
   for (const group of Object.values(policy.candidateGroups)) {
     allChains.push(group);
@@ -496,7 +485,30 @@ export function overrideChain(policy: Policy, harness: string, model: string, pr
     }
   }
 
-  const match = resolveOverrideInChains(allChains, harness, model);
+  // Keep the declared binding when a generic lane can accept the same model.
+  const meteredOnly = harness === "opencode" && allChains.some((chain) =>
+    chain.some((candidate) =>
+      candidate.harness === harness && candidate.model === model && isMeteredOpencodeProvider(candidate.provider),
+    ),
+  );
+  // When --project names a project with its own declared chain, resolve within
+  // that project chain first if it represents the override.
+  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
+    const projectRule = policy.projects?.[project];
+    const own = projectRule?.candidateGroup
+      ? [projectRule.candidateGroup]
+      : projectRule?.candidates;
+    if (own) {
+      const resolvedProjectChain = resolveLaneCandidates(policy, {
+        effort: projectRule?.effort ?? "medium",
+        candidates: own,
+      });
+      const projectMatch = resolveOverrideInChains([resolvedProjectChain], harness, model, meteredOnly);
+      if (projectMatch) return projectMatch;
+    }
+  }
+
+  const match = resolveOverrideInChains(allChains, harness, model, meteredOnly);
   if (match) return match;
 
   throw new AxiError(

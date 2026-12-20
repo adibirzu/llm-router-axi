@@ -325,6 +325,11 @@ function allPolicyCandidates(policy: Policy): Candidate[] {
   for (const group of Object.values(policy.candidateGroups)) {
     collected.push(...group);
   }
+  for (const rule of Object.values(policy.projects ?? {})) {
+    if (rule.candidates) {
+      collected.push(...resolveLaneCandidates(policy, { effort: rule.effort ?? "medium", candidates: rule.candidates }));
+    }
+  }
   for (const seat of Object.values(policy.seats ?? {})) {
     if (!seat) continue;
     collected.push(...resolveLaneCandidates(policy, seat));
@@ -402,9 +407,11 @@ function resolveGuardCandidate(
     // 1) Exact (harness, model) match in the effective lane or anywhere in policy
     //    (covers Adi0 explicit entries such as codex/gpt-6.2-sol in priority-projects
     //    and opencode/opencode-go/* in workers without mutating ship.medium order).
-    const exact = allCandidates.find(
+    const matches = allCandidates.filter(
       (candidate) => candidate.harness === harness && candidate.model === model,
     );
+    const metered = matches.find((candidate) => isMeteredOpencodeProvider(candidate.provider));
+    const exact = metered ?? matches[0];
     if (exact) return { candidate: exact };
 
     // 2) Unpinned (`model === undefined`) candidate declared in the effective
