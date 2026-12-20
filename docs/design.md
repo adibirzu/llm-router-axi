@@ -334,8 +334,9 @@ Admission requires a measured OpenCode invocation-root count below
 Provider cooldowns park this lane on their own record key. OpenCode and
 OpenCode Go quota percentages do not enter this decision. OpenCode's native
 provider configuration supplies the transport for the eventual launch.
-
-
+An admitted metered OpenCode launch preserves the operator's
+`OPENCODE_CONFIG`. The isolated private-gateway launcher supplies its own
+configuration.
 
 #### OpenCode Console custom providers
 
@@ -355,6 +356,14 @@ entry, a readable OpenCode invocation-root count below `maxConcurrent`
 (default 2), and an inactive `opencode-custom` cooldown. The lane is evaluated
 independently of subscription quota. The Venice console prefix is reserved
 from local admission.
+
+`select` admits a metered OpenCode profile only with an exact model and
+provider pin in the effective policy. A supplied `cloudGateway` or
+`customProvider` must match that pin. The project allowlist, cooldown, and
+worker cap still apply. Use the policy route and launch commands for
+`worktreeOnly` candidates because the compact selector result cannot carry
+that restriction. The `reserve` command applies the same metered admission
+checks and still requires a persisted daily-quota reservation to exit zero.
 
 Model family inference recognizes `gpt-6.3-astra` as Codex and
 `gemini-helium` as Gemini, including when OpenCode supplies the model via a

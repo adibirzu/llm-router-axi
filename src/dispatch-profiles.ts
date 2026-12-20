@@ -249,7 +249,7 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       die("each dispatch profile needs a non-empty harness");
     }
     const harness = candidate["harness"] as string;
-    for (const field of ["provider", "model", "effort", "quotaWindow", "localEndpoint"]) {
+    for (const field of ["provider", "model", "effort", "quotaWindow", "localEndpoint", "cloudGateway", "customProvider"]) {
       if (Object.hasOwn(candidate, field)) {
         const fieldValue = candidate[field];
         if (typeof fieldValue !== "string" || !fieldValue) {
@@ -281,6 +281,10 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
     if (!provider || !DISPATCH_PROVIDERS.has(provider)) {
       die(`provider identity is unresolved or unsupported for harness ${harness}`);
     }
+    const cloudGateway = candidate["cloudGateway"] as string | undefined;
+    const customProvider = candidate["customProvider"] as string | undefined;
+    if (cloudGateway && provider !== CLOUD_PROVIDER) die('cloudGateway requires provider "litellm-cloud"');
+    if (customProvider && provider !== CUSTOM_OPENCODE_PROVIDER) die('customProvider requires provider "opencode-custom"');
     const localEndpoint =
       typeof candidate["localEndpoint"] === "string" ? (candidate["localEndpoint"] as string) : undefined;
     if (localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
@@ -301,6 +305,8 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       provider,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(cloudGateway ? { cloudGateway } : {}),
+      ...(customProvider ? { customProvider } : {}),
     };
     const quotaWindow =
       typeof candidate["quotaWindow"] === "string" ? (candidate["quotaWindow"] as string) : null;

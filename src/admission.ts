@@ -11,12 +11,13 @@ import {
   type LedgerReservation,
 } from "./daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway } from "./local-gateway.js";
-import type { LlamaGauges } from "./machine.js";
+import { prepareMeteredOpencode } from "./metered-opencode.js";
+import type { MachineGauges } from "./machine.js";
 import { buildProviderReserveMap, effectiveProviderReserve } from "./provider-guards.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import type { Difficulty, Kind, Policy } from "./policy/types.js";
-import { selectProfiles, type EngineProfile, type QuotaRead } from "./selector.js";
-import { emptyState } from "./selector.js";
+import { emptyState, isMeteredOpencodeProvider, selectProfiles, type EngineProfile, type QuotaRead } from "./selector.js";
+import { loadState } from "./state.js";
 import { candidatePoolName, candidateToProfile, loadUsage } from "./usage.js";
 import { overrideChain } from "./commands/check.js";
 
@@ -114,7 +115,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
 
   let chain;
   try {
-    chain = overrideChain(policy, request.harness, request.model ?? "");
+    chain = overrideChain(policy, request.harness, request.model ?? "", request.project);
   } catch {
     return notRepresented(request.harness, request.model);
   }
@@ -224,6 +225,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
     }
 
     const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
+    const meteredOpencodeRefusalFor = await prepareMeteredOpencode(policy, [candidate], gauges, request.project);
     const selection = selectProfiles({
       profiles: [profile],
       quota,
@@ -233,11 +235,12 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
         cooldownSeconds: policy.routing.cooldownSeconds,
       },
       now,
-      state: emptyState(),
+      state: admissionSelectionState([profile]),
       home: "",
       ranks: [0],
       providerReservePercent: buildProviderReserveMap(policy, [profile.provider]),
       localRefusal,
+      meteredOpencodeRefusalFor,
       localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
     });
     if (!selection.ok) {
@@ -267,6 +270,16 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
   }
 }
 
+function admissionSelectionState(profiles: EngineProfile[]): ReturnType<typeof emptyState> {
+  const state = emptyState();
+  if (profiles.some((profile) => isMeteredOpencodeProvider(profile.provider))) {
+    state.cooldowns = Object.fromEntries(
+      Object.entries(loadState().cooldowns).filter(([provider]) => isMeteredOpencodeProvider(provider)),
+    );
+  }
+  return state;
+}
+
 /** Price the override group's remaining candidates and name the best admissible lane. */
 async function nextLane(
   policy: Policy,
@@ -274,7 +287,7 @@ async function nextLane(
   quota: QuotaRead,
   now: number,
   project?: string,
-  gauges?: LlamaGauges,
+  gauges?: MachineGauges,
 ): Promise<AdmitCandidate | null> {
   if (alternatives.length === 0) return null;
   const fence = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
@@ -306,6 +319,11 @@ async function nextLane(
   }
   if (pairs.length === 0) return null;
   const profiles = pairs.map((pair) => pair.profile);
+  const metered = pairs.filter((pair) => isMeteredOpencodeProvider(pair.profile.provider));
+  const meteredGauges = metered.length > 0 ? (gauges ?? await mergeGauges(quota)) : gauges;
+  const meteredOpencodeRefusalFor = await prepareMeteredOpencode(
+    policy, metered.map((pair) => pair.candidate), meteredGauges ?? {}, project,
+  );
   const selection = selectProfiles({
     profiles,
     quota,
@@ -315,14 +333,15 @@ async function nextLane(
       cooldownSeconds: policy.routing.cooldownSeconds,
     },
     now,
-    state: emptyState(),
+    state: admissionSelectionState(profiles),
     home: "",
     ranks: profiles.map((_, index) => index),
     providerReservePercent: buildProviderReserveMap(
       policy,
       profiles.map((profile) => profile.provider),
     ),
-    localRefusal: await localSlotRefusal(policy, quota, profiles, gauges),
+    localRefusal: await localSlotRefusal(policy, quota, profiles, meteredGauges),
+    meteredOpencodeRefusalFor,
     localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
   });
   const selected = selection.selected;

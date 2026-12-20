@@ -2,7 +2,7 @@ import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
-import { isCloudGatewayUrl, isCloudProbePath, matchesCustomPrefix, modelAllowed } from "../metered-opencode.js";
+import { isCloudGatewayUrl, isCloudProbePath, matchesCustomPrefix, modelAllowed, requiresMeteredOpencodeBinding } from "../metered-opencode.js";
 import { CLOUD_PROVIDER, CUSTOM_OPENCODE_PROVIDER } from "../selector.js";
 import { collectVerifiedLocalModels, isMeteredLocalPrefix } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
@@ -287,6 +287,12 @@ function checkCloudGateways(policy: Policy): PolicyIssue[] {
 function checkMeteredOpencodeBindings(policy: Policy, candidate: Candidate, path: string): PolicyIssue[] {
   const { cloudGateway, customProvider, model, provider } = candidate;
   const issues: PolicyIssue[] = [];
+  if (
+    (provider === "opencode" || provider === "opencode-go") &&
+    model && requiresMeteredOpencodeBinding(policy, model)
+  ) {
+    issues.push({ path: `${path}/model`, message: "model requires a metered OpenCode provider binding" });
+  }
   if (provider === CLOUD_PROVIDER) {
     if (!cloudGateway?.trim()) {
       issues.push({ path: `${path}/cloudGateway`, message: "provider litellm-cloud requires a cloudGateway" });

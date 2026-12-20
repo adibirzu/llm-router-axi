@@ -16,8 +16,8 @@ import { modelFamilies } from "./families.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "./local-gateway.js";
 import { effectiveProviderReserve, providerGuardRefusal } from "./provider-guards.js";
 import { loadEffectivePolicy } from "./policy/index.js";
-import { resolveLaneCandidates } from "./policy/resolve.js";
-import type { Candidate, DifficultyLane, Policy } from "./policy/types.js";
+import { allPolicyCandidates, resolveLaneCandidates } from "./policy/resolve.js";
+import type { Candidate, Policy } from "./policy/types.js";
 import { toon } from "./render.js";
 import { cooldownActive, cooldownLine, isMeteredOpencodeProvider, type QuotaRead } from "./selector.js";
 import { loadState } from "./state.js";
@@ -316,37 +316,6 @@ function resolveGuardProject(
   return {};
 }
 
-function allPolicyCandidates(policy: Policy): Candidate[] {
-  const collected: Candidate[] = [];
-  for (const kind of Object.values(policy.kinds)) {
-    for (const lane of Object.values(kind)) {
-      if (lane && typeof lane === "object" && "candidates" in lane) {
-        collected.push(...resolveLaneCandidates(policy, lane as DifficultyLane));
-      }
-    }
-  }
-  for (const group of Object.values(policy.candidateGroups)) {
-    collected.push(...group);
-  }
-  for (const rule of Object.values(policy.projects ?? {})) {
-    if (rule.candidates) {
-      collected.push(...resolveLaneCandidates(policy, { effort: rule.effort ?? "medium", candidates: rule.candidates }));
-    }
-  }
-  for (const seat of Object.values(policy.seats ?? {})) {
-    if (!seat) continue;
-    collected.push(...resolveLaneCandidates(policy, seat));
-    for (const tier of Object.values(seat.tiers ?? {})) {
-      if (tier?.candidates) {
-        collected.push(
-          ...resolveLaneCandidates(policy, { effort: tier.effort ?? seat.effort, candidates: tier.candidates }),
-        );
-      }
-    }
-  }
-  return collected;
-}
-
 function effectiveWorkerLane(policy: Policy, project: string | undefined): Candidate[] {
   const projectRule = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
     ? policy.projects?.[project]
@@ -389,6 +358,16 @@ interface ResolvedGuardCandidate {
   unboundReason?: string;
 }
 
+function resolveMeteredGuardBinding(candidates: Candidate[], model: string): ResolvedGuardCandidate {
+  const keys = new Set(candidates.map(({ provider, cloudGateway, customProvider }) =>
+    JSON.stringify([provider, cloudGateway, customProvider]),
+  ));
+  if (keys.size > 1) {
+    return { unboundReason: `ambiguous override binding in policy: harness=opencode model=${model}` };
+  }
+  return candidates[0] ? { candidate: candidates[0] } : {};
+}
+
 function resolveGuardCandidate(
   policy: Policy,
   agent: string,
@@ -413,9 +392,9 @@ function resolveGuardCandidate(
     const matches = allCandidates.filter(
       (candidate) => candidate.harness === harness && candidate.model === model,
     );
-    const metered = matches.find((candidate) => isMeteredOpencodeProvider(candidate.provider));
-    if (harness === "opencode" && (metered || requiresMeteredOpencodeBinding(policy, model))) {
-      return metered === undefined ? {} : { candidate: metered };
+    const metered = matches.filter((candidate) => isMeteredOpencodeProvider(candidate.provider));
+    if (harness === "opencode" && (metered.length > 0 || requiresMeteredOpencodeBinding(policy, model))) {
+      return resolveMeteredGuardBinding(metered, model);
     }
     const exact = matches[0];
     if (exact) return { candidate: exact };
@@ -457,9 +436,10 @@ function resolveGuardCandidate(
   const allPinned = matches.every((candidate) => typeof candidate.model === "string" && candidate.model.length > 0);
   if (allPinned && declaredModels.length === 1 && PINNABLE_HARNESSES.has(harness)) {
     const pinnedModel = declaredModels[0] as string;
-    const metered = matches.find((candidate) => isMeteredOpencodeProvider(candidate.provider));
-    if (harness === "opencode" && (metered || requiresMeteredOpencodeBinding(policy, pinnedModel))) {
-      return metered === undefined ? {} : { candidate: metered, pinnedModel };
+    const metered = matches.filter((candidate) => isMeteredOpencodeProvider(candidate.provider));
+    if (harness === "opencode" && (metered.length > 0 || requiresMeteredOpencodeBinding(policy, pinnedModel))) {
+      const binding = resolveMeteredGuardBinding(metered, pinnedModel);
+      return binding.candidate ? { ...binding, pinnedModel } : binding;
     }
     return { candidate: matches[0], pinnedModel };
   }
