@@ -2,9 +2,9 @@ import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
-import { isCloudProbePath, matchesCustomPrefix, modelAllowed } from "../metered-opencode.js";
+import { isCloudGatewayUrl, isCloudProbePath, matchesCustomPrefix, modelAllowed } from "../metered-opencode.js";
 import { CLOUD_PROVIDER, CUSTOM_OPENCODE_PROVIDER } from "../selector.js";
-import { collectVerifiedLocalModels, isLocalOrTailscaleUrl, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
+import { collectVerifiedLocalModels, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
 import type { Candidate, Policy } from "./types.js";
 
@@ -267,7 +267,7 @@ function checkCloudGateways(policy: Policy): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
   for (const [name, gateway] of Object.entries(policy.cloudGateways ?? {})) {
     const path = `/cloudGateways/${name}`;
-    if (!isLocalOrTailscaleUrl(gateway.baseUrl)) {
+    if (!isCloudGatewayUrl(gateway.baseUrl)) {
       issues.push({
         path: `${path}/baseUrl`,
         message: "must be an http(s) loopback or Tailscale URL without credentials, query, or fragment",

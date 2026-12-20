@@ -11,6 +11,11 @@ const DEFAULT_TIMEOUT_MS = 3000;
 export type MeteredOpencodeRefusalFor = (profile: EngineProfile) => string | null;
 type ModelRefusal = (model: string) => string | null;
 
+export function isCloudGatewayUrl(url: string): boolean {
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(url)?.[1];
+  return authority !== undefined && !authority.includes("@") && isLocalOrTailscaleUrl(url);
+}
+
 export function isCloudProbePath(path: string): boolean {
   return path.startsWith("/") && !path.startsWith("//") && !/[\\?#\s]/.test(path);
 }
@@ -74,7 +79,7 @@ async function probeCloudGateway(
 ): Promise<ModelRefusal> {
   if (config.enabled === false) return () => "cloud_gateway_unavailable: gateway is disabled";
   const { baseUrl, healthPath = "/health/liveliness", modelsPath = "/v1/models" } = config;
-  if (!isLocalOrTailscaleUrl(baseUrl) || !isCloudProbePath(healthPath) || !isCloudProbePath(modelsPath)) {
+  if (!isCloudGatewayUrl(baseUrl) || !isCloudProbePath(healthPath) || !isCloudProbePath(modelsPath)) {
     return () => "cloud_gateway_unavailable: invalid gateway URL or probe path";
   }
   const key = config.apiKeyEnv ? env[config.apiKeyEnv] : undefined;
@@ -87,7 +92,7 @@ async function probeCloudGateway(
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const base = new URL(baseUrl).href.replace(/\/+$/, "");
   const probe = {
-    validateUrl: isLocalOrTailscaleUrl,
+    validateUrl: isCloudGatewayUrl,
     ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}),
   };
   const health = await fetchGatewayHealth(`${base}${healthPath}`, timeoutMs, {
