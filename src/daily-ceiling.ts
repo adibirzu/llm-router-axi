@@ -611,14 +611,42 @@ export interface AccountTelemetry {
 export function collectAccountTelemetry(
   account: CanonicalAccount,
   quota: QuotaRead,
+  allAccounts?: Record<string, DailyAccountSettings>,
 ): AccountTelemetry {
   if (!quota.available) {
     return { rows: [], refusal: { code: "telemetry_unavailable", detail: "quota telemetry unavailable" } };
   }
   const identities = [account.settings.provider, ...(account.settings.aliases ?? [])];
+  const providerPrefix = `${account.settings.provider}@`;
+  const otherClaimsProvider =
+    allAccounts !== undefined &&
+    Object.entries(allAccounts).some(
+      ([otherId, other]) => otherId !== account.id && other.provider === account.settings.provider,
+    );
+  const claimedByOther = new Set<string>();
+  if (allAccounts !== undefined) {
+    for (const [otherId, other] of Object.entries(allAccounts)) {
+      if (otherId === account.id) continue;
+      claimedByOther.add(other.provider);
+      for (const alias of other.aliases ?? []) claimedByOther.add(alias);
+    }
+  }
+  const matchesAccount = (providerId: string): boolean => {
+    if (identities.includes(providerId)) return true;
+    if (
+      !otherClaimsProvider &&
+      providerId.startsWith(providerPrefix) &&
+      !claimedByOther.has(providerId)
+    ) {
+      return true;
+    }
+    return false;
+  };
   const rows = quota.data.providers.filter(
     (row): row is Record<string, unknown> & { provider: string; windows?: QuotaWindow[] } =>
-      row !== null && typeof row === "object" && identities.includes((row as { provider?: string }).provider ?? ""),
+      row !== null &&
+      typeof row === "object" &&
+      matchesAccount((row as { provider?: string }).provider ?? ""),
   );
   if (rows.length === 0) {
     return {
@@ -657,6 +685,8 @@ export interface Measurement {
   denominator: string | null;
   /** Strictest rolling-window remaining percent (secondary availability guard). */
   rollingRemaining: number | null;
+  /** Strictest remaining percent across all windows carrying a valid percentage. */
+  cycleRemainingPercent: number | null;
   refusal: { code: string; detail: string } | null;
   /** usedPct per window id observed this call (reservation snapshots). */
   snapshots: Record<string, number>;
@@ -691,16 +721,52 @@ function priorBurned(segments: LedgerSegment[], except?: LedgerSegment): number 
   );
 }
 
-function fixedWindows(rows: AccountTelemetry["rows"]): Array<{ window: QuotaWindow; row: string }> {
-  const found: Array<{ window: QuotaWindow; row: string }> = [];
+function effectiveWindowSeconds(window: QuotaWindow): number | null {
+  if (typeof window.windowSeconds === "number") {
+    return window.windowSeconds >= 86_400 ? window.windowSeconds : null;
+  }
+  if (isRollingWindow(window)) return null;
+  const kind = (window as { kind?: unknown }).kind;
+  const id = (window.id ?? "").toLowerCase();
+  if (kind === "weekly" || id === "seven_day" || id === "weekly" || id.endsWith("_weekly")) {
+    return 604_800;
+  }
+  if (kind === "monthly" || id === "thirty_day" || id === "monthly" || id.endsWith("_monthly")) {
+    return 2_592_000;
+  }
+  if (kind === "daily" || id === "one_day" || id === "daily" || id === "24h") {
+    return 86_400;
+  }
+  return null;
+}
+
+function minRemainingHeadroom(rows: AccountTelemetry["rows"]): number | null {
+  let lowest: number | null = null;
+  for (const row of rows) {
+    for (const window of row.windows ?? []) {
+      if (!window) continue;
+      const remaining = remainingPercent(window);
+      if (remaining !== null && (lowest === null || remaining < lowest)) {
+        lowest = remaining;
+      }
+    }
+  }
+  return lowest;
+}
+
+function fixedWindows(
+  rows: AccountTelemetry["rows"],
+): Array<{ window: QuotaWindow; row: string; windowSeconds: number }> {
+  const found: Array<{ window: QuotaWindow; row: string; windowSeconds: number }> = [];
   for (const row of rows) {
     for (const window of row.windows ?? []) {
       if (!window || isRollingWindow(window)) continue;
-      if (typeof window.windowSeconds !== "number" || window.windowSeconds < 86_400) continue;
+      const windowSeconds = effectiveWindowSeconds(window);
+      if (windowSeconds === null) continue;
       const resetsAt = Date.parse(window.resetsAt ?? "");
       if (!Number.isFinite(resetsAt)) continue;
       if (usedPercent(window) === null) continue;
-      found.push({ window, row: row.provider });
+      found.push({ window, row: row.provider, windowSeconds });
     }
   }
   return found;
@@ -756,7 +822,15 @@ export function measureAccountDaily(params: {
 }): Measurement {
   const { account, telemetry, dayKey, dayStart, ledger, effectiveMax } = params;
   if (telemetry.refusal) {
-    return { measured: 0, denominator: null, rollingRemaining: null, refusal: telemetry.refusal, snapshots: {}, snapshotResetsAt: {} };
+    return {
+      measured: 0,
+      denominator: null,
+      rollingRemaining: null,
+      cycleRemainingPercent: null,
+      refusal: telemetry.refusal,
+      snapshots: {},
+      snapshotResetsAt: {},
+    };
   }
   const unbounded = unboundedRefusal(telemetry.rows, account);
   if (unbounded) {
@@ -764,6 +838,7 @@ export function measureAccountDaily(params: {
       measured: 0,
       denominator: null,
       rollingRemaining: null,
+      cycleRemainingPercent: null,
       refusal: { code: "quota_unbounded", detail: `${unbounded}: the account is not metered` },
       snapshots: {},
       snapshotResetsAt: {},
@@ -775,6 +850,7 @@ export function measureAccountDaily(params: {
       measured: 0,
       denominator: null,
       rollingRemaining: null,
+      cycleRemainingPercent: null,
       refusal: { code: "telemetry_invalid", detail: badPercent },
       snapshots: {},
       snapshotResetsAt: {},
@@ -787,6 +863,7 @@ export function measureAccountDaily(params: {
   const rollingRemaining = rolling.length
     ? Math.min(...rolling.map((entry) => entry.remaining))
     : null;
+  const cycleRemainingPercent = minRemainingHeadroom(telemetry.rows);
 
   if (fixed.length === 0) {
     if (account.settings.allowRollingOnly === true && rolling.length > 0) {
@@ -799,12 +876,21 @@ export function measureAccountDaily(params: {
         measured = Math.max(measured, used);
         snapshots[window.id ?? "rolling"] = used;
       }
-      return { measured, denominator: "rolling-proxy", rollingRemaining, refusal: null, snapshots, snapshotResetsAt: {} };
+      return {
+        measured,
+        denominator: "rolling-proxy",
+        rollingRemaining,
+        cycleRemainingPercent,
+        refusal: null,
+        snapshots,
+        snapshotResetsAt: {},
+      };
     }
     return {
       measured: 0,
       denominator: null,
       rollingRemaining,
+      cycleRemainingPercent,
       refusal: {
         code: "rolling_window_unsupported",
         detail:
@@ -818,15 +904,18 @@ export function measureAccountDaily(params: {
   // Group by (windowId, resetsAt): aliases of one account reporting the same
   // window and cycle collapse to the strictest fresh reading, while distinct
   // windows sharing one reset timestamp never overwrite each other.
-  const cycles = new Map<string, { id: string; resetsAt: number; window: QuotaWindow; usedPct: number }>();
-  for (const { window } of fixed) {
+  const cycles = new Map<
+    string,
+    { id: string; resetsAt: number; window: QuotaWindow; windowSeconds: number; usedPct: number }
+  >();
+  for (const { window, windowSeconds } of fixed) {
     const id = window.id ?? "window";
     const resetsAt = Math.floor(Date.parse(window.resetsAt as string) / 1000);
     const usedPct = usedPercent(window) as number;
     const key = `${id}\0${resetsAt}`;
     const existing = cycles.get(key);
     if (existing === undefined || usedPct > existing.usedPct) {
-      cycles.set(key, { id, resetsAt, window, usedPct });
+      cycles.set(key, { id, resetsAt, window, windowSeconds, usedPct });
     }
   }
 
@@ -834,8 +923,7 @@ export function measureAccountDaily(params: {
   let denominator: string | null = null;
   const snapshots: Record<string, number> = {};
   const snapshotResetsAt: Record<string, number> = {};
-  for (const { id, resetsAt, window, usedPct } of cycles.values()) {
-    const windowSeconds = window.windowSeconds as number;
+  for (const { id, resetsAt, windowSeconds, usedPct } of cycles.values()) {
     snapshots[id] = Math.max(snapshots[id] ?? 0, usedPct);
     snapshotResetsAt[id] = Math.max(snapshotResetsAt[id] ?? 0, resetsAt);
     const windowStart = resetsAt - windowSeconds;
@@ -866,6 +954,7 @@ export function measureAccountDaily(params: {
         measured: 0,
         denominator: id,
         rollingRemaining,
+        cycleRemainingPercent,
         refusal: {
           code: "daily_baseline_unmeasured",
           detail: `${usedPct}% of window ${id} was burned before today's first observation and no day-start baseline exists`,
@@ -879,7 +968,15 @@ export function measureAccountDaily(params: {
       denominator = id;
     }
   }
-  return { measured, denominator, rollingRemaining, refusal: null, snapshots, snapshotResetsAt };
+  return {
+    measured,
+    denominator,
+    rollingRemaining,
+    cycleRemainingPercent,
+    refusal: null,
+    snapshots,
+    snapshotResetsAt,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,7 +1177,7 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
   const evaluateGate = (ledger: DailyLedger, persist: boolean): GateResult => {
     pruneLedger(ledger, request.now, ceiling.timezone);
     const dayStart = dayStartUtc(dayKey, ceiling.timezone);
-    const telemetry = collectAccountTelemetry(account, request.quota);
+    const telemetry = collectAccountTelemetry(account, request.quota, ceiling.accounts);
     const effectiveMax = account.settings.maxDailyPercent ?? ceiling.maxDailyPercent;
     // Measure on a working copy: a refused gate never persists the observed
     // baselines, so a later, lower reading is measured fresh.
@@ -1105,21 +1202,39 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
         capActive: true,
       };
     }
-    if (measurement.rollingRemaining !== null) {
-      const reservePercent = request.reservePercent ?? request.policy.routing.reservePercent;
-      if (measurement.rollingRemaining <= reservePercent) {
-        if (persist && expired > 0) saveLedger(ledger);
-        return {
-          ok: false,
-          code: "rolling_reserve_exhausted",
-          detail: `rolling window headroom ${measurement.rollingRemaining}% is at or below ${reservePercent}% reserve`,
-          accountId: account.id,
-          dayKey,
-          capActive: true,
-        };
-      }
+    const reservePercent = request.reservePercent ?? request.policy.routing.reservePercent;
+    if (measurement.rollingRemaining !== null && measurement.rollingRemaining <= reservePercent) {
+      if (persist && expired > 0) saveLedger(ledger);
+      return {
+        ok: false,
+        code: "rolling_reserve_exhausted",
+        detail: `rolling window headroom ${measurement.rollingRemaining}% is at or below ${reservePercent}% reserve`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
+    }
+    if (
+      measurement.denominator === "rolling-proxy" &&
+      measurement.cycleRemainingPercent !== null &&
+      measurement.cycleRemainingPercent <= reservePercent
+    ) {
+      if (persist && expired > 0) saveLedger(ledger);
+      return {
+        ok: false,
+        code: "rolling_reserve_exhausted",
+        detail: `window headroom ${measurement.cycleRemainingPercent}% is at or below ${reservePercent}% reserve`,
+        accountId: account.id,
+        dayKey,
+        capActive: true,
+      };
     }
 
+    const effectiveCap =
+      measurement.denominator === "rolling-proxy" &&
+      account.settings.rollingFallbackMaxPercent !== undefined
+        ? Math.min(effectiveMax, account.settings.rollingFallbackMaxPercent)
+        : effectiveMax;
     const requestedReserve = reservationPercent(ceiling, request);
     const day = ensureDay(work, account.id, dayKey);
     const currentResetsAt = Object.values(day.windows)
@@ -1129,16 +1244,16 @@ export function gateDailyAdmission(request: GateRequest): GateResult {
       .reduce((sum, reservation) => sum + reservation.reservedPercent, 0);
     const floor = day.floor ?? 0;
     const effectiveUsed = Math.max(measurement.measured, floor) + reservedActive;
-    if (effectiveUsed + requestedReserve > effectiveMax) {
+    if (effectiveUsed + requestedReserve > effectiveCap) {
       if (persist && expired > 0) saveLedger(ledger);
       return {
         ok: false,
         code: "daily_ceiling_exceeded",
-        detail: `daily ceiling ${effectiveMax}% would be exceeded (used ${effectiveUsed}% + reserve ${requestedReserve}%)`,
+        detail: `daily ceiling ${effectiveCap}% would be exceeded (used ${effectiveUsed}% + reserve ${requestedReserve}%)`,
         accountId: account.id,
         dayKey,
         capActive: true,
-        effectiveMax,
+        effectiveMax: effectiveCap,
         measured: measurement.measured,
         effectiveUsed,
         requestedReserve,
@@ -1361,7 +1476,7 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
       id: reservation.accountId,
       settings: { provider: reservation.provider },
     };
-    const telemetry = collectAccountTelemetry(canonical, quota);
+    const telemetry = collectAccountTelemetry(canonical, quota, policy?.dailyQuotaCeiling?.accounts);
     const snapshotEntries = Object.entries(reservation.windowSnapshotsAtStart);
     let newFloor = 0;
     // Every tracked window needs a usable, valid-percentage, SAME-CYCLE
@@ -1434,6 +1549,7 @@ export function reconcileReservation(request: ReconcileRequest): ReconcileResult
 export interface DailyStatusAccount {
   accountId: string;
   provider: string;
+  admissible: boolean;
   effectiveMaxPercent: number;
   measuredDailyUsed: number;
   reconciledFloor: number;
@@ -1441,6 +1557,7 @@ export interface DailyStatusAccount {
   activeReservedPercent: number;
   expiredReservations: number;
   remainingDailyPercent: number;
+  cycleRemainingPercent: number | null;
   denominatorWindowId: string | null;
   limitations: string[];
 }
@@ -1484,12 +1601,15 @@ export function dailyStatus(params: {
   const accounts: DailyStatusAccount[] = [];
   for (const [id, settings] of Object.entries(ceiling.accounts)) {
     const account: CanonicalAccount = { id, settings };
-    const telemetry = collectAccountTelemetry(account, params.quota);
+    const telemetry = collectAccountTelemetry(account, params.quota, ceiling.accounts);
     const effectiveMax = settings.maxDailyPercent ?? ceiling.maxDailyPercent;
     let measured = 0;
     let denominator: string | null = null;
+    let cycleRemainingPercent: number | null = null;
+    let refused = false;
     const limitations: string[] = [];
     if (telemetry.refusal) {
+      refused = true;
       limitations.push(`${telemetry.refusal.code}: ${telemetry.refusal.detail}`);
     } else {
       // Measure on a throwaway clone so status never records baselines.
@@ -1502,7 +1622,16 @@ export function dailyStatus(params: {
         ledger: clone,
         effectiveMax,
       });
-      if (measurement.refusal) limitations.push(`${measurement.refusal.code}: ${measurement.refusal.detail}`);
+      cycleRemainingPercent = measurement.cycleRemainingPercent;
+      if (measurement.refusal) {
+        refused = true;
+        limitations.push(`${measurement.refusal.code}: ${measurement.refusal.detail}`);
+        if (measurement.refusal.code === "rolling_window_unsupported") {
+          limitations.push(
+            "set allowRollingOnly: true with rollingFallbackMaxPercent only if you explicitly accept a proxy ceiling",
+          );
+        }
+      }
       measured = measurement.measured;
       denominator = measurement.denominator;
       if (measurement.rollingRemaining !== null) {
@@ -1514,16 +1643,29 @@ export function dailyStatus(params: {
     const activeReserved = holds.reduce((sum, reservation) => sum + reservation.reservedPercent, 0);
     const floor = ledger.days[id]?.[dayKey]?.floor ?? 0;
     const effectiveUsed = Math.max(measured, floor) + activeReserved;
+    const effectiveCap =
+      denominator === "rolling-proxy" && settings.rollingFallbackMaxPercent !== undefined
+        ? Math.min(effectiveMax, settings.rollingFallbackMaxPercent)
+        : effectiveMax;
+    const rawRemaining = Math.max(0, effectiveCap - effectiveUsed);
+    const cappedRemaining =
+      cycleRemainingPercent !== null
+        ? Math.min(rawRemaining, Math.max(0, cycleRemainingPercent))
+        : rawRemaining;
+    const remainingDailyPercent = refused ? 0 : Math.round(cappedRemaining * 100) / 100;
+    const admissible = !refused && remainingDailyPercent > 0;
     accounts.push({
       accountId: id,
       provider: settings.provider,
-      effectiveMaxPercent: effectiveMax,
+      admissible,
+      effectiveMaxPercent: effectiveCap,
       measuredDailyUsed: measured,
       reconciledFloor: floor,
       activeReservations: holds.length,
       activeReservedPercent: activeReserved,
       expiredReservations: holds.filter((r) => r.status === "reconcile_pending" || (r.status === "active" && r.expiresAt <= params.now)).length,
-      remainingDailyPercent: Math.max(0, Math.round((effectiveMax - effectiveUsed) * 100) / 100),
+      remainingDailyPercent,
+      cycleRemainingPercent,
       denominatorWindowId: denominator,
       limitations,
     });

@@ -1,6 +1,7 @@
 import { AxiError } from "axi-sdk-js";
 
-import { loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
+import { checkCandidateIdentities, loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
+import { collectVerifiedLocalModels } from "../local-discovery.js";
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Policy } from "../policy/types.js";
 import type { Family } from "../families.js";
@@ -17,6 +18,7 @@ export type DescriptorRequest = LaneTarget & {
   project?: string;
   excludeFamilies?: Family[];
   allowXhigh?: boolean;
+  allowAdvanced?: boolean;
   usageJson?: string;
   now?: number;
   /** Persist a daily-ceiling reservation for the admitted candidate. */
@@ -61,7 +63,7 @@ export async function evaluateDescriptor(
   accept?: (result: RouterResult) => void,
   deps?: EvaluateDeps,
 ): Promise<DescriptorEvaluation> {
-  const read = loadEffectivePolicy();
+  const read = loadEffectivePolicy(process.env, { deferLocalPrefixCheck: true });
   if (!read.ok) {
     throw new AxiError(read.message, "VALIDATION_ERROR", [
       ...read.issues.map((issue) => `${issue.path}: ${issue.message}`),
@@ -76,6 +78,19 @@ export async function evaluateDescriptor(
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
   });
+  const identityIssues = checkCandidateIdentities(read.policy, {
+    verifiedLocalModels: collectVerifiedLocalModels(quota),
+  });
+  if (identityIssues.length > 0) {
+    throw new AxiError(
+      `policy file failed validation: ${read.path}`,
+      "VALIDATION_ERROR",
+      [
+        ...identityIssues.map((issue) => `${issue.path}: ${issue.message}`),
+        "Run `llm-router-axi policy validate` for the full issue list",
+      ],
+    );
+  }
   const laneCandidates = laneCandidatesFor(policy, request);
   const [privateGatewayRefusals, localGateway, gauges] = await Promise.all([
     preparePrivateGateways(policy, laneCandidates),
@@ -92,6 +107,7 @@ export async function evaluateDescriptor(
       ...(request.project !== undefined ? { project: request.project } : {}),
       ...(request.excludeFamilies ? { excludeFamilies: request.excludeFamilies } : {}),
       ...(request.allowXhigh ? { allowXhigh: true } : {}),
+      ...(request.allowAdvanced ? { allowAdvanced: true } : {}),
       ...(request.reserve ? { reserve: true } : {}),
       ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
       localGateway,

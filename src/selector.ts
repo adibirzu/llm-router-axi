@@ -260,25 +260,66 @@ interface ProviderReadiness {
 }
 
 /**
- * The telemetry row for a provider: the exact row when present, else the most
- * conservative account-scoped row (`provider@account`, as quota-axi reports
- * per-account rows). The fallback only engages when no exact row exists, so
- * existing single-row telemetry is unchanged.
+ * Resolve the telemetry row for a provider across exact (`provider`) and
+ * account-scoped (`provider@account`) rows, preferring fresh non-cacheStale
+ * OpenUsage data over empty/error fallback rows while staying conservative
+ * (worst remaining percentage) across multiple fresh accounts and fail-closed
+ * when every source is stale or errored.
  */
-function providerRow(quota: QuotaRead, providerName: string): QuotaProvider | undefined {
+export function resolveProviderRow(
+  quota: QuotaRead,
+  providerName: string,
+): QuotaProvider | undefined {
   if (!quota.available) return undefined;
-  const exact = quota.data.providers.find((item) => item?.provider === providerName);
-  if (exact) return exact;
   const prefix = `${providerName}@`;
-  const scoped = quota.data.providers.filter((item) => item?.provider?.startsWith(prefix) === true);
-  if (scoped.length === 0) return undefined;
+  const exactRows = quota.data.providers.filter((item) => item?.provider === providerName);
+  const scopedRows = quota.data.providers.filter(
+    (item) => item?.provider?.startsWith(prefix) === true,
+  );
+  const all = [...exactRows, ...scopedRows];
+  if (all.length === 0) return undefined;
+
+  const isFresh = (row: QuotaProvider): boolean =>
+    row.state?.status === "fresh" && row.state?.stale !== true;
+  const hasUsableWindow = (row: QuotaProvider): boolean =>
+    (row.windows ?? []).some((window) => usablePercent(window?.percentRemaining));
+  const isUsable = (row: QuotaProvider): boolean => isFresh(row) && hasUsableWindow(row);
+  const isOpenUsage = (row: QuotaProvider): boolean =>
+    (row as { source?: string }).source === "openusage";
+  const isCacheStale = (row: QuotaProvider): boolean =>
+    (row.state as { cacheStale?: boolean } | undefined)?.cacheStale === true;
+  const hasRateLimit = (row: QuotaProvider): boolean =>
+    !isFresh(row) && RATE_LIMIT_RE.test(`${row.state?.status ?? ""} ${row.state?.error ?? ""}`);
   const minRemaining = (row: QuotaProvider): number => {
     const values = (row.windows ?? [])
       .map((window) => window?.percentRemaining)
-      .filter((value): value is number => typeof value === "number");
+      .filter((value): value is number => usablePercent(value));
     return values.length > 0 ? Math.min(...values) : Number.POSITIVE_INFINITY;
   };
-  return scoped.reduce((worst, row) => (minRemaining(row) < minRemaining(worst) ? row : worst));
+  const pickWorst = (rows: QuotaProvider[]): QuotaProvider =>
+    rows.reduce((worst, row) => (minRemaining(row) < minRemaining(worst) ? row : worst));
+
+  const usable = all.filter(isUsable);
+  if (usable.length > 0) {
+    const freshOpenUsage = usable.filter((row) => isOpenUsage(row) && !isCacheStale(row));
+    if (freshOpenUsage.length > 0) {
+      const exactFreshOpenUsage = freshOpenUsage.filter((row) => row.provider === providerName);
+      return pickWorst(exactFreshOpenUsage.length > 0 ? exactFreshOpenUsage : freshOpenUsage);
+    }
+    const exactUsable = exactRows.filter(isUsable);
+    if (exactUsable.length > 0) return pickWorst(exactUsable);
+    const rateLimited = all.find(hasRateLimit);
+    if (rateLimited) return rateLimited;
+    return pickWorst(usable);
+  }
+
+  const exactFresh = exactRows.find(isFresh);
+  if (exactFresh) return exactFresh;
+  const scopedFresh = scopedRows.find(isFresh);
+  if (scopedFresh) return scopedFresh;
+  const rateLimited = all.find(hasRateLimit);
+  if (rateLimited) return rateLimited;
+  return exactRows[0] ?? scopedRows[0];
 }
 
 function providerReadiness(
@@ -295,7 +336,7 @@ function providerReadiness(
   if (age < -60 || age > settings.telemetryMaxAgeSeconds) {
     return { ok: false, reason: "quota telemetry stale or undated" };
   }
-  const provider = providerRow(quota, providerName);
+  const provider = resolveProviderRow(quota, providerName);
   if (!provider) return { ok: false, reason: "provider telemetry unavailable" };
   if (provider.state?.status !== "fresh" || provider.state?.stale === true) {
     const evidence = `${provider.state?.status ?? ""} ${provider.state?.error ?? ""}`;
@@ -646,6 +687,11 @@ export function selectProfiles(params: {
    */
   unknownQuota?: Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>;
   /**
+   * Optional per-provider base reserve override (percent remaining). Suspect
+   * 429 cooldowns still double the effective reserve from this floor.
+   */
+  providerReservePercent?: Record<string, number>;
+  /**
    * Per-profile local refusal (the local gateway health/model probe), taking
    * precedence over `localRefusal` when it returns a string. The probes are
    * awaited before this engine runs; the closure is a sync lookup.
@@ -750,9 +796,11 @@ export function selectProfiles(params: {
     // cooldown is in force; the first fresh non-429 read after it agrees and
     // clears the flag, so the normal reserve is restored from then on.
     const stored = storedCooldown(state, provider);
-    const reserve = stored?.suspect === true
-      ? settings.reservePercent * 2
-      : settings.reservePercent;
+    const baseReserve =
+      params.providerReservePercent && Object.hasOwn(params.providerReservePercent, provider)
+        ? (params.providerReservePercent[provider] as number)
+        : settings.reservePercent;
+    const reserve = stored?.suspect === true ? baseReserve * 2 : baseReserve;
     if (readiness.ok) {
       for (const key of cooldownKeys(provider)) {
         const item = state.cooldowns[key];

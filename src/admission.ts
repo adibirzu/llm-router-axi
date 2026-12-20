@@ -12,6 +12,7 @@ import {
 } from "./daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway } from "./local-gateway.js";
 import type { LlamaGauges } from "./machine.js";
+import { buildProviderReserveMap, effectiveProviderReserve } from "./provider-guards.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import type { Difficulty, Kind, Policy } from "./policy/types.js";
 import { selectProfiles, type EngineProfile, type QuotaRead } from "./selector.js";
@@ -181,6 +182,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
     ...(request.crossCheck ? { crossCheck: true } : {}),
     ...(request.project !== undefined ? { project: request.project } : {}),
     reserve: request.reserve,
+    reservePercent: effectiveProviderReserve(policy, profile.provider),
     ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
   });
   if (!gate.ok) {
@@ -234,6 +236,7 @@ export async function admitLaunch(request: AdmitRequest, deps?: AdmitDeps): Prom
       state: emptyState(),
       home: "",
       ranks: [0],
+      providerReservePercent: buildProviderReserveMap(policy, [profile.provider]),
       localRefusal,
       localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
     });
@@ -294,6 +297,7 @@ async function nextLane(
         now,
         ...(project !== undefined ? { project } : {}),
         reserve: false,
+        reservePercent: effectiveProviderReserve(policy, resolved.profile.provider),
       }).ok
     ) {
       continue;
@@ -314,6 +318,10 @@ async function nextLane(
     state: emptyState(),
     home: "",
     ranks: profiles.map((_, index) => index),
+    providerReservePercent: buildProviderReserveMap(
+      policy,
+      profiles.map((profile) => profile.provider),
+    ),
     localRefusal: await localSlotRefusal(policy, quota, profiles, gauges),
     localRefusalFor: (candidateProfile) => localGatewayRefusal(localGateway, candidateProfile),
   });

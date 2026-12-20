@@ -12,8 +12,15 @@ import {
   type LedgerReservation,
 } from "./daily-ceiling.js";
 import { candidateFamilies, type Family } from "./families.js";
+import { discoverLaneCandidates } from "./local-discovery.js";
 import { localGatewayRefusal, type LocalGatewayVerdict } from "./local-gateway.js";
 import { countHarnessWorkers, type MachineGauges } from "./machine.js";
+import {
+  buildProviderReserveMap,
+  effectiveProviderReserve,
+  providerDisallowedInFallback,
+  providerGuardRefusal,
+} from "./provider-guards.js";
 import { resolveLaneCandidates } from "./policy/index.js";
 import type {
   ApprovalPolicy,
@@ -146,6 +153,8 @@ type RouteLaneParams = LaneTarget & {
   excludeFamilies?: Family[];
   /** Lift the xhigh loop guard for this route (a benchmark run). */
   allowXhigh?: boolean;
+  /** Explicitly authorize advancedOnly providers at non-default difficulties. */
+  allowAdvanced?: boolean;
   quota: QuotaRead;
   state: EngineState;
   now: number;
@@ -208,12 +217,19 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     !(params.allowXhigh || policy.routing.allowXhighInLoops);
   const effortCap = guardXhigh ? capEffort<Effort>("high", lane.effortCap) : lane.effortCap;
   const effort = projectRule?.effort ?? lane.effort;
-  const candidates = resolveLaneCandidates(policy, {
+  const baseCandidates = resolveLaneCandidates(policy, {
     effort,
     candidates: projectRule?.candidateGroup
       ? [projectRule.candidateGroup]
       : projectRule?.candidates ?? lane.candidates,
   });
+  const discovered = policy.autoDiscovery?.enabled
+    ? discoverLaneCandidates(policy, quota, {
+        ...(params.kind !== undefined ? { kind: params.kind } : {}),
+        ...(params.seat !== undefined ? { seat: params.seat } : {}),
+      })
+    : [];
+  const candidates = mergeDiscoveredCandidates(policy, baseCandidates, discovered);
 
   const fence = projectRule?.excludeHarnesses ?? [];
   const routed: RoutedCandidate[] = [];
@@ -322,6 +338,19 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         `xhigh model is refused in loop seat ${params.seat} (pass --allow-xhigh for a benchmark run)`,
       ));
     } else {
+      // Per-provider conservation guards (advancedOnly / allowedKinds /
+      // allowedDifficulties / allowedSeats) run before holds and pricing so
+      // conserved providers never leak into routine lanes.
+      const guardRefusal = providerGuardRefusal(policy, route.profile.provider, {
+        ...(params.kind !== undefined ? { kind: params.kind } : {}),
+        ...(params.difficulty !== undefined ? { difficulty: params.difficulty } : {}),
+        ...(params.seat !== undefined ? { seat: params.seat } : {}),
+        ...(params.allowAdvanced ? { allowAdvanced: true } : {}),
+      });
+      if (guardRefusal) {
+        refused.push(refusal(route.profile, guardRefusal));
+        continue;
+      }
       // Manual admission holds are date-independent: they refuse regardless of
       // cap rollover or effectiveThrough, matching both declared and resolved
       // provider, canonical account, and pool identities.
@@ -349,7 +378,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
         crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
         ...(params.project !== undefined ? { project: params.project } : {}),
         reserve: false,
-        reservePercent: effectiveReservePercent,
+        reservePercent: effectiveProviderReserve(policy, route.profile.provider, projectRule?.reservePercent),
       });
       if (!gate.ok) {
         refused.push(refusal(route.profile, `${gate.code} (${gate.detail})`));
@@ -381,12 +410,18 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     telemetryMaxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     cooldownSeconds: policy.routing.cooldownSeconds,
   };
+  const providerReservePercent = buildProviderReserveMap(
+    policy,
+    open.map((item) => item.profile.provider),
+    projectRule?.reservePercent,
+  );
   const selectionParams = {
     quota,
     settings: baseSettings,
     now,
     state,
     home,
+    providerReservePercent,
     localRefusal: llamaSlotRefusal(policy.capacity, gauges),
     privateGatewayRefusalFor: (profile: EngineProfile) => {
       if (!profile.privateGateway) return null;
@@ -437,7 +472,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       crossCheck: (params.seat !== undefined && SEAT_TRAITS[params.seat].crossFamily) || excluded.length > 0,
       ...(params.project !== undefined ? { project: params.project } : {}),
       reserve: true,
-      reservePercent: effectiveReservePercent,
+      reservePercent: effectiveProviderReserve(policy, report.selected.provider, projectRule?.reservePercent),
       ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
     });
     if (gate.ok) {
@@ -553,6 +588,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       if (profileIdentity(route.profile) === selectedIdentity) continue;
       const evaluation = byProfile.get(route.profile);
       if (!evaluation?.eligible) continue;
+      if (!params.allowAdvanced && providerDisallowedInFallback(policy, route.profile.provider)) continue;
       decision.fallbacks.push(describe(route));
       if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
     }
@@ -594,4 +630,34 @@ function refusal(profile: EngineProfile, detail: string): CandidateEvaluation {
     detail,
     spendPriority: null,
   };
+}
+
+function mergeDiscoveredCandidates(
+  policy: Policy,
+  base: Candidate[],
+  discovered: Candidate[],
+): Candidate[] {
+  if (discovered.length === 0) return base;
+  const keyOf = (candidate: Candidate): string =>
+    `${candidate.harness}\0${candidate.provider}\0${(candidate.model ?? "").trim().toLowerCase()}`;
+  const seen = new Set(base.map(keyOf));
+  const unique: Candidate[] = [];
+  for (const candidate of discovered) {
+    const key = keyOf(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  if (unique.length === 0) return base;
+  if (policy.autoDiscovery?.position === "append") {
+    return [...base, ...unique];
+  }
+  const primaryGateway = base[0]?.privateGateway;
+  if (
+    primaryGateway !== undefined &&
+    policy.privateGateways?.[primaryGateway]?.noFallback === true
+  ) {
+    return [base[0] as Candidate, ...unique, ...base.slice(1)];
+  }
+  return [...unique, ...base];
 }

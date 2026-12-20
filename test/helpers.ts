@@ -32,6 +32,7 @@ export function useSandbox(prefix: string): Sandbox {
       LLM_ROUTER_STATE_FILE: process.env.LLM_ROUTER_STATE_FILE,
       LLM_ROUTER_USAGE_AXI: process.env.LLM_ROUTER_USAGE_AXI,
       LLM_ROUTER_MACHINE_JSON: process.env.LLM_ROUTER_MACHINE_JSON,
+      LLM_ROUTER_OPENCODE_CONFIG: process.env.LLM_ROUTER_OPENCODE_CONFIG,
     };
     process.exitCode = 0;
     dir = mkdtempSync(join(tmpdir(), `llm-router-axi-${prefix}-`));

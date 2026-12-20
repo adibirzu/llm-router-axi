@@ -2,6 +2,7 @@ import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
+import { collectVerifiedLocalModels, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
 import type { Candidate, Policy } from "./types.js";
 
@@ -18,6 +19,13 @@ export type PolicyValidation =
 const ajv = new Ajv({ allErrors: true, strict: false });
 const validateShape = ajv.compile(POLICY_SCHEMA);
 
+export interface ValidatePolicyOptions {
+  /** Defer non-reserved local-prefix verification until runtime usage discovery is loaded. */
+  deferLocalPrefixCheck?: boolean;
+  /** Pre-collected lowercased local model ids verified by OpenCode config or discovery. */
+  verifiedLocalModels?: ReadonlySet<string>;
+}
+
 /**
  * Validate a parsed policy object. Two layers:
  *
@@ -28,7 +36,10 @@ const validateShape = ajv.compile(POLICY_SCHEMA);
  *    `candidateGroups`, and every candidate's harness, provider, and model
  *    must form an identity that can launch.
  */
-export function validatePolicy(value: unknown): PolicyValidation {
+export function validatePolicy(
+  value: unknown,
+  options: ValidatePolicyOptions = {},
+): PolicyValidation {
   const issues: PolicyIssue[] = [];
 
   if (!validateShape(value)) {
@@ -39,7 +50,7 @@ export function validatePolicy(value: unknown): PolicyValidation {
 
   if (issues.length === 0) {
     issues.push(...checkGroupReferences(value as Policy));
-    issues.push(...checkCandidateIdentities(value as Policy));
+    issues.push(...checkCandidateIdentities(value as Policy, options));
     issues.push(...checkPrivateGateways(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
     issues.push(...checkDailyCeiling(value as Policy));
@@ -183,16 +194,47 @@ function checkGroupReferences(policy: Policy): PolicyIssue[] {
   return issues;
 }
 
+function isDeferrablePrefixRefusal(model: string | undefined): boolean {
+  const segments = (model ?? "").trim().toLowerCase().split("/");
+  const name = segments.pop() ?? "";
+  if (name === "" || segments.length !== 1) return false;
+  return !RESERVED_CLOUD_PREFIXES.has(segments[0] as string);
+}
+
 /**
  * Identities that could never launch: a native harness on another harness's
  * provider, or a metered model on the unmetered local provider. `route` would
  * refuse the same candidate, but only when a lane reached it.
  */
-function checkCandidateIdentities(policy: Policy): PolicyIssue[] {
+export function checkCandidateIdentities(
+  policy: Policy,
+  options: ValidatePolicyOptions = {},
+): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
+  const verifiedLocalModels = options.verifiedLocalModels ?? collectVerifiedLocalModels(undefined);
   const check = (candidate: Candidate, path: string): void => {
-    const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
-    if (refusal) issues.push({ path, message: refusal });
+    if (candidate.localEndpoint !== undefined && candidate.provider !== "local") {
+      issues.push({
+        path: `${path}/localEndpoint`,
+        message: 'localEndpoint is only valid when provider is "local"',
+      });
+    }
+    const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model, {
+      ...(candidate.localEndpoint !== undefined ? { localEndpoint: candidate.localEndpoint } : {}),
+      verifiedLocalModels,
+    });
+    if (refusal) {
+      // When deferring only discovery-backed local prefixes, still fail fast
+      // on reserved prefixes, invalid endpoints, and proprietary cloud families.
+      const deferrable =
+        options.deferLocalPrefixCheck === true &&
+        candidate.provider === "local" &&
+        candidate.localEndpoint === undefined &&
+        /^provider local cannot run a metered model \([^/]+\/ prefix\)$/.test(refusal);
+      if (!deferrable || !isDeferrablePrefixRefusal(candidate.model)) {
+        issues.push({ path, message: refusal });
+      }
+    }
     if (candidate.approvalPolicy === "auto-approve" && candidate.worktreeOnly !== true) {
       issues.push({
         path,

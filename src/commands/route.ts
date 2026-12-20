@@ -57,6 +57,7 @@ inputs:
                                required for critic and grader: pass the author's families
   --allow-xhigh                lift the xhigh loop guard (lead, worker, critic otherwise step xhigh
                                down to high and refuse an xhigh model)
+  --allow-advanced             authorize advancedOnly providers on allowed kinds/seats at non-default difficulties
   --mcp-mode <${MCP_MODE_VALUES.join("|")}>    MCP servers the launch starts; defaults to none on a --seat route
   --mcp-servers <name[,name]>  configured MCP servers to switch off by name in --mcp-mode none;
                                exits 2 when the picked harness cannot honour the names
@@ -133,6 +134,7 @@ export async function routeCommand(args: string[], deps: RouteDeps = {}): Promis
       ...target,
       excludeFamilies: descriptor.excludeFamilies,
       allowXhigh: descriptor.allowXhigh,
+      allowAdvanced: descriptor.allowAdvanced,
       ...(descriptor.project !== undefined ? { project: descriptor.project } : {}),
       ...(usageJson ? { usageJson } : {}),
       ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),

@@ -2,6 +2,7 @@ export type {
   AdmissionHold,
   AdmissionHoldsSettings,
   AfterExpiryOverrides,
+  AutoDiscoverySettings,
   Candidate,
   CapacitySettings,
   DailyAccountSettings,
@@ -20,6 +21,7 @@ export type {
   MemoryPressureMax,
   Policy,
   PoolSettings,
+  ProviderGuardSettings,
   RoutingSettings,
   Seat,
   SeatRouting,
@@ -41,4 +43,10 @@ export {
   type PolicyRead,
   type WritePolicyOptions,
 } from "./store.js";
-export { validatePolicy, type PolicyIssue, type PolicyValidation } from "./validate.js";
+export {
+  checkCandidateIdentities,
+  validatePolicy,
+  type PolicyIssue,
+  type PolicyValidation,
+  type ValidatePolicyOptions,
+} from "./validate.js";

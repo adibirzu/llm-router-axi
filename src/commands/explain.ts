@@ -19,6 +19,7 @@ inputs:
   --exclude-family <vendor[,vendor]>
                            skip candidates in these vendor families; required for critic and grader
   --allow-xhigh            lift the xhigh loop guard (lead, worker, critic)
+  --allow-advanced         authorize advancedOnly providers on allowed kinds/seats at non-default difficulties
   --usage-json <path>      usage telemetry fixture instead of usage-axi
   --now <epoch>            fix the current epoch second (test seam)
   --json                   emit the same table as JSON
@@ -47,6 +48,7 @@ export async function explainCommand(args: string[]): Promise<string> {
     ...target,
     excludeFamilies,
     allowXhigh: descriptor.allowXhigh,
+    allowAdvanced: descriptor.allowAdvanced,
     ...(project !== undefined ? { project } : {}),
     ...(descriptor.usageJson ? { usageJson: descriptor.usageJson } : {}),
     ...(descriptor.now !== undefined ? { now: descriptor.now } : {}),

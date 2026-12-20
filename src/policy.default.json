@@ -32,7 +32,7 @@
       "default": "opencode-go",
       "go": "opencode-go",
       "free": "opencode",
-      "goWindows": ["rolling", "weekly"]
+      "goWindows": ["rolling", "weekly", "monthly"]
     }
   },
   "spendPriority": {
@@ -45,6 +45,15 @@
     "shadow": {
       "enabled": false
     }
+  },
+  "autoDiscovery": {
+    "enabled": false,
+    "position": "prepend",
+    "kinds": ["ship", "scout"],
+    "seats": ["worker", "router"],
+    "includeLocalModels": true,
+    "includeCline": true,
+    "worktreeOnly": true
   },
   "projects": {
     "harness-library": { "candidateGroup": "priority-projects", "preferExpiring": false },

@@ -1,5 +1,6 @@
 import type { Policy } from "./policy/types.js";
 import { identityRefusal, NATIVE_PROVIDER } from "./dispatch-profiles.js";
+import { providerDisallowedInFallback } from "./provider-guards.js";
 
 /**
  * The in-run step-down decision, ported from firstmate's
@@ -112,10 +113,16 @@ export function planStepDown(
   let refusalReason: string | undefined;
   let nextHarness = laneSuccessor(fallbacks.fallbackLanes, harness);
   while (nextHarness !== undefined) {
+    const nextProvider = NATIVE_PROVIDER.get(nextHarness) ?? nextHarness;
+    if (providerDisallowedInFallback(policy, nextProvider)) {
+      refusalReason = `fallback lane ${nextHarness} is reserved for advanced escalation (advancedOnly)`;
+      nextHarness = laneSuccessor(fallbacks.fallbackLanes, nextHarness);
+      continue;
+    }
     const nextModel = chainOf(fallbacks, nextHarness)[0] ?? "";
     const refusal = identityRefusal(
       nextHarness,
-      NATIVE_PROVIDER.get(nextHarness) ?? nextHarness,
+      nextProvider,
       nextModel || undefined,
     );
     if (!refusal) {

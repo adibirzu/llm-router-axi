@@ -61,7 +61,7 @@ function opencodeGoUsage(): unknown {
         windows: [
           { id: "rolling", label: "rolling", kind: "unknown", percentRemaining: 89 },
           { id: "weekly", label: "weekly", kind: "weekly", percentRemaining: 51 },
-          { id: "monthly", label: "monthly", kind: "monthly", percentRemaining: 4 },
+          { id: "monthly", label: "monthly", kind: "monthly", percentRemaining: 64 },
         ],
         quotaSemantics: {
           status: "unknown",
@@ -251,11 +251,75 @@ describe("opencode-go telemetry identity", () => {
     });
   }
 
+  it("blocks routing on the default goWindows scope when monthly is 0%", async () => {
+    writePolicy(cloneDefault());
+    const usageFile = writeJson("usage-monthly-zero.json", {
+      schemaVersion: 5,
+      generatedAt: new Date().toISOString(),
+      providers: [
+        {
+          provider: "opencode-go",
+          label: "OpenCode Go",
+          source: "quota-axi",
+          plan: "OpenCode Go",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "rolling", label: "rolling", kind: "unknown", percentRemaining: 100 },
+            { id: "weekly", label: "weekly", kind: "weekly", percentRemaining: 100 },
+            { id: "monthly", label: "monthly", kind: "monthly", percentRemaining: 0 },
+          ],
+          quotaSemantics: {
+            status: "unknown",
+            description: "no joint binding evidence",
+            effectiveAvailability: [],
+            unresolvedWindowIds: ["rolling", "weekly", "monthly"],
+          },
+        },
+      ],
+    });
+
+    const { output, exitCode } = await run([
+      "route",
+      "--kind",
+      "ship",
+      "--difficulty",
+      "medium",
+      "--usage-json",
+      usageFile,
+    ]);
+    expect(exitCode).toBe(1);
+    expect(output).toContain("NO_ELIGIBLE_CANDIDATE");
+    expect(output).toContain("window monthly headroom 0% is at or below 20% reserve");
+  });
+
   it("fails closed on every live window when the doctrine has no goWindows scope", async () => {
     const policy = cloneDefault();
     delete policy.pools.opencode.goWindows;
     writePolicy(policy);
-    const usageFile = writeJson("usage.json", opencodeGoUsage());
+    const usageFile = writeJson("usage.json", {
+      schemaVersion: 5,
+      generatedAt: new Date().toISOString(),
+      providers: [
+        {
+          provider: "opencode-go",
+          label: "OpenCode Go",
+          source: "quota-axi",
+          plan: "OpenCode Go",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "rolling", label: "rolling", kind: "unknown", percentRemaining: 89 },
+            { id: "weekly", label: "weekly", kind: "weekly", percentRemaining: 51 },
+            { id: "monthly", label: "monthly", kind: "monthly", percentRemaining: 4 },
+          ],
+          quotaSemantics: {
+            status: "unknown",
+            description: "no joint binding evidence",
+            effectiveAvailability: [],
+            unresolvedWindowIds: ["rolling", "weekly", "monthly"],
+          },
+        },
+      ],
+    });
 
     const { output, exitCode } = await run([
       "route",
@@ -463,7 +527,30 @@ describe("select: opencode dispatch-profile provider identity", () => {
 
   it("fails closed provider-wide when the Go profile declares no window", async () => {
     writePolicy(cloneDefault());
-    const usageFile = writeJson("usage.json", opencodeGoUsage());
+    const usageFile = writeJson("usage.json", {
+      schemaVersion: 5,
+      generatedAt: new Date().toISOString(),
+      providers: [
+        {
+          provider: "opencode-go",
+          label: "OpenCode Go",
+          source: "quota-axi",
+          plan: "OpenCode Go",
+          state: { status: "fresh", stale: false },
+          windows: [
+            { id: "rolling", label: "rolling", kind: "unknown", percentRemaining: 89 },
+            { id: "weekly", label: "weekly", kind: "weekly", percentRemaining: 51 },
+            { id: "monthly", label: "monthly", kind: "monthly", percentRemaining: 4 },
+          ],
+          quotaSemantics: {
+            status: "unknown",
+            description: "no joint binding evidence",
+            effectiveAvailability: [],
+            unresolvedWindowIds: ["rolling", "weekly", "monthly"],
+          },
+        },
+      ],
+    });
 
     const { stderr, exitCode } = await runWithStderr([
       "select",

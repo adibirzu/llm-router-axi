@@ -13,6 +13,7 @@ import {
 import { identityRefusal, NATIVE_PROVIDER } from "./dispatch-profiles.js";
 import { modelFamilies } from "./families.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "./local-gateway.js";
+import { effectiveProviderReserve, providerGuardRefusal } from "./provider-guards.js";
 import { loadEffectivePolicy } from "./policy/index.js";
 import { resolveLaneCandidates } from "./policy/resolve.js";
 import type { Candidate, DifficultyLane, Policy } from "./policy/types.js";
@@ -83,6 +84,7 @@ const AGENT_HARNESS: Record<string, string> = {
 /** Harnesses for which `orca orchestration worker-start` supports `--model <id>` pinning. */
 const PINNABLE_HARNESSES = new Set([
   "claude",
+  "cline",
   "codex",
   "copilot",
   "cursor",
@@ -483,6 +485,11 @@ function gateCandidate(
   if ("error" in resolved) return { candidate, error: resolved.error };
   const resolvedHold = candidateHoldRefusal(policy, candidate, resolved.profile);
   if (resolvedHold) return { candidate, hold: resolvedHold };
+  const guardRefusal = providerGuardRefusal(policy, resolved.profile.provider, {
+    kind: "ship",
+    difficulty: "medium",
+  });
+  if (guardRefusal) return { candidate, error: guardRefusal };
   const gw = localGatewayRefusal(localGateway, resolved.profile);
   if (gw) return { candidate, error: gw };
   const gate = gateDailyAdmission({
@@ -494,6 +501,7 @@ function gateCandidate(
     kind: "ship",
     ...(project !== undefined ? { project } : {}),
     reserve,
+    reservePercent: effectiveProviderReserve(policy, resolved.profile.provider),
   });
   return { candidate, gate };
 }
