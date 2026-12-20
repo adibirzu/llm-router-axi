@@ -9,6 +9,7 @@ import { resolveSeatLane } from "../seats.js";
 import { applyAfterExpiry, cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import { mergeGauges } from "../capacity.js";
 import type { MachineGauges } from "../machine.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { prepareLocalGateway } from "../local-gateway.js";
 import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
@@ -92,10 +93,12 @@ export async function evaluateDescriptor(
     );
   }
   const laneCandidates = laneCandidatesFor(policy, request);
-  const [privateGatewayRefusals, localGateway, gauges] = await Promise.all([
+  const gaugesPromise = mergeGauges(quota);
+  const [privateGatewayRefusals, localGateway, gauges, meteredOpencodeRefusalFor] = await Promise.all([
     preparePrivateGateways(policy, laneCandidates),
     prepareLocalGateway(policy),
-    mergeGauges(quota),
+    gaugesPromise,
+    gaugesPromise.then((gauges) => prepareMeteredOpencode(policy, laneCandidates, gauges, request.project)),
   ]);
 
   const result = withStateLock(() => {
@@ -116,6 +119,7 @@ export async function evaluateDescriptor(
       now,
       home: homeDir(),
       privateGatewayRefusals,
+      meteredOpencodeRefusalFor,
     });
     try {
       accept?.(evaluation);

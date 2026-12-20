@@ -6,6 +6,7 @@ import { helpBlock, toon } from "../render.js";
 
 export const EXPLAIN_HELP = `usage: llm-router-axi explain --kind <kind> --difficulty <level> [--surface <surface>] [flags]
        llm-router-axi explain --seat <seat> [--difficulty <level>] [--exclude-family <vendor>] [flags]
+       llm-router-axi explain --project <slug> [flags]         (defaults to ship/medium)
 description: Show why each policy candidate was accepted or rejected.
 inputs:
   --kind <ship|scout|review|architecture|admin>

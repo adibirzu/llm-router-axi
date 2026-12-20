@@ -15,6 +15,12 @@ import type { WorkerGauges } from "./machine.js";
  * only things that hold it back are a cooldown and its own slot pool.
  */
 export const LOCAL_PROVIDER = "local";
+export const CLOUD_PROVIDER = "litellm-cloud";
+export const CUSTOM_OPENCODE_PROVIDER = "opencode-custom";
+
+export function isMeteredOpencodeProvider(provider: string): boolean {
+  return provider === CLOUD_PROVIDER || provider === CUSTOM_OPENCODE_PROVIDER;
+}
 
 export interface EngineProfile {
   harness: string;
@@ -36,6 +42,8 @@ export interface EngineProfile {
    * diagnostic may still name it.
    */
   privateGateway?: string;
+  cloudGateway?: string;
+  customProvider?: string;
 }
 
 export interface EngineSettings {
@@ -223,7 +231,12 @@ function digest(value: string): string {
 /** Stable identity for a concrete route, including its pool declaration. */
 export function profileIdentity(profile: EngineProfile): string {
   const clean = cleanProfile(profile);
-  return JSON.stringify({ ...clean, quotaWindow: profile.quotaWindow ?? null });
+  return JSON.stringify({
+    ...clean,
+    quotaWindow: profile.quotaWindow ?? null,
+    ...(profile.cloudGateway ? { cloudGateway: profile.cloudGateway } : {}),
+    ...(profile.customProvider ? { customProvider: profile.customProvider } : {}),
+  });
 }
 
 function profileKey(profile: EngineProfile): string {
@@ -580,7 +593,7 @@ export function cooldownKeys(provider: string): string[] {
   return COOLDOWN_ALIASES[provider] ?? [provider];
 }
 
-function cooldownActive(state: EngineState, provider: string, now: number): Cooldown | null {
+export function cooldownActive(state: EngineState, provider: string, now: number): Cooldown | null {
   let latest: Cooldown | null = null;
   for (const key of cooldownKeys(provider)) {
     const item = state.cooldowns[key];
@@ -625,7 +638,7 @@ export function isoTime(epochSeconds: number): string {
 }
 
 /** The `429 at <iso>` explain line for a 429-derived cooldown, if any. */
-function cooldownLine(cooldown: Cooldown): string | undefined {
+export function cooldownLine(cooldown: Cooldown): string | undefined {
   return cooldown.at ? `429 at ${cooldown.at}` : undefined;
 }
 
@@ -678,6 +691,8 @@ export function selectProfiles(params: {
    * `undefined` fails closed (`private_gateway_unverified`).
    */
   privateGatewayRefusalFor?: (profile: EngineProfile) => string | null | undefined;
+  /** Metered OpenCode routes require a verified policy binding and worker-count snapshot. */
+  meteredOpencodeRefusalFor?: (profile: EngineProfile) => string | null;
   /**
    * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
    * fresh provider telemetry carries no quota figure at all (no numeric
@@ -772,6 +787,30 @@ export function selectProfiles(params: {
       // private-gateway profile is independent of shared local llama slots.
       if (eligibleLocalProfiles.length > 0) {
         eligibleProviders.push({ provider, profiles: eligibleLocalProfiles, telemetry: { provider } });
+      }
+      continue;
+    }
+    if (isMeteredOpencodeProvider(provider)) {
+      const admitted: EngineProfile[] = [];
+      for (const profile of providerProfiles) {
+        const refusal = params.meteredOpencodeRefusalFor
+          ? params.meteredOpencodeRefusalFor(profile)
+          : "metered_opencode_unverified";
+        const ready = provider === CLOUD_PROVIDER ? "metered cloud gateway ready" : "metered OpenCode custom provider ready";
+        const detail = refusal ?? ready;
+        evaluations.push({
+          profile,
+          provider,
+          windowId: null,
+          eligible: refusal === null,
+          reason: `candidate provider=${provider} ${refusal === null ? "eligible" : "unavailable"}: ${detail}`,
+          detail,
+          spendPriority: null,
+        });
+        if (refusal === null) admitted.push(profile);
+      }
+      if (admitted.length > 0) {
+        eligibleProviders.push({ provider, profiles: admitted, telemetry: { provider } });
       }
       continue;
     }

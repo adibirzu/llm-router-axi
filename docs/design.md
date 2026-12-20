@@ -311,6 +311,66 @@ zero.
 first. A local candidate has none, so a policy that wants local ahead of a
 metered lane sets `preferExpiring` to `false` and relies on declared order.
 
+
+#### Metered LiteLLM gateways
+
+An OpenCode candidate with `provider: "litellm-cloud"` names its pinned model
+and a `cloudGateway` in the policy's `cloudGateways` map. For example, an
+`oci-litellm` entry can use `http://127.0.0.1:4000` and
+`allowedPrefixes: ["oci-grok/"]` for `oci-grok/xai.grok-4.7`. A configured
+non-empty allowlist admits an exact `allowedModels` match or an
+`allowedPrefixes` match. The model belongs to the OpenCode and Grok families.
+
+The base URL must be credential-free HTTP(S) on loopback or a Tailscale
+CGNAT or Tailscale ULA address. The gateway defaults to enabled and probes
+`/health/liveliness` and `/v1/models` under that base URL with a
+`timeoutMs` of 3000 per request. Both paths are configurable. Redirects fail
+closed. If `apiKeyEnv` names a variable, both requests require its non-empty
+value as a bearer token. Health must answer 2xx, and the model list must
+contain the exact model ID or the ID following the OpenCode provider prefix.
+
+Admission requires a measured OpenCode invocation-root count below
+`maxConcurrent` (default 4). This counts active roots at evaluation time.
+Provider cooldowns park this lane on their own record key. OpenCode and
+OpenCode Go quota percentages do not enter this decision. OpenCode's native
+provider configuration supplies the transport for the eventual launch.
+An admitted metered OpenCode launch preserves the operator's
+`OPENCODE_CONFIG`. The isolated private-gateway launcher supplies its own
+configuration.
+
+#### OpenCode Console custom providers
+
+An `opencode-custom` candidate declares an exact model and a `customProvider`
+key in `customProviders`. The model must start with the entry's `prefix`,
+and any non-empty `allowedModels` or `allowedPrefixes` lists narrow the
+selection. For example, declare `venice` with `prefix: "console-venice-ai/"`,
+`allowedModels: ["console-venice-ai/obliteratus-kimi-k3-1-pro"]`, and
+`allowedProjects: ["aetherops", "pentforge"]`. The corresponding candidate
+uses harness `opencode`, provider `opencode-custom`, and
+`customProvider: "venice"`. If the allowlist is present, a missing or
+unlisted project refuses admission. Orca uses its resolved target project.
+
+The router does not accept connection URLs or probe custom providers.
+OpenCode owns their endpoint and credentials. Admission requires an enabled
+entry, a readable OpenCode invocation-root count below `maxConcurrent`
+(default 2), and an inactive `opencode-custom` cooldown. The lane is evaluated
+independently of subscription quota. The Venice console prefix is reserved
+from local admission.
+
+`select` admits a metered OpenCode profile only with an exact model and
+provider pin in the effective policy. A supplied `cloudGateway` or
+`customProvider` must match that pin. The project allowlist, cooldown, and
+worker cap still apply. Use the policy route and launch commands for
+`worktreeOnly` candidates because the compact selector result cannot carry
+that restriction. The `reserve` command applies the same metered admission
+checks and still requires a persisted daily-quota reservation to exit zero.
+
+Model family inference recognizes `gpt-6.3-astra` as Codex and
+`gemini-helium` as Gemini, including when OpenCode supplies the model via a
+custom prefix. A self-hosted `deepseek/DeepSeek-V4.1-Flash-1214` model can use
+the local identity with endpoint evidence. A metered
+`oci-grok/xai.grok-4.7` model uses the LiteLLM identity above.
+
 ### 2.7 Vendor families and the xhigh loop guard
 
 **Families.** A vendor family is whose model does the work. The families and

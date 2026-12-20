@@ -159,6 +159,85 @@ flags do cover: `complete` (claude), `named` (codex with `--mcp-servers`),
 is present, Claude Code refuses to start with `--strict-mcp-config`, so the
 zero-MCP launch fails there instead of running.
 
+
+### Metered LiteLLM for OpenCode
+
+Add these entries to your policy to route an AetherOps worker through LiteLLM.
+
+```json
+{
+  "cloudGateways": {
+    "oci-litellm": {
+      "baseUrl": "http://127.0.0.1:4000",
+      "apiKeyEnv": "LITELLM_API_KEY",
+      "allowedPrefixes": ["oci-grok/"]
+    }
+  },
+  "projects": {
+    "aetherops": {
+      "preferExpiring": false,
+      "candidates": [
+        {
+          "harness": "opencode",
+          "provider": "litellm-cloud",
+          "model": "oci-grok/xai.grok-4.7",
+          "cloudGateway": "oci-litellm"
+        },
+        "workers"
+      ]
+    }
+  }
+}
+```
+
+Configure `oci-grok` in OpenCode to use the same gateway and supply the key
+in the named environment variable. Run
+`llm-router-axi route --project aetherops --flags` for the ship/medium lane.
+The router checks health, model availability, OpenCode worker count, and
+the `litellm-cloud` cooldown. A refused gateway allows the next eligible
+candidate in the chain. LiteLLM bills this usage independently of OpenCode Go.
+
+
+### OpenCode Console connections
+
+For a Venice connection already configured in OpenCode, add the following
+policy entries. The router uses the declared model and project scope.
+OpenCode owns the connection URL and credentials.
+
+```json
+{
+  "customProviders": {
+    "venice": {
+      "prefix": "console-venice-ai/",
+      "allowedModels": ["console-venice-ai/obliteratus-kimi-k3-1-pro"],
+      "allowedProjects": ["aetherops", "pentforge"],
+      "maxConcurrent": 2
+    }
+  },
+  "candidateGroups": {
+    "venice-workers": [
+      {
+        "harness": "opencode",
+        "provider": "opencode-custom",
+        "model": "console-venice-ai/obliteratus-kimi-k3-1-pro",
+        "customProvider": "venice"
+      }
+    ]
+  }
+}
+```
+
+Add `"venice-workers"` to the approved projects' candidate chains before their
+fallbacks. A configured project allowlist requires an approved project slug.
+The router applies the `opencode-custom` cooldown and the OpenCode worker cap
+independently of OpenCode Go subscription quota.
+
+For model pins, use `gpt-6.3-astra` on Codex and `gemini-helium` on
+Antigravity when those models are configured. A self-hosted OpenCode model such
+as `deepseek/DeepSeek-V4.1-Flash-1214` uses `provider: "local"` with verified
+endpoint evidence. `oci-grok/xai.grok-4.7` uses the metered LiteLLM policy above.
+
+
 ## Commands
 
 ```sh

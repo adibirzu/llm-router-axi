@@ -5,10 +5,11 @@ import { AxiError } from "axi-sdk-js";
 import { modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
 import {
   collectVerifiedLocalModels,
+  hasReservedMeteredOpencodePrefix,
   isLocalOrTailscaleUrl,
-  RESERVED_CLOUD_PREFIXES,
+  isMeteredLocalPrefix,
 } from "./local-discovery.js";
-import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
+import { CUSTOM_OPENCODE_PROVIDER, CLOUD_PROVIDER, isMeteredOpencodeProvider, LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
  * A faithful port of `fm-dispatch-select.mjs`'s `parseProfiles`/`cleanProfile`
@@ -48,6 +49,8 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  CLOUD_PROVIDER,
+  CUSTOM_OPENCODE_PROVIDER,
   "cline",
   "mistral",
   LOCAL_PROVIDER,
@@ -68,9 +71,11 @@ export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
  * Whether a harness may be metered on a provider. A native harness takes only
  * its own provider, except opencode: it is metered on whichever OpenCode row
  * is live (the quota-axi `opencode-go` identity or the legacy `opencode`
- * row), and it is also the client that fronts the unmetered local gateway.
+ * row), and also fronts unmetered local gateways and metered connections
+ * declared in policy.
  */
 export function nativeCompatible(harness: string, provider: string): boolean {
+  if (isMeteredOpencodeProvider(provider)) return harness === "opencode";
   const native = NATIVE_PROVIDER.get(harness);
   return (
     !native ||
@@ -127,10 +132,10 @@ function localModelRefusal(
   }
   if (segments.length === 1) {
     const prefix = segments[0] as string;
+    if (isMeteredLocalPrefix(prefix)) {
+      return `provider local cannot run a metered model (${prefix}/ prefix)`;
+    }
     if (!LOCAL_GATEWAY_PREFIXES.includes(prefix)) {
-      if (RESERVED_CLOUD_PREFIXES.has(prefix)) {
-        return `provider local cannot run a metered model (${prefix}/ prefix)`;
-      }
       const backedByExplicitEndpoint =
         options?.localEndpoint !== undefined && isLocalOrTailscaleUrl(options.localEndpoint);
       if (!backedByExplicitEndpoint) {
@@ -159,8 +164,15 @@ export function identityRefusal(
   if (options?.localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
     return 'localEndpoint is only valid when provider is "local"';
   }
+  if (isMeteredOpencodeProvider(provider)) {
+    if (harness !== "opencode") return `provider ${provider} requires the opencode harness`;
+    if (!(model ?? "").trim()) return `provider ${provider} requires a model id`;
+  }
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
+  }
+  if ((provider === "opencode" || provider === "opencode-go") && hasReservedMeteredOpencodePrefix(model)) {
+    return `provider ${provider} requires a metered provider binding for this model`;
   }
   if (provider === "mistral" && harness !== "mistral-vibe") {
     // `mistral` is the metered identity of the mistral-vibe harness only; no
@@ -237,7 +249,7 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       die("each dispatch profile needs a non-empty harness");
     }
     const harness = candidate["harness"] as string;
-    for (const field of ["provider", "model", "effort", "quotaWindow", "localEndpoint"]) {
+    for (const field of ["provider", "model", "effort", "quotaWindow", "localEndpoint", "cloudGateway", "customProvider"]) {
       if (Object.hasOwn(candidate, field)) {
         const fieldValue = candidate[field];
         if (typeof fieldValue !== "string" || !fieldValue) {
@@ -269,6 +281,10 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
     if (!provider || !DISPATCH_PROVIDERS.has(provider)) {
       die(`provider identity is unresolved or unsupported for harness ${harness}`);
     }
+    const cloudGateway = candidate["cloudGateway"] as string | undefined;
+    const customProvider = candidate["customProvider"] as string | undefined;
+    if (cloudGateway && provider !== CLOUD_PROVIDER) die('cloudGateway requires provider "litellm-cloud"');
+    if (customProvider && provider !== CUSTOM_OPENCODE_PROVIDER) die('customProvider requires provider "opencode-custom"');
     const localEndpoint =
       typeof candidate["localEndpoint"] === "string" ? (candidate["localEndpoint"] as string) : undefined;
     if (localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
@@ -289,6 +305,8 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       provider,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(cloudGateway ? { cloudGateway } : {}),
+      ...(customProvider ? { customProvider } : {}),
     };
     const quotaWindow =
       typeof candidate["quotaWindow"] === "string" ? (candidate["quotaWindow"] as string) : null;

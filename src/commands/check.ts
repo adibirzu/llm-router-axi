@@ -11,6 +11,7 @@ import {
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
+import { prepareMeteredOpencode, requiresMeteredOpencodeBinding } from "../metered-opencode.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { buildProviderReserveMap, effectiveProviderReserve } from "../provider-guards.js";
@@ -18,7 +19,7 @@ import { loadEffectivePolicy, resolveLaneCandidates, stateDir } from "../policy/
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { helpBlock, toon } from "../render.js";
-import { selectProfiles, type CandidateEvaluation, type EngineProfile, type QuotaRead } from "../selector.js";
+import { isMeteredOpencodeProvider, selectProfiles, type CandidateEvaluation, type EngineProfile, type QuotaRead } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { candidatePoolName, candidateToProfile, loadUsage } from "../usage.js";
 
@@ -233,6 +234,7 @@ export async function checkCommand(args: string[]): Promise<string> {
   // One machine reading feeds both the capacity verdict and the unknown-quota
   // worker counts, so `check` applies the lane under the same rules as route.
   const gauges = await mergeGauges(quota);
+  const meteredOpencodeRefusalFor = await prepareMeteredOpencode(policy, chain, gauges, project);
   const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   chain.forEach((candidate, index) => {
@@ -256,6 +258,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       providerReservePercent,
       localRefusal,
       privateGatewayRefusalFor,
+      meteredOpencodeRefusalFor,
       localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
@@ -283,6 +286,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           providerReservePercent,
           localRefusal,
           privateGatewayRefusalFor,
+          meteredOpencodeRefusalFor,
           localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
           ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
         })
@@ -384,6 +388,8 @@ function candidateBindingKey(candidate: Candidate): string {
     provider: candidate.provider,
     pool: candidate.pool ?? null,
     privateGateway: candidate.privateGateway ?? null,
+    cloudGateway: candidate.cloudGateway ?? null,
+    customProvider: candidate.customProvider ?? null,
     worktreeOnly: candidate.worktreeOnly === true,
     approvalPolicy: candidate.approvalPolicy ?? null,
     unknownQuota: candidate.unknownQuota
@@ -392,16 +398,22 @@ function candidateBindingKey(candidate: Candidate): string {
   });
 }
 
-function resolveOverrideInChains(chains: Candidate[][], harness: string, model: string): Candidate[] | null {
+function resolveOverrideInChains(
+  chains: Candidate[][],
+  harness: string,
+  model: string,
+  meteredOnly: boolean,
+): Candidate[] | null {
   const exactMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
   const genericMatches: Array<{ candidate: Candidate; chain: Candidate[] }> = [];
 
   for (const chain of chains) {
     for (const candidate of chain) {
       if (candidate.harness !== harness) continue;
+      if (meteredOnly && !isMeteredOpencodeProvider(candidate.provider)) continue;
       if (candidate.model === model) {
         exactMatches.push({ candidate, chain });
-      } else if (candidate.model === undefined) {
+      } else if (!meteredOnly && candidate.model === undefined) {
         genericMatches.push({ candidate, chain });
       }
     }
@@ -443,23 +455,6 @@ function resolveOverrideInChains(chains: Candidate[][], harness: string, model: 
  * seat lanes, and fails closed on ambiguous bindings.
  */
 export function overrideChain(policy: Policy, harness: string, model: string, project?: string): Candidate[] {
-  // When --project names a project with its own declared chain, resolve within
-  // that project chain first if it represents the override.
-  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
-    const projectRule = policy.projects?.[project];
-    const own = projectRule?.candidateGroup
-      ? [projectRule.candidateGroup]
-      : projectRule?.candidates;
-    if (own) {
-      const resolvedProjectChain = resolveLaneCandidates(policy, {
-        effort: projectRule?.effort ?? "medium",
-        candidates: own,
-      });
-      const projectMatch = resolveOverrideInChains([resolvedProjectChain], harness, model);
-      if (projectMatch) return projectMatch;
-    }
-  }
-
   const allChains: Candidate[][] = [];
   for (const group of Object.values(policy.candidateGroups)) {
     allChains.push(group);
@@ -490,7 +485,31 @@ export function overrideChain(policy: Policy, harness: string, model: string, pr
     }
   }
 
-  const match = resolveOverrideInChains(allChains, harness, model);
+  // Keep the declared binding when a generic lane can accept the same model.
+  const meteredOnly = harness === "opencode" && (
+    requiresMeteredOpencodeBinding(policy, model) ||
+    allChains.some((chain) => chain.some((candidate) =>
+      candidate.harness === harness && candidate.model === model && isMeteredOpencodeProvider(candidate.provider),
+    ))
+  );
+  // When --project names a project with its own declared chain, resolve within
+  // that project chain first if it represents the override.
+  if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
+    const projectRule = policy.projects?.[project];
+    const own = projectRule?.candidateGroup
+      ? [projectRule.candidateGroup]
+      : projectRule?.candidates;
+    if (own) {
+      const resolvedProjectChain = resolveLaneCandidates(policy, {
+        effort: projectRule?.effort ?? "medium",
+        candidates: own,
+      });
+      const projectMatch = resolveOverrideInChains([resolvedProjectChain], harness, model, meteredOnly);
+      if (projectMatch) return projectMatch;
+    }
+  }
+
+  const match = resolveOverrideInChains(allChains, harness, model, meteredOnly);
   if (match) return match;
 
   throw new AxiError(

@@ -2,7 +2,9 @@ import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
-import { collectVerifiedLocalModels, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
+import { isCloudGatewayUrl, isCloudProbePath, matchesCustomPrefix, modelAllowed, requiresMeteredOpencodeBinding } from "../metered-opencode.js";
+import { CLOUD_PROVIDER, CUSTOM_OPENCODE_PROVIDER } from "../selector.js";
+import { collectVerifiedLocalModels, isMeteredLocalPrefix } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
 import type { Candidate, Policy } from "./types.js";
 
@@ -52,6 +54,7 @@ export function validatePolicy(
     issues.push(...checkGroupReferences(value as Policy));
     issues.push(...checkCandidateIdentities(value as Policy, options));
     issues.push(...checkPrivateGateways(value as Policy));
+    issues.push(...checkCloudGateways(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
     issues.push(...checkDailyCeiling(value as Policy));
     issues.push(...checkAdmissionHolds(value as Policy));
@@ -198,7 +201,7 @@ function isDeferrablePrefixRefusal(model: string | undefined): boolean {
   const segments = (model ?? "").trim().toLowerCase().split("/");
   const name = segments.pop() ?? "";
   if (name === "" || segments.length !== 1) return false;
-  return !RESERVED_CLOUD_PREFIXES.has(segments[0] as string);
+  return !isMeteredLocalPrefix(segments[0] as string);
 }
 
 /**
@@ -213,6 +216,7 @@ export function checkCandidateIdentities(
   const issues: PolicyIssue[] = [];
   const verifiedLocalModels = options.verifiedLocalModels ?? collectVerifiedLocalModels(undefined);
   const check = (candidate: Candidate, path: string): void => {
+    issues.push(...checkMeteredOpencodeBindings(policy, candidate, path));
     if (candidate.localEndpoint !== undefined && candidate.provider !== "local") {
       issues.push({
         path: `${path}/localEndpoint`,
@@ -256,6 +260,72 @@ export function checkCandidateIdentities(
   forEachChainEntry(policy, (entry, path) => {
     if (typeof entry !== "string") check(entry, path);
   });
+  return issues;
+}
+
+function checkCloudGateways(policy: Policy): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  for (const [name, gateway] of Object.entries(policy.cloudGateways ?? {})) {
+    const path = `/cloudGateways/${name}`;
+    if (!isCloudGatewayUrl(gateway.baseUrl)) {
+      issues.push({
+        path: `${path}/baseUrl`,
+        message: "must be an http(s) loopback or Tailscale URL without credentials, query, or fragment",
+      });
+    }
+    for (const field of ["healthPath", "modelsPath"] as const) {
+      const probePath = gateway[field];
+      if (probePath !== undefined && !isCloudProbePath(probePath)) {
+        issues.push({ path: `${path}/${field}`, message: "must be a gateway path beginning with a single slash" });
+      }
+    }
+  }
+
+  return issues;
+}
+
+function checkMeteredOpencodeBindings(policy: Policy, candidate: Candidate, path: string): PolicyIssue[] {
+  const { cloudGateway, customProvider, model, provider } = candidate;
+  const issues: PolicyIssue[] = [];
+  if (
+    (provider === "opencode" || provider === "opencode-go") &&
+    model && requiresMeteredOpencodeBinding(policy, model)
+  ) {
+    issues.push({ path: `${path}/model`, message: "model requires a metered OpenCode provider binding" });
+  }
+  if (provider === CLOUD_PROVIDER) {
+    if (!cloudGateway?.trim()) {
+      issues.push({ path: `${path}/cloudGateway`, message: "provider litellm-cloud requires a cloudGateway" });
+    } else {
+      const gateways = policy.cloudGateways;
+      const gateway = gateways && Object.hasOwn(gateways, cloudGateway) ? gateways[cloudGateway] : undefined;
+      if (!gateway) {
+        issues.push({ path: `${path}/cloudGateway`, message: "references an unknown cloud gateway in cloudGateways" });
+      } else if (model?.trim() && !modelAllowed(gateway, model)) {
+        issues.push({ path: `${path}/model`, message: "model is not allowed by the cloud gateway" });
+      }
+    }
+  } else if (cloudGateway !== undefined) {
+    issues.push({ path: `${path}/cloudGateway`, message: 'cloudGateway requires provider "litellm-cloud"' });
+  }
+
+  if (provider === CUSTOM_OPENCODE_PROVIDER) {
+    if (!customProvider?.trim()) {
+      issues.push({ path: `${path}/customProvider`, message: "provider opencode-custom requires a customProvider" });
+    } else {
+      const providers = policy.customProviders;
+      const config = providers && Object.hasOwn(providers, customProvider) ? providers[customProvider] : undefined;
+      if (!config) {
+        issues.push({ path: `${path}/customProvider`, message: "references an unknown custom provider in customProviders" });
+      } else if (model?.trim() && !matchesCustomPrefix(config, model)) {
+        issues.push({ path: `${path}/model`, message: "model must use the custom provider prefix followed by a model ID" });
+      } else if (model?.trim() && !modelAllowed(config, model)) {
+        issues.push({ path: `${path}/model`, message: "model is not allowed by the custom provider" });
+      }
+    }
+  } else if (customProvider !== undefined) {
+    issues.push({ path: `${path}/customProvider`, message: 'customProvider requires provider "opencode-custom"' });
+  }
   return issues;
 }
 

@@ -7,7 +7,7 @@ import type { Candidate, Policy } from "./policy/types.js";
 import { identityRefusal } from "./dispatch-profiles.js";
 import { collectVerifiedLocalModels } from "./local-discovery.js";
 import {
-  LOCAL_PROVIDER,
+  isMeteredOpencodeProvider, LOCAL_PROVIDER,
   resolveProviderRow,
   type EngineProfile,
   type QuotaProvider,
@@ -144,8 +144,8 @@ function resolvePool(
   providerName: string,
   quota: QuotaRead,
 ): PoolDeclaration {
-  // The local provider is unmetered: there is no pool to price it on.
-  if (providerName === LOCAL_PROVIDER) return {};
+  // Gateway-backed admission has no subscription quota pool.
+  if (providerName === LOCAL_PROVIDER || isMeteredOpencodeProvider(providerName)) return {};
   const provider = usageProvider(quota, providerName);
   const declared = candidate.pool ?? opencodeDefaultPool(policy, candidate, provider);
 
@@ -323,6 +323,8 @@ export function candidateToProfile(
     ...(pool.poolWindows ? { poolWindows: pool.poolWindows } : {}),
     ...(pool.poolLabel ? { poolLabel: pool.poolLabel } : {}),
     ...(candidate.privateGateway ? { privateGateway: candidate.privateGateway } : {}),
+    ...(candidate.cloudGateway ? { cloudGateway: candidate.cloudGateway } : {}),
+    ...(candidate.customProvider ? { customProvider: candidate.customProvider } : {}),
   };
   return { profile };
 }
@@ -398,6 +400,7 @@ export function candidatePoolName(
   policy: Policy,
   candidate: Candidate,
 ): string | undefined {
+  if (isMeteredOpencodeProvider(candidate.provider)) return undefined;
   if (candidate.pool) return candidate.pool;
   if (candidate.harness !== "opencode" || candidate.provider === LOCAL_PROVIDER) return undefined;
   const model = candidate.model ?? "";

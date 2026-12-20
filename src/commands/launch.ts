@@ -7,6 +7,7 @@ import { AxiError } from "axi-sdk-js";
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { evaluateGauges, llamaSlotRefusal, mergeGauges } from "../capacity.js";
 import { applyAfterExpiry, cancelReservationSafely } from "../daily-ceiling.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { buildProviderReserveMap } from "../provider-guards.js";
@@ -14,7 +15,7 @@ import { loadEffectivePolicy } from "../policy/index.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { launchPrivateGateway, PrivateGatewayLaunchError } from "../private-gateway-launcher.js";
 import { toon } from "../render.js";
-import { selectProfiles, type EngineProfile } from "../selector.js";
+import { isMeteredOpencodeProvider, selectProfiles, type EngineProfile } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 import { candidateToProfile, loadUsage } from "../usage.js";
 import { evaluateExplicitAdmissionGates, overrideChain } from "./check.js";
@@ -157,12 +158,12 @@ function toProfile(policy: Policy, candidate: Candidate, quota: ReturnType<typeo
 }
 
 /** Copy process.env minus anything that must not leak into the child. */
-function cleanEnv(policy: Policy): Record<string, string> {
+function cleanEnv(policy: Policy, preserveOpencodeConfig: boolean): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
   }
-  delete env.OPENCODE_CONFIG;
+  if (!preserveOpencodeConfig) delete env.OPENCODE_CONFIG;
   for (const gateway of Object.values(policy.privateGateways ?? {})) {
     if (gateway.baseUrlVar) delete env[gateway.baseUrlVar];
     if (gateway.apiKeyVar) delete env[gateway.apiKeyVar];
@@ -508,6 +509,7 @@ export async function launchCommand(args: string[]): Promise<string> {
   };
   const profile = toProfile(policy, requested, quota);
   const gauges = await mergeGauges(quota);
+  const meteredOpencodeRefusalFor = await prepareMeteredOpencode(policy, [requested], gauges, project);
   const localRefusal = isPrivateGateway ? null : llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   if (requested.unknownQuota?.allow === true) {
@@ -534,6 +536,7 @@ export async function launchCommand(args: string[]): Promise<string> {
         isPrivateGateway && item.privateGateway === requested.privateGateway
           ? null
           : "private_gateway_unverified",
+      meteredOpencodeRefusalFor,
       localRefusalFor: (item) => localGatewayRefusal(localGateway, item),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
@@ -657,7 +660,8 @@ export async function launchCommand(args: string[]): Promise<string> {
   }
 
   const bin = process.env.LLM_ROUTER_HARNESS_BIN || requested.harness;
-  const env = cleanEnv(policy);
+  // Only an admitted metered OpenCode lane reaches this spawn with its operator config.
+  const env = cleanEnv(policy, profile.harness === "opencode" && isMeteredOpencodeProvider(profile.provider));
   const child = spawn(bin, boundChildArgs, {
     cwd: effectiveCwd,
     env,

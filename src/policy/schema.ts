@@ -333,6 +333,24 @@ export const POLICY_SCHEMA = {
         "Optional Jev settings. Absent means every Jev hook is disabled.",
     },
     kinds: { $ref: "#/definitions/kinds" },
+    customProviders: {
+      type: "object",
+      propertyNames: {
+        minLength: 1,
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
+      additionalProperties: { $ref: "#/definitions/customProviderConfig" },
+      description: "OpenCode Console connections, keyed by the candidate's customProvider name.",
+    },
+    cloudGateways: {
+      type: "object",
+      propertyNames: {
+        minLength: 1,
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
+      additionalProperties: { $ref: "#/definitions/cloudGatewayConfig" },
+      description: "Metered LiteLLM gateways, keyed by the candidate's cloudGateway name.",
+    },
     privateGateways: {
       type: "object",
       additionalProperties: { $ref: "#/definitions/privateGatewayConfig" },
@@ -563,6 +581,16 @@ export const POLICY_SCHEMA = {
         needs: {
           type: "array",
           items: { type: "string", minLength: 1 },
+        },
+        customProvider: {
+          type: "string",
+          minLength: 1,
+          description: "Name of the customProviders entry for an opencode-custom candidate.",
+        },
+        cloudGateway: {
+          type: "string",
+          minLength: 1,
+          description: "Name of the cloudGateways entry for a litellm-cloud candidate.",
         },
         privateGateway: {
           type: "string",
@@ -796,6 +824,35 @@ export const POLICY_SCHEMA = {
         review: { $ref: "#/definitions/kindLanes" },
         architecture: { $ref: "#/definitions/kindLanes" },
         admin: { $ref: "#/definitions/kindLanes" },
+      },
+    },
+    customProviderConfig: {
+      type: "object",
+      required: ["prefix"],
+      additionalProperties: false,
+      properties: {
+        prefix: { type: "string", minLength: 1, pattern: "\\S" },
+        allowedModels: { type: "array", items: { type: "string", minLength: 1 } },
+        allowedPrefixes: { type: "array", items: { type: "string", minLength: 1 } },
+        allowedProjects: { type: "array", items: { type: "string", minLength: 1 } },
+        maxConcurrent: { type: "integer", minimum: 1, default: 2 },
+        enabled: { type: "boolean", default: true },
+      },
+    },
+    cloudGatewayConfig: {
+      type: "object",
+      required: ["baseUrl"],
+      additionalProperties: false,
+      properties: {
+        baseUrl: { type: "string", minLength: 1 },
+        healthPath: { type: "string", minLength: 1, default: "/health/liveliness" },
+        modelsPath: { type: "string", minLength: 1, default: "/v1/models" },
+        apiKeyEnv: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" },
+        allowedPrefixes: { type: "array", items: { type: "string", minLength: 1 } },
+        allowedModels: { type: "array", items: { type: "string", minLength: 1 } },
+        maxConcurrent: { type: "integer", minimum: 1, default: 4 },
+        timeoutMs: { type: "integer", minimum: 1, default: 3000 },
+        enabled: { type: "boolean", default: true },
       },
     },
     privateGatewayConfig: {

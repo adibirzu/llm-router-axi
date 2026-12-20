@@ -12,6 +12,14 @@ const DISCOVERABLE_LOCAL_HARNESSES = new Set<Harness>(["opencode", "cline", "loc
 const DEFAULT_DISCOVERY_KINDS: readonly Kind[] = ["ship", "scout"];
 const DEFAULT_DISCOVERY_SEATS: readonly Seat[] = ["worker", "router"];
 
+const METERED_OPENCODE_PREFIXES = new Set(["console-venice-ai", "oci-grok"]);
+
+export function hasReservedMeteredOpencodePrefix(model: string | undefined): boolean {
+  if (!model) return false;
+  const slash = model.indexOf("/");
+  return slash > 0 && METERED_OPENCODE_PREFIXES.has(model.slice(0, slash).trim().toLowerCase());
+}
+
 /**
  * Provider prefixes that always denote hosted/metered cloud routes or
  * OpenCode-managed pools. Never admitted on `provider: "local"`, even if a
@@ -20,6 +28,7 @@ const DEFAULT_DISCOVERY_SEATS: readonly Seat[] = ["worker", "router"];
 export const RESERVED_CLOUD_PREFIXES: ReadonlySet<string> = new Set([
   "opencode-go",
   "opencode",
+  ...METERED_OPENCODE_PREFIXES,
   "anthropic",
   "openai",
   "google",
@@ -30,6 +39,11 @@ export const RESERVED_CLOUD_PREFIXES: ReadonlySet<string> = new Set([
   "agy",
   "openrouter",
 ]);
+
+export function isMeteredLocalPrefix(prefix: string): boolean {
+  return RESERVED_CLOUD_PREFIXES.has(prefix) ||
+    modelFamilies(prefix).some((family) => !SELF_HOSTABLE_FAMILIES.has(family));
+}
 
 export interface DiscoveredLocalModel {
   id: string;
@@ -217,7 +231,7 @@ function isAdmissibleLocalModelId(modelId: string): boolean {
   const segments = trimmed.toLowerCase().split("/");
   const name = segments.pop() ?? "";
   if (name === "" || segments.length > 1) return false;
-  if (segments.length === 1 && RESERVED_CLOUD_PREFIXES.has(segments[0] as string)) return false;
+  if (segments.length === 1 && isMeteredLocalPrefix(segments[0] as string)) return false;
   return !modelFamilies(name).some((family) => !SELF_HOSTABLE_FAMILIES.has(family));
 }
 
@@ -272,7 +286,7 @@ export function loadLocalOpencodeModels(
     if (!isPlainRecord(section)) return;
     for (const [providerId, rawProvider] of Object.entries(section)) {
       const prefix = providerId.trim().toLowerCase();
-      if (!prefix || RESERVED_CLOUD_PREFIXES.has(prefix) || !isPlainRecord(rawProvider)) continue;
+      if (!prefix || isMeteredLocalPrefix(prefix) || !isPlainRecord(rawProvider)) continue;
       const baseUrl = extractBaseUrl(rawProvider, preferSettings);
       if (!baseUrl) continue;
       const endpoint = sanitizeOrigin(baseUrl);

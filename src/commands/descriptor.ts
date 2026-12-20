@@ -112,7 +112,7 @@ export interface Descriptor {
 
 /**
  * Validate the descriptor flags. A seat route needs only `--seat`; a kind
- * route needs both `--kind` and `--difficulty`.
+ * route needs both `--kind` and `--difficulty`. A project alone uses ship/medium.
  */
 export function parseDescriptor(
   command: "route" | "explain",
@@ -128,11 +128,14 @@ export function parseDescriptor(
   const seat = requireEnum(values.get("--seat"), "--seat", SEAT_VALUES);
   const now = requireInteger(values.get("--now"), "--now");
 
+  const project = values.get("--project");
   let target: LaneTarget;
   if (seat !== undefined) {
     target = { seat, ...(difficulty ? { difficulty } : {}), ...(kind ? { kind } : {}) };
   } else if (kind !== undefined && difficulty !== undefined) {
     target = { kind, difficulty };
+  } else if (project && kind === undefined && difficulty === undefined) {
+    target = { kind: "ship", difficulty: "medium" };
   } else {
     const missing = [
       kind === undefined ? "--kind" : undefined,
@@ -148,7 +151,6 @@ export function parseDescriptor(
     );
   }
 
-  const project = values.get("--project");
   const usageJson = values.get("--usage-json");
   return {
     target,

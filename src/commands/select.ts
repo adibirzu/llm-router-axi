@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { AxiError } from "axi-sdk-js";
 
-import { localSlotRefusal } from "../capacity.js";
+import { localSlotRefusal, mergeGauges } from "../capacity.js";
 import {
   admissionHoldRefusal,
   applyAfterExpiry,
@@ -11,10 +11,14 @@ import {
   gateDailyAdmission,
 } from "../daily-ceiling.js";
 import { cleanDispatchProfile, parseDispatchProfiles } from "../dispatch-profiles.js";
+import { prepareMeteredOpencode, requiresMeteredOpencodeBinding } from "../metered-opencode.js";
+import { allPolicyCandidates } from "../policy/resolve.js";
+import type { Candidate, Policy } from "../policy/types.js";
+import { overrideChain } from "./check.js";
 import { prepareLocalGateway, localGatewayRefusal } from "../local-gateway.js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import { loadUsage } from "../usage.js";
-import { selectProfiles } from "../selector.js";
+import { isMeteredOpencodeProvider, selectProfiles, type EngineProfile } from "../selector.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
 
 /**
@@ -46,7 +50,7 @@ description: Choose one concrete profile from the fork's rule/profile-array inpu
 inputs:
   <json>                       a profile, {use:[...]}, or a profile array (default stdin)
   --quota-json <file>          read quota telemetry from a fixture instead of usage-axi
-  --project <slug>             drop profiles fenced out of the project (excludeHarnesses)
+  --project <slug>             apply project fences and metered binding scope
   --now <epoch>                fix the current epoch second (test seam)
   --reserve-percent <n>        override the policy routing.reservePercent
   --telemetry-max-age-seconds <n>  override the policy telemetry max age
@@ -168,6 +172,27 @@ function inputText(parsed: SelectArgs): string {
   return readFileSync(0, "utf8");
 }
 
+function meteredPolicyBinding(
+  policy: Policy,
+  profile: EngineProfile,
+  project: string | undefined,
+): Candidate | undefined {
+  if (!profile.model) return undefined;
+  try {
+    const [candidate] = overrideChain(policy, profile.harness, profile.model, project);
+    if (
+      candidate?.provider === profile.provider &&
+      !candidate.worktreeOnly &&
+      (!profile.cloudGateway || profile.cloudGateway === candidate.cloudGateway) &&
+      (!profile.customProvider || profile.customProvider === candidate.customProvider)
+    ) return candidate;
+    return undefined;
+  } catch (error) {
+    if (error instanceof AxiError) return undefined;
+    throw error;
+  }
+}
+
 export async function selectCommand(args: string[]): Promise<string> {
   if (args.includes("--help") || args.includes("-h")) {
     return SELECT_HELP;
@@ -203,12 +228,38 @@ export async function selectCommand(args: string[]): Promise<string> {
         ? policy.projects?.[parsed.project]?.excludeHarnesses ?? []
         : [])
     : [];
-  const open: typeof candidates = [];
+  const meteredModels = new Set(
+    candidates.some(({ profile }) => profile.harness === "opencode" && profile.model)
+      ? allPolicyCandidates(policy)
+        .filter((candidate) => isMeteredOpencodeProvider(candidate.provider))
+        .map((candidate) => candidate.model)
+      : [],
+  );
+  const meteredBindings: Candidate[] = [];
+  const profiles: EngineProfile[] = [];
   for (const candidate of candidates) {
     const profile = candidate.profile;
     if ((fence as string[]).includes(profile.harness)) {
       process.stderr.write(
         `llm-router-axi select: candidate harness=${profile.harness} unavailable: harness ${profile.harness} is excluded for project ${parsed.project}\n`,
+      );
+      continue;
+    }
+    let binding: Candidate | undefined;
+    if (isMeteredOpencodeProvider(profile.provider)) {
+      binding = meteredPolicyBinding(policy, profile, parsed.project);
+      if (!binding) {
+        process.stderr.write(
+          `llm-router-axi select: candidate provider=${profile.provider} unavailable: metered_opencode_unverified` +
+          " (select requires a policy-pinned binding and cannot enforce worktreeOnly)\n",
+        );
+        continue;
+      }
+    } else if (profile.harness === "opencode" && profile.model && (
+      meteredModels.has(profile.model) || requiresMeteredOpencodeBinding(policy, profile.model)
+    )) {
+      process.stderr.write(
+        `llm-router-axi select: candidate provider=${profile.provider} unavailable: model requires a metered OpenCode binding\n`,
       );
       continue;
     }
@@ -242,17 +293,26 @@ export async function selectCommand(args: string[]): Promise<string> {
       );
       continue;
     }
-    open.push(candidate);
+    if (binding) meteredBindings.push(binding);
+    profiles.push({
+      ...profile,
+      ...(binding?.cloudGateway ? { cloudGateway: binding.cloudGateway } : {}),
+      ...(binding?.customProvider ? { customProvider: binding.customProvider } : {}),
+    });
   }
 
-  const profiles = open.map((candidate) => candidate.profile);
-  const localRefusal = await localSlotRefusal(policy, quota, profiles);
+  const gauges = meteredBindings.length > 0 ? await mergeGauges(quota) : undefined;
+  const meteredOpencodeRefusalFor = gauges
+    ? await prepareMeteredOpencode(policy, meteredBindings, gauges, parsed.project)
+    : undefined;
+  const localRefusal = await localSlotRefusal(policy, quota, profiles, gauges);
   const report = withStateLock(() => {
     const state = loadState();
     const result = selectProfiles({
       profiles,
       localRefusal,
       localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
+      ...(meteredOpencodeRefusalFor ? { meteredOpencodeRefusalFor } : {}),
       quota,
       settings,
       now,
