@@ -1,4 +1,4 @@
-import { isLocalOrTailscaleUrl } from "./local-discovery.js";
+import { hasReservedMeteredOpencodePrefix, isLocalOrTailscaleUrl } from "./local-discovery.js";
 import { fetchGatewayHealth, fetchGatewayModels } from "./local-gateway.js";
 import { countHarnessWorkers, type MachineGauges } from "./machine.js";
 import type { Candidate, CloudGatewayConfig, CustomProviderConfig, Policy } from "./policy/types.js";
@@ -11,13 +11,40 @@ const DEFAULT_TIMEOUT_MS = 3000;
 export type MeteredOpencodeRefusalFor = (profile: EngineProfile) => string | null;
 type ModelRefusal = (model: string) => string | null;
 
+function hasAsciiControl(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
 export function isCloudGatewayUrl(url: string): boolean {
-  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(url)?.[1];
-  return authority !== undefined && !authority.includes("@") && isLocalOrTailscaleUrl(url);
+  if (url.includes("\\") || hasAsciiControl(url) || !isLocalOrTailscaleUrl(url)) return false;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(url)?.[1];
+  if (!authority || authority.includes("@")) return false;
+  const hostname = /^(\[[^\]]+\]|[^:]+)(?::\d*)?$/.exec(authority)?.[1];
+  return hostname?.toLowerCase() === new URL(url).hostname.toLowerCase();
 }
 
 export function isCloudProbePath(path: string): boolean {
-  return path.startsWith("/") && !path.startsWith("//") && !/[\\?#\s]/.test(path);
+  if (!path.startsWith("/") || /[@\\?#\s]/.test(path) || hasAsciiControl(path)) return false;
+  try {
+    return path.slice(1).split("/").every((segment) => {
+      const decoded = decodeURIComponent(segment);
+      return decoded !== "" && decoded !== "." && decoded !== ".." &&
+        !/[/@\\?#\s]/.test(decoded) && !hasAsciiControl(decoded);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function requiresMeteredOpencodeBinding(policy: Policy, model: string): boolean {
+  return hasReservedMeteredOpencodePrefix(model) ||
+    Object.values(policy.customProviders ?? {}).some((config) => model.startsWith(config.prefix)) ||
+    Object.values(policy.cloudGateways ?? {}).some((config) =>
+      config.allowedModels?.includes(model) || config.allowedPrefixes?.some((prefix) => model.startsWith(prefix)),
+    );
 }
 
 export function modelAllowed(
@@ -82,7 +109,16 @@ async function probeCloudGateway(
   if (!isCloudGatewayUrl(baseUrl) || !isCloudProbePath(healthPath) || !isCloudProbePath(modelsPath)) {
     return () => "cloud_gateway_unavailable: invalid gateway URL or probe path";
   }
-  const key = config.apiKeyEnv ? env[config.apiKeyEnv] : undefined;
+  const base = new URL(baseUrl);
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const healthUrl = new URL(`${base.origin}${basePath}${healthPath}`);
+  const modelsUrl = new URL(`${base.origin}${basePath}${modelsPath}`);
+  if (![healthUrl, modelsUrl].every((url) => url.pathname.startsWith(`${basePath}/`))) {
+    return () => "cloud_gateway_unavailable: probe URL is outside the configured gateway path";
+  }
+
+  const rawKey = config.apiKeyEnv && Object.hasOwn(env, config.apiKeyEnv) ? env[config.apiKeyEnv] : undefined;
+  const key = typeof rawKey === "string" ? rawKey : undefined;
   if (config.apiKeyEnv && !key?.trim()) {
     return () => "cloud_gateway_unavailable: configured API key environment variable is missing or empty";
   }
@@ -90,18 +126,17 @@ async function probeCloudGateway(
   if (capacity) return () => `cloud_gateway_unavailable: ${capacity}`;
 
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const base = new URL(baseUrl).href.replace(/\/+$/, "");
   const probe = {
     validateUrl: isCloudGatewayUrl,
     ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}),
   };
-  const health = await fetchGatewayHealth(`${base}${healthPath}`, timeoutMs, {
+  const health = await fetchGatewayHealth(healthUrl.href, timeoutMs, {
     ...probe,
     unavailable: "cloud_gateway_unavailable: health probe",
   });
   if (health) return () => health;
 
-  const models = await fetchGatewayModels(`${base}${modelsPath}`, timeoutMs, {
+  const models = await fetchGatewayModels(modelsUrl.href, timeoutMs, {
     ...probe,
     unavailable: "cloud_model_unavailable: models probe",
   });

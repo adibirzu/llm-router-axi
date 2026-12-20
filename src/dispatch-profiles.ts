@@ -5,8 +5,9 @@ import { AxiError } from "axi-sdk-js";
 import { modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
 import {
   collectVerifiedLocalModels,
+  hasReservedMeteredOpencodePrefix,
   isLocalOrTailscaleUrl,
-  RESERVED_CLOUD_PREFIXES,
+  isMeteredLocalPrefix,
 } from "./local-discovery.js";
 import { CUSTOM_OPENCODE_PROVIDER, CLOUD_PROVIDER, isMeteredOpencodeProvider, LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
@@ -131,10 +132,10 @@ function localModelRefusal(
   }
   if (segments.length === 1) {
     const prefix = segments[0] as string;
+    if (isMeteredLocalPrefix(prefix)) {
+      return `provider local cannot run a metered model (${prefix}/ prefix)`;
+    }
     if (!LOCAL_GATEWAY_PREFIXES.includes(prefix)) {
-      if (RESERVED_CLOUD_PREFIXES.has(prefix)) {
-        return `provider local cannot run a metered model (${prefix}/ prefix)`;
-      }
       const backedByExplicitEndpoint =
         options?.localEndpoint !== undefined && isLocalOrTailscaleUrl(options.localEndpoint);
       if (!backedByExplicitEndpoint) {
@@ -169,6 +170,9 @@ export function identityRefusal(
   }
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
+  }
+  if ((provider === "opencode" || provider === "opencode-go") && hasReservedMeteredOpencodePrefix(model)) {
+    return `provider ${provider} requires a metered provider binding for this model`;
   }
   if (provider === "mistral" && harness !== "mistral-vibe") {
     // `mistral` is the metered identity of the mistral-vibe harness only; no

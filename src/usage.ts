@@ -400,6 +400,7 @@ export function candidatePoolName(
   policy: Policy,
   candidate: Candidate,
 ): string | undefined {
+  if (isMeteredOpencodeProvider(candidate.provider)) return undefined;
   if (candidate.pool) return candidate.pool;
   if (candidate.harness !== "opencode" || candidate.provider === LOCAL_PROVIDER) return undefined;
   const model = candidate.model ?? "";

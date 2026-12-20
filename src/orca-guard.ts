@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 import { evaluateGauges, mergeGauges } from "./capacity.js";
-import { prepareMeteredOpencode, type MeteredOpencodeRefusalFor } from "./metered-opencode.js";
+import { prepareMeteredOpencode, requiresMeteredOpencodeBinding, type MeteredOpencodeRefusalFor } from "./metered-opencode.js";
 import {
   applyAfterExpiry,
   cancelReservationSafely,
@@ -208,6 +208,9 @@ function cleanPathSlug(raw: string): string {
 }
 
 function hasProjectRestrictions(policy: Policy, harness: string): boolean {
+  if (harness === "opencode" && Object.values(policy.customProviders ?? {}).some(
+    (config) => config.allowedProjects !== undefined,
+  )) return true;
   for (const rule of Object.values(policy.projects ?? {})) {
     if ((rule?.excludeHarnesses as string[] | undefined)?.includes(harness)) {
       return true;
@@ -411,7 +414,10 @@ function resolveGuardCandidate(
       (candidate) => candidate.harness === harness && candidate.model === model,
     );
     const metered = matches.find((candidate) => isMeteredOpencodeProvider(candidate.provider));
-    const exact = metered ?? matches[0];
+    if (harness === "opencode" && (metered || requiresMeteredOpencodeBinding(policy, model))) {
+      return metered === undefined ? {} : { candidate: metered };
+    }
+    const exact = matches[0];
     if (exact) return { candidate: exact };
 
     // 2) Unpinned (`model === undefined`) candidate declared in the effective
@@ -451,6 +457,10 @@ function resolveGuardCandidate(
   const allPinned = matches.every((candidate) => typeof candidate.model === "string" && candidate.model.length > 0);
   if (allPinned && declaredModels.length === 1 && PINNABLE_HARNESSES.has(harness)) {
     const pinnedModel = declaredModels[0] as string;
+    const metered = matches.find((candidate) => isMeteredOpencodeProvider(candidate.provider));
+    if (harness === "opencode" && (metered || requiresMeteredOpencodeBinding(policy, pinnedModel))) {
+      return metered === undefined ? {} : { candidate: metered, pinnedModel };
+    }
     return { candidate: matches[0], pinnedModel };
   }
   const label = agent.length > 0 ? `agent "${agent}"` : `harness "${harness}"`;

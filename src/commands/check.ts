@@ -11,7 +11,7 @@ import {
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
-import { prepareMeteredOpencode } from "../metered-opencode.js";
+import { prepareMeteredOpencode, requiresMeteredOpencodeBinding } from "../metered-opencode.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { buildProviderReserveMap, effectiveProviderReserve } from "../provider-guards.js";
@@ -413,7 +413,7 @@ function resolveOverrideInChains(
       if (meteredOnly && !isMeteredOpencodeProvider(candidate.provider)) continue;
       if (candidate.model === model) {
         exactMatches.push({ candidate, chain });
-      } else if (candidate.model === undefined) {
+      } else if (!meteredOnly && candidate.model === undefined) {
         genericMatches.push({ candidate, chain });
       }
     }
@@ -486,10 +486,11 @@ export function overrideChain(policy: Policy, harness: string, model: string, pr
   }
 
   // Keep the declared binding when a generic lane can accept the same model.
-  const meteredOnly = harness === "opencode" && allChains.some((chain) =>
-    chain.some((candidate) =>
+  const meteredOnly = harness === "opencode" && (
+    requiresMeteredOpencodeBinding(policy, model) ||
+    allChains.some((chain) => chain.some((candidate) =>
       candidate.harness === harness && candidate.model === model && isMeteredOpencodeProvider(candidate.provider),
-    ),
+    ))
   );
   // When --project names a project with its own declared chain, resolve within
   // that project chain first if it represents the override.

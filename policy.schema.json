@@ -431,7 +431,14 @@
     "customProviders": {
       "type": "object",
       "propertyNames": {
-        "minLength": 1
+        "minLength": 1,
+        "not": {
+          "enum": [
+            "__proto__",
+            "constructor",
+            "prototype"
+          ]
+        }
       },
       "additionalProperties": {
         "$ref": "#/definitions/customProviderConfig"
@@ -441,7 +448,14 @@
     "cloudGateways": {
       "type": "object",
       "propertyNames": {
-        "minLength": 1
+        "minLength": 1,
+        "not": {
+          "enum": [
+            "__proto__",
+            "constructor",
+            "prototype"
+          ]
+        }
       },
       "additionalProperties": {
         "$ref": "#/definitions/cloudGatewayConfig"

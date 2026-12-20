@@ -4,7 +4,7 @@ import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
 import { isCloudGatewayUrl, isCloudProbePath, matchesCustomPrefix, modelAllowed } from "../metered-opencode.js";
 import { CLOUD_PROVIDER, CUSTOM_OPENCODE_PROVIDER } from "../selector.js";
-import { collectVerifiedLocalModels, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
+import { collectVerifiedLocalModels, isMeteredLocalPrefix } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
 import type { Candidate, Policy } from "./types.js";
 
@@ -201,7 +201,7 @@ function isDeferrablePrefixRefusal(model: string | undefined): boolean {
   const segments = (model ?? "").trim().toLowerCase().split("/");
   const name = segments.pop() ?? "";
   if (name === "" || segments.length !== 1) return false;
-  return !RESERVED_CLOUD_PREFIXES.has(segments[0] as string);
+  return !isMeteredLocalPrefix(segments[0] as string);
 }
 
 /**

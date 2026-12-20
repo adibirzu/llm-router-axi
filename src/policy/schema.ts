@@ -335,13 +335,19 @@ export const POLICY_SCHEMA = {
     kinds: { $ref: "#/definitions/kinds" },
     customProviders: {
       type: "object",
-      propertyNames: { minLength: 1 },
+      propertyNames: {
+        minLength: 1,
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
       additionalProperties: { $ref: "#/definitions/customProviderConfig" },
       description: "OpenCode Console connections, keyed by the candidate's customProvider name.",
     },
     cloudGateways: {
       type: "object",
-      propertyNames: { minLength: 1 },
+      propertyNames: {
+        minLength: 1,
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
       additionalProperties: { $ref: "#/definitions/cloudGatewayConfig" },
       description: "Metered LiteLLM gateways, keyed by the candidate's cloudGateway name.",
     },
