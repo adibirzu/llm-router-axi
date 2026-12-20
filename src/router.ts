@@ -11,8 +11,12 @@ import {
   type GateResult,
   type LedgerReservation,
 } from "./daily-ceiling.js";
+import { identityRefusal } from "./dispatch-profiles.js";
 import { candidateFamilies, type Family } from "./families.js";
-import { discoverLaneCandidates } from "./local-discovery.js";
+import {
+  collectVerifiedLocalModels,
+  discoverLaneCandidates,
+} from "./local-discovery.js";
 import { localGatewayRefusal, type LocalGatewayVerdict } from "./local-gateway.js";
 import { countHarnessWorkers, type MachineGauges } from "./machine.js";
 import {
@@ -224,11 +228,27 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       : projectRule?.candidates ?? lane.candidates,
   });
   const discovered = policy.autoDiscovery?.enabled
-    ? discoverLaneCandidates(policy, quota, {
-        ...(params.kind !== undefined ? { kind: params.kind } : {}),
-        ...(params.seat !== undefined ? { seat: params.seat } : {}),
-      })
+    ? (() => {
+        const verifiedLocalModels = collectVerifiedLocalModels(quota);
+        return discoverLaneCandidates(
+          policy,
+          quota,
+          {
+            ...(params.kind !== undefined ? { kind: params.kind } : {}),
+            ...(params.seat !== undefined ? { seat: params.seat } : {}),
+          },
+          process.env,
+          (candidate) =>
+            identityRefusal(candidate.harness, candidate.provider, candidate.model, {
+              ...(candidate.localEndpoint !== undefined
+                ? { localEndpoint: candidate.localEndpoint }
+                : {}),
+              verifiedLocalModels,
+            }) === null,
+        );
+      })()
     : [];
+  const discoveredSet = new Set<Candidate>(discovered);
   const candidates = mergeDiscoveredCandidates(policy, baseCandidates, discovered);
 
   const fence = projectRule?.excludeHarnesses ?? [];
@@ -258,6 +278,9 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     }
     const resolved = candidateToProfile(policy, candidate, effort, quota);
     if ("error" in resolved) {
+      if (discoveredSet.has(candidate)) {
+        continue;
+      }
       throw new AxiError(resolved.error, "VALIDATION_ERROR", [
         `candidate harness=${candidate.harness} provider=${candidate.provider}`,
         "Fix the candidate in the policy (run `llm-router-axi policy show --full`)",

@@ -83,7 +83,7 @@ export interface QuotaProvider {
   label?: string;
   windows?: QuotaWindow[];
   pools?: UsagePool[];
-  state?: { status?: string; stale?: boolean; error?: string };
+  state?: { status?: string; stale?: boolean; cacheStale?: boolean; error?: string };
   /**
    * Real usage-axi provider field: a numeric remaining balance is quota data.
    * The additive `unlimited` flag is unbounded-usage evidence the daily
@@ -264,7 +264,7 @@ interface ProviderReadiness {
  * account-scoped (`provider@account`) rows, preferring fresh non-cacheStale
  * OpenUsage data over empty/error fallback rows while staying conservative
  * (worst remaining percentage) across multiple fresh accounts and fail-closed
- * when every source is stale or errored.
+ * when every source is stale, cacheStale, or errored.
  */
 export function resolveProviderRow(
   quota: QuotaRead,
@@ -279,15 +279,14 @@ export function resolveProviderRow(
   const all = [...exactRows, ...scopedRows];
   if (all.length === 0) return undefined;
 
+  const isCacheStale = (row: QuotaProvider): boolean => row.state?.cacheStale === true;
   const isFresh = (row: QuotaProvider): boolean =>
-    row.state?.status === "fresh" && row.state?.stale !== true;
+    row.state?.status === "fresh" && row.state?.stale !== true && !isCacheStale(row);
   const hasUsableWindow = (row: QuotaProvider): boolean =>
     (row.windows ?? []).some((window) => usablePercent(window?.percentRemaining));
   const isUsable = (row: QuotaProvider): boolean => isFresh(row) && hasUsableWindow(row);
   const isOpenUsage = (row: QuotaProvider): boolean =>
     (row as { source?: string }).source === "openusage";
-  const isCacheStale = (row: QuotaProvider): boolean =>
-    (row.state as { cacheStale?: boolean } | undefined)?.cacheStale === true;
   const hasRateLimit = (row: QuotaProvider): boolean =>
     !isFresh(row) && RATE_LIMIT_RE.test(`${row.state?.status ?? ""} ${row.state?.error ?? ""}`);
   const minRemaining = (row: QuotaProvider): number => {
@@ -301,7 +300,7 @@ export function resolveProviderRow(
 
   const usable = all.filter(isUsable);
   if (usable.length > 0) {
-    const freshOpenUsage = usable.filter((row) => isOpenUsage(row) && !isCacheStale(row));
+    const freshOpenUsage = usable.filter(isOpenUsage);
     if (freshOpenUsage.length > 0) {
       const exactFreshOpenUsage = freshOpenUsage.filter((row) => row.provider === providerName);
       return pickWorst(exactFreshOpenUsage.length > 0 ? exactFreshOpenUsage : freshOpenUsage);
@@ -338,7 +337,11 @@ function providerReadiness(
   }
   const provider = resolveProviderRow(quota, providerName);
   if (!provider) return { ok: false, reason: "provider telemetry unavailable" };
-  if (provider.state?.status !== "fresh" || provider.state?.stale === true) {
+  if (
+    provider.state?.status !== "fresh" ||
+    provider.state?.stale === true ||
+    provider.state?.cacheStale === true
+  ) {
     const evidence = `${provider.state?.status ?? ""} ${provider.state?.error ?? ""}`;
     const rateLimited = RATE_LIMIT_RE.test(evidence);
     return {

@@ -320,6 +320,7 @@ export function extractUsageDiscovery(quota: QuotaRead | undefined): UsageDiscov
   };
 
   const discovery = raw["discovery"];
+  let clineDiscoveryRejected = false;
   if (isPlainRecord(discovery)) {
     const localModels = discovery["localModels"];
     if (Array.isArray(localModels)) {
@@ -352,31 +353,55 @@ export function extractUsageDiscovery(quota: QuotaRead | undefined): UsageDiscov
       const cline = harnesses["cline"];
       if (isPlainRecord(cline) && cline["available"] !== false && cline["installed"] !== false) {
         const endpointRaw = cline["endpoint"] ?? cline["baseURL"] ?? cline["baseUrl"];
+        const hasExplicitEndpoint = typeof endpointRaw === "string" && endpointRaw.trim().length > 0;
         const endpoint = typeof endpointRaw === "string" ? sanitizeOrigin(endpointRaw) : null;
+        const providerRaw =
+          typeof cline["provider"] === "string" && cline["provider"].trim().length > 0
+            ? cline["provider"].trim()
+            : undefined;
         const modelRaw =
           typeof cline["model"] === "string" && cline["model"].trim().length > 0
             ? cline["model"].trim()
             : undefined;
         const worktreeOnly = cline["worktreeOnly"] === true ? true : undefined;
-        if (endpoint && modelRaw && isAdmissibleLocalModelId(modelRaw)) {
-          result.harnesses["cline"] = {
-            available: true,
-            provider: "local",
-            model: modelRaw,
-            localEndpoint: endpoint,
-            ...(worktreeOnly ? { worktreeOnly } : {}),
-          };
+        if (hasExplicitEndpoint) {
+          if (
+            endpoint !== null &&
+            modelRaw !== undefined &&
+            isAdmissibleLocalModelId(modelRaw) &&
+            (providerRaw === undefined || providerRaw === "local")
+          ) {
+            result.harnesses["cline"] = {
+              available: true,
+              provider: "local",
+              model: modelRaw,
+              localEndpoint: endpoint,
+              ...(worktreeOnly ? { worktreeOnly } : {}),
+            };
+          } else {
+            clineDiscoveryRejected = true;
+          }
+        } else if (providerRaw === "local") {
+          if (modelRaw !== undefined && isAdmissibleLocalModelId(modelRaw)) {
+            result.harnesses["cline"] = {
+              available: true,
+              provider: "local",
+              model: modelRaw,
+              ...(worktreeOnly ? { worktreeOnly } : {}),
+            };
+          } else {
+            clineDiscoveryRejected = true;
+          }
         } else if (cline["available"] === true || cline["installed"] === true) {
-          const providerRaw =
-            typeof cline["provider"] === "string" && cline["provider"].trim().length > 0
-              ? cline["provider"].trim()
-              : "cline";
-          result.harnesses["cline"] = {
-            available: true,
-            provider: providerRaw,
-            ...(modelRaw ? { model: modelRaw } : {}),
-            ...(worktreeOnly ? { worktreeOnly } : {}),
-          };
+          const resolvedProvider = providerRaw ?? "cline";
+          if (resolvedProvider !== "mistral") {
+            result.harnesses["cline"] = {
+              available: true,
+              provider: resolvedProvider,
+              ...(modelRaw ? { model: modelRaw } : {}),
+              ...(worktreeOnly ? { worktreeOnly } : {}),
+            };
+          }
         }
       }
 
@@ -429,6 +454,7 @@ export function extractUsageDiscovery(quota: QuotaRead | undefined): UsageDiscov
     }
 
     if (
+      !clineDiscoveryRejected &&
       !result.harnesses["cline"] &&
       (providerId === "cline" || providerId.startsWith("cline@"))
     ) {
@@ -483,6 +509,7 @@ export function discoverLaneCandidates(
   quota: QuotaRead,
   target: { kind?: Kind; seat?: Seat },
   env: Record<string, string | undefined> = process.env,
+  validateCandidate?: (candidate: Candidate) => boolean,
 ): Candidate[] {
   const settings = policy.autoDiscovery;
   if (!settings?.enabled) return [];
@@ -500,10 +527,45 @@ export function discoverLaneCandidates(
   const worktreeOnly = settings.worktreeOnly ?? true;
   const effort = settings.effort;
   const usage = extractUsageDiscovery(quota);
+  const opencodeModels =
+    settings.includeLocalModels !== false && settings.includeOpencodeConfig !== false
+      ? loadLocalOpencodeModels(env)
+      : [];
+  const verifiedLocalModels = new Set<string>(
+    [...usage.localModels, ...opencodeModels].map((item) => item.id.trim().toLowerCase()),
+  );
   const discovered: Candidate[] = [];
   const seen = new Set<string>();
 
   const push = (candidate: Candidate): void => {
+    if (
+      candidate.localEndpoint !== undefined &&
+      (candidate.provider !== "local" || !isLocalOrTailscaleUrl(candidate.localEndpoint))
+    ) {
+      return;
+    }
+    if (candidate.provider === "mistral" && candidate.harness !== "mistral-vibe") {
+      return;
+    }
+    if (candidate.provider === "local") {
+      if (!candidate.model || !isAdmissibleLocalModelId(candidate.model)) {
+        return;
+      }
+      const trimmed = candidate.model.trim().toLowerCase();
+      if (trimmed.includes("/")) {
+        const prefix = trimmed.split("/")[0] as string;
+        if (
+          !LOCAL_GATEWAY_PREFIXES.has(prefix) &&
+          !candidate.localEndpoint &&
+          !verifiedLocalModels.has(trimmed)
+        ) {
+          return;
+        }
+      }
+    }
+    if (validateCandidate && !validateCandidate(candidate)) {
+      return;
+    }
     const key = candidateIdentityKey(candidate);
     if (seen.has(key)) return;
     seen.add(key);
@@ -521,17 +583,15 @@ export function discoverLaneCandidates(
         ...(effort ? { effort } : {}),
       });
     }
-    if (settings.includeOpencodeConfig !== false) {
-      for (const item of loadLocalOpencodeModels(env)) {
-        push({
-          harness: item.harness ?? "opencode",
-          provider: "local",
-          model: item.id,
-          ...(item.endpoint ? { localEndpoint: item.endpoint } : {}),
-          ...(worktreeOnly || item.worktreeOnly ? { worktreeOnly: true } : {}),
-          ...(effort ? { effort } : {}),
-        });
-      }
+    for (const item of opencodeModels) {
+      push({
+        harness: item.harness ?? "opencode",
+        provider: "local",
+        model: item.id,
+        ...(item.endpoint ? { localEndpoint: item.endpoint } : {}),
+        ...(worktreeOnly || item.worktreeOnly ? { worktreeOnly: true } : {}),
+        ...(effort ? { effort } : {}),
+      });
     }
   }
 

@@ -5,8 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { loadLedger, saveLedger } from "../src/daily-ceiling.js";
 import { identityRefusal } from "../src/dispatch-profiles.js";
+import { discoverLaneCandidates } from "../src/local-discovery.js";
 import { guardMainWithExit } from "../src/orca-guard.js";
 import { readDefaultPolicy, validatePolicy } from "../src/policy/index.js";
+import type { Policy } from "../src/policy/types.js";
+import type { QuotaRead } from "../src/selector.js";
 import { cloneDefault, fresh, freshAgy, NOW, run, usage, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("local-discovery");
@@ -1410,5 +1413,263 @@ describe("Unit 5: first-class cline harness and self-discovery autorouting", () 
     const deepseekEntries = candidates.filter((c) => c.model === "deepseek/DeepSeek-V4.1-Flash-1214");
     expect(deepseekEntries).toHaveLength(1);
     expect(candidates.some((c) => c.model === "litellm/qwen3.8-flash")).toBe(true);
+  });
+});
+
+describe("R2 polish: fail-soft autoDiscovery filtering and cacheStale fail-closed", () => {
+  function autoDiscoveryShipPolicy(): Json {
+    return shipPolicy([{ harness: "codex", provider: "codex" }], {
+      autoDiscovery: {
+        enabled: true,
+        position: "prepend",
+        kinds: ["ship"],
+        includeLocalModels: true,
+        includeCline: true,
+        worktreeOnly: true,
+      },
+    });
+  }
+
+  it("skips illegal discovered cline local proprietary cloud model and routes declared candidate", async () => {
+    sandbox.writePolicy(autoDiscoveryShipPolicy());
+    const usageFile = sandbox.writeJson("illegal-cline-cloud.json", {
+      ...(usage([fresh("codex", 70)]) as Json),
+      discovery: {
+        harnesses: {
+          cline: { available: true, provider: "local", model: "claude-opus-5-5" },
+        },
+      },
+    });
+
+    const routed = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+    ]);
+    expect(routed.exitCode, routed.output).toBe(0);
+    expect(JSON.parse(routed.output)).toMatchObject({ harness: "codex", provider: "codex" });
+
+    const explained = await run([
+      "explain", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+    ]);
+    expect(explained.exitCode, explained.output).toBe(0);
+    const body = JSON.parse(explained.output) as { selected: Json; candidates: Array<Json> };
+    expect(body.selected).toMatchObject({ harness: "codex", provider: "codex" });
+    expect(body.candidates.some((c) => c.harness === "cline")).toBe(false);
+  });
+
+  it("skips discovered cline with local endpoint and proprietary cloud model instead of falling through", async () => {
+    sandbox.writePolicy(autoDiscoveryShipPolicy());
+    const usageFile = sandbox.writeJson("illegal-cline-endpoint-cloud.json", {
+      ...(usage([fresh("codex", 70), fresh("cline", 80)]) as Json),
+      discovery: {
+        harnesses: {
+          cline: {
+            available: true,
+            endpoint: "http://100.64.0.10:4000/v1",
+            model: "claude-opus-5-5",
+          },
+        },
+      },
+    });
+
+    const routed = await run([
+      "route", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+    ]);
+    expect(routed.exitCode, routed.output).toBe(0);
+    expect(JSON.parse(routed.output)).toMatchObject({ harness: "codex", provider: "codex" });
+
+    const explained = await run([
+      "explain", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+    ]);
+    expect(explained.exitCode, explained.output).toBe(0);
+    const body = JSON.parse(explained.output) as { candidates: Array<Json> };
+    expect(body.candidates.some((c) => c.harness === "cline")).toBe(false);
+  });
+
+  it("skips unverified deepseek/, public endpoint, and mistral-on-cline discovered candidates", async () => {
+    sandbox.writePolicy(autoDiscoveryShipPolicy());
+
+    const cases: Array<{ name: string; cline: Json }> = [
+      {
+        name: "unverified-deepseek",
+        cline: { available: true, provider: "local", model: "deepseek/deepseek-chat" },
+      },
+      {
+        name: "public-endpoint",
+        cline: {
+          available: true,
+          provider: "local",
+          model: "deepseek/DeepSeek-V4.1-Flash-1214",
+          endpoint: "https://api.deepseek.com/v1",
+        },
+      },
+      {
+        name: "mistral-on-cline",
+        cline: { available: true, provider: "mistral", model: "mistral-large-4-0" },
+      },
+    ];
+
+    for (const tc of cases) {
+      const usageFile = sandbox.writeJson(`illegal-cline-${tc.name}.json`, {
+        ...(usage([fresh("codex", 70)]) as Json),
+        discovery: { harnesses: { cline: tc.cline } },
+      });
+      const routed = await run([
+        "route", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+      ]);
+      expect(routed.exitCode, `${tc.name}: ${routed.output}`).toBe(0);
+      expect(JSON.parse(routed.output), tc.name).toMatchObject({ harness: "codex", provider: "codex" });
+
+      const explained = await run([
+        "explain", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", NOW, "--json",
+      ]);
+      expect(explained.exitCode, `${tc.name}: ${explained.output}`).toBe(0);
+      const body = JSON.parse(explained.output) as { candidates: Array<Json> };
+      expect(body.candidates.some((c) => c.harness === "cline"), tc.name).toBe(false);
+    }
+  });
+
+  it("filters illegal cline candidates inside discoverLaneCandidates directly while keeping valid local and metered cline", () => {
+    const policy = autoDiscoveryShipPolicy() as unknown as Policy;
+    const makeQuota = (cline: Json): QuotaRead =>
+      ({
+        available: true,
+        data: {
+          ...(usage([fresh("codex", 70)]) as Json),
+          discovery: { harnesses: { cline } },
+        },
+      }) as unknown as QuotaRead;
+
+    expect(
+      discoverLaneCandidates(
+        policy,
+        makeQuota({ available: true, provider: "local", model: "claude-opus-5-5" }),
+        { kind: "ship" },
+        { LLM_ROUTER_OPENCODE_CONFIG: "off" },
+      ),
+    ).toEqual([]);
+
+    expect(
+      discoverLaneCandidates(
+        policy,
+        makeQuota({ available: true, provider: "local", model: "deepseek/deepseek-chat" }),
+        { kind: "ship" },
+        { LLM_ROUTER_OPENCODE_CONFIG: "off" },
+      ),
+    ).toEqual([]);
+
+    expect(
+      discoverLaneCandidates(
+        policy,
+        makeQuota({
+          available: true,
+          endpoint: "http://100.64.0.10:4000/v1",
+          model: "deepseek/DeepSeek-V4.1-Flash-1214",
+        }),
+        { kind: "ship" },
+        { LLM_ROUTER_OPENCODE_CONFIG: "off" },
+      ),
+    ).toEqual([
+      {
+        harness: "cline",
+        provider: "local",
+        model: "deepseek/DeepSeek-V4.1-Flash-1214",
+        localEndpoint: "http://100.64.0.10:4000",
+        worktreeOnly: true,
+      },
+    ]);
+
+    expect(
+      discoverLaneCandidates(
+        policy,
+        makeQuota({ available: true, provider: "cline", model: "cline-default" }),
+        { kind: "ship" },
+        { LLM_ROUTER_OPENCODE_CONFIG: "off" },
+      ),
+    ).toEqual([
+      {
+        harness: "cline",
+        provider: "cline",
+        model: "cline-default",
+        worktreeOnly: true,
+      },
+    ]);
+  });
+
+  function archCodexPolicy(): Json {
+    const policy = cloneDefault() as unknown as Json;
+    (policy.spendPriority as Json).preferExpiring = false;
+    (policy.candidateGroups as Json).architects = [{ harness: "codex", provider: "codex" }];
+    return policy;
+  }
+
+  it("fails closed on cacheStale OpenUsage codex row when quota-axi also errored", async () => {
+    sandbox.writePolicy(archCodexPolicy());
+    const file = sandbox.writeJson(
+      "codex-cachestale-plus-error.json",
+      usage([
+        {
+          provider: "codex@acct9531",
+          source: "openusage",
+          state: { status: "fresh", stale: false, cacheStale: true },
+          windows: [{ id: "weekly", percentRemaining: 90, resetsAt: "2026-01-07T00:00:00Z" }],
+        },
+        {
+          provider: "codex",
+          source: "quota-axi",
+          state: { status: "error", stale: false, error: "Codex quota unavailable" },
+          windows: [],
+        },
+      ]),
+    );
+
+    const explained = await run([
+      "explain", "--kind", "architecture", "--difficulty", "hard", "--usage-json", file, "--now", NOW, "--json",
+    ]);
+    expect(explained.exitCode, explained.output).toBe(0);
+    expect(JSON.parse(explained.output)).toMatchObject({
+      selected: null,
+      candidates: [
+        {
+          harness: "codex",
+          decision: "refused",
+          reason: "candidate provider=codex unavailable: provider telemetry not fresh",
+        },
+      ],
+    });
+
+    const routed = await run([
+      "route", "--kind", "architecture", "--difficulty", "hard", "--usage-json", file, "--now", NOW, "--json",
+    ]);
+    expect(routed.exitCode, routed.output).toBe(1);
+  });
+
+  it("fails closed when cacheStale OpenUsage codex row is the only source", async () => {
+    sandbox.writePolicy(archCodexPolicy());
+    const file = sandbox.writeJson(
+      "codex-cachestale-only.json",
+      usage([
+        {
+          provider: "codex@acct9531",
+          source: "openusage",
+          state: { status: "fresh", stale: false, cacheStale: true },
+          windows: [{ id: "weekly", percentRemaining: 90, resetsAt: "2026-01-07T00:00:00Z" }],
+        },
+      ]),
+    );
+
+    const explained = await run([
+      "explain", "--kind", "architecture", "--difficulty", "hard", "--usage-json", file, "--now", NOW, "--json",
+    ]);
+    expect(explained.exitCode, explained.output).toBe(0);
+    expect(JSON.parse(explained.output)).toMatchObject({
+      selected: null,
+      candidates: [
+        {
+          harness: "codex",
+          decision: "refused",
+          reason: "candidate provider=codex unavailable: provider telemetry not fresh",
+        },
+      ],
+    });
   });
 });

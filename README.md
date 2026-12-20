@@ -91,11 +91,34 @@ llm-router-axi explain --seat critic --exclude-family claude
   the author's decision. With nothing left the route exits `1` with
   `NO_ELIGIBLE_CANDIDATE`.
 - **Unmetered local.** A candidate with `provider: "local"` (harness
-  `opencode` or `local`) needs no quota telemetry and has no quota window to
-  expire. It is skipped only by a cooldown or a full llama.cpp slot pool. It
-  must name its model, with no prefix or a local-gateway one (`local/`,
-  `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), and the name may not read as
-  a cloud vendor's model (`o3`, `opus-5-5`, `gemini-4-neon-high`, ...).
+  `opencode`, `cline`, or `local`) needs no quota telemetry and has no quota
+  window to expire. It is skipped only by a cooldown or a full llama.cpp slot
+  pool. It must name its model, with no prefix, a built-in local-gateway prefix
+  (`local/`, `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), or a non-reserved
+  single-segment prefix (such as `deepseek/`) backed by a credential-free
+  loopback or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`)
+  `localEndpoint`, OpenCode JSONC config, or `usage-axi` discovery inventory.
+  Reserved cloud prefixes and proprietary model families (`o3`, `opus-5-5`,
+  `gemini-4-neon-high`, ...) stay rejected.
+- **Provider conservation guards.** `providers.<name>` accepts optional
+  `reservePercent` (floored with any project reserve), `advancedOnly`,
+  `allowedKinds`, `allowedDifficulties`, `allowedSeats`, and `allowInFallback`.
+  `--allow-advanced` lifts `advancedOnly` for non-default difficulties while
+  keeping `allowedKinds` as a hard allowlist; conserved providers stay excluded
+  from `fallbacks[]` and `route chain` moves.
+- **OpenCode Go monthly window and OpenUsage-first telemetry.** Default
+  `pools.opencode.goWindows` is `["rolling", "weekly", "monthly"]`, blocking
+  `monthly: 0%` unless overridden. Provider telemetry prefers fresh
+  non-`cacheStale` OpenUsage rows (`provider@account`) over errored `quota-axi`
+  rows and fails closed when every source is errored, stale, or
+  `cacheStale: true`.
+- **First-class `cline` harness and fail-soft `autoDiscovery`.** `cline` is
+  supported across `policy validate`, `route`, `explain`, `select`, `check`,
+  and `orca-worker-guard` and honors project `excludeHarnesses` fences. Optional
+  `autoDiscovery` (off by default) merges verified local/Tailscale OpenCode
+  models and discovered `cline` availability from `usage-axi` and OpenCode
+  config, skipping absent, corrupt, or illegal discovered candidates without
+  aborting the route.
 - **xhigh loop guard.** `lead`, `worker`, and `critic` step an `xhigh` effort
   down to `high` and refuse an xhigh model. `--allow-xhigh` or policy
   `routing.allowXhighInLoops: true` lifts the guard for a benchmark run.
