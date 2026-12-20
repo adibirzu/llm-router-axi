@@ -7,7 +7,7 @@ import { AxiError } from "axi-sdk-js";
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { evaluateGauges, llamaSlotRefusal, mergeGauges } from "../capacity.js";
 import { applyAfterExpiry, cancelReservationSafely } from "../daily-ceiling.js";
-import { prepareCloudGateways } from "../cloud-gateway.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { buildProviderReserveMap } from "../provider-guards.js";
@@ -509,7 +509,7 @@ export async function launchCommand(args: string[]): Promise<string> {
   };
   const profile = toProfile(policy, requested, quota);
   const gauges = await mergeGauges(quota);
-  const cloudGatewayRefusalFor = await prepareCloudGateways(policy, [requested], gauges);
+  const meteredOpencodeRefusalFor = await prepareMeteredOpencode(policy, [requested], gauges, project);
   const localRefusal = isPrivateGateway ? null : llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   if (requested.unknownQuota?.allow === true) {
@@ -536,7 +536,7 @@ export async function launchCommand(args: string[]): Promise<string> {
         isPrivateGateway && item.privateGateway === requested.privateGateway
           ? null
           : "private_gateway_unverified",
-      cloudGatewayRefusalFor,
+      meteredOpencodeRefusalFor,
       localRefusalFor: (item) => localGatewayRefusal(localGateway, item),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });

@@ -89,6 +89,20 @@ and an inactive provider cooldown. OpenCode Go quota is independent.
 \`route --project aetherops --flags\` uses that project's ship/medium lane
 when the candidate is in its chain.
 
+For an OpenCode Console connection, declare \`provider: "opencode-custom"\`
+and \`customProvider: "venice"\` on the OpenCode candidate for
+\`console-venice-ai/obliteratus-kimi-k3-1-pro\`. Declare
+\`customProviders.venice\` with \`prefix: "console-venice-ai/"\` and
+\`allowedProjects: ["aetherops", "pentforge"]\`. Add the candidate only to
+those projects' routing chains. OpenCode owns the endpoint and credentials.
+The router checks the model allowlists, project, enabled status, cooldown,
+and OpenCode worker cap (default 2).
+
+Model pins such as \`gpt-6.3-astra\` and \`gemini-helium\` contribute their
+Codex and Gemini families even through OpenCode. A self-hosted
+\`deepseek/DeepSeek-V4.1-Flash-1214\` pin uses \`provider: "local"\` with
+verified endpoint evidence.
+
 An optional top-level \`providers\` block declares per-provider conservation
 guards (\`reservePercent\`, \`advancedOnly\`, \`allowedKinds\`,
 \`allowedDifficulties\`, \`allowedSeats\`, \`allowInFallback\`). Reserve floors

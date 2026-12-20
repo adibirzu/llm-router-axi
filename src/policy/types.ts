@@ -68,6 +68,15 @@ export interface CloudGatewayConfig {
   enabled?: boolean;
 }
 
+export interface CustomProviderConfig {
+  prefix: string;
+  allowedModels?: string[];
+  allowedPrefixes?: string[];
+  allowedProjects?: string[];
+  maxConcurrent?: number;
+  enabled?: boolean;
+}
+
 export interface Candidate {
   harness: Harness;
   provider: string;
@@ -79,6 +88,8 @@ export interface Candidate {
   privateGateway?: string;
   /** Name of a `cloudGateways` entry for this metered OpenCode candidate. */
   cloudGateway?: string;
+  /** Name of a `customProviders` entry for this OpenCode Console connection. */
+  customProvider?: string;
   /**
    * Explicit http(s) loopback or Tailscale endpoint backing a `provider: "local"`
    * candidate whose model uses a non-reserved prefix (such as `deepseek/`).
@@ -449,6 +460,7 @@ export interface Policy {
    */
   privateGateways?: Record<string, PrivateGatewayConfig>;
   cloudGateways?: Record<string, CloudGatewayConfig>;
+  customProviders?: Record<string, CustomProviderConfig>;
   /**
    * The in-run step-down chains. Optional so an existing policy file written
    * before P2b keeps validating; the bundled default always declares them.

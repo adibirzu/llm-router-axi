@@ -55,6 +55,8 @@
     "includeCline": true,
     "worktreeOnly": true
   },
+  "cloudGateways": {},
+  "customProviders": {},
   "projects": {
     "harness-library": { "candidateGroup": "priority-projects", "preferExpiring": false },
     "roel-hermes": { "candidateGroup": "priority-projects", "preferExpiring": false },

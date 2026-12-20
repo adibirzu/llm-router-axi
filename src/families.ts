@@ -42,8 +42,8 @@ const FAMILY_BY_ALIAS = byName(FAMILY_ALIASES);
  */
 const MODEL_VENDOR_BY_NAME = byName({
   claude: ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"],
-  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4", "sol", "terra"],
-  gemini: ["gemini", "google"],
+  codex: ["codex", "openai", "gpt", "chatgpt", "o1", "o3", "o4", "sol", "terra", "astra", "luna"],
+  gemini: ["gemini", "google", "helium", "neon", "carbon", "hydrogen", "argon"],
   grok: ["grok", "xai"],
   // Mistral's own model lines. `zai` is deliberately absent here: a Vibe run
   // hosting `zai-glm-*` is GLM hardware, not a Mistral model, so the model id

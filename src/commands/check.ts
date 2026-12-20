@@ -11,7 +11,7 @@ import {
   gateDailyAdmission,
   type LedgerReservation,
 } from "../daily-ceiling.js";
-import { prepareCloudGateways } from "../cloud-gateway.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
 import { buildProviderReserveMap, effectiveProviderReserve } from "../provider-guards.js";
@@ -234,7 +234,7 @@ export async function checkCommand(args: string[]): Promise<string> {
   // One machine reading feeds both the capacity verdict and the unknown-quota
   // worker counts, so `check` applies the lane under the same rules as route.
   const gauges = await mergeGauges(quota);
-  const cloudGatewayRefusalFor = await prepareCloudGateways(policy, chain, gauges);
+  const meteredOpencodeRefusalFor = await prepareMeteredOpencode(policy, chain, gauges, project);
   const localRefusal = llamaSlotRefusal(policy.capacity, gauges);
   const unknownQuota = new Map<EngineProfile, { maxConcurrent: number; runningWorkers: number | null }>();
   chain.forEach((candidate, index) => {
@@ -258,7 +258,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       providerReservePercent,
       localRefusal,
       privateGatewayRefusalFor,
-      cloudGatewayRefusalFor,
+      meteredOpencodeRefusalFor,
       localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
       ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
     });
@@ -286,7 +286,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           providerReservePercent,
           localRefusal,
           privateGatewayRefusalFor,
-          cloudGatewayRefusalFor,
+          meteredOpencodeRefusalFor,
           localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
           ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
         })
@@ -389,6 +389,7 @@ function candidateBindingKey(candidate: Candidate): string {
     pool: candidate.pool ?? null,
     privateGateway: candidate.privateGateway ?? null,
     cloudGateway: candidate.cloudGateway ?? null,
+    customProvider: candidate.customProvider ?? null,
     worktreeOnly: candidate.worktreeOnly === true,
     approvalPolicy: candidate.approvalPolicy ?? null,
     unknownQuota: candidate.unknownQuota

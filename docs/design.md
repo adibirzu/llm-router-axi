@@ -336,6 +336,32 @@ OpenCode Go quota percentages do not enter this decision. OpenCode's native
 provider configuration supplies the transport for the eventual launch.
 
 
+
+#### OpenCode Console custom providers
+
+An `opencode-custom` candidate declares an exact model and a `customProvider`
+key in `customProviders`. The model must start with the entry's `prefix`,
+and any non-empty `allowedModels` or `allowedPrefixes` lists narrow the
+selection. For example, declare `venice` with `prefix: "console-venice-ai/"`,
+`allowedModels: ["console-venice-ai/obliteratus-kimi-k3-1-pro"]`, and
+`allowedProjects: ["aetherops", "pentforge"]`. The corresponding candidate
+uses harness `opencode`, provider `opencode-custom`, and
+`customProvider: "venice"`. If the allowlist is present, a missing or
+unlisted project refuses admission. Orca uses its resolved target project.
+
+The router does not accept connection URLs or probe custom providers.
+OpenCode owns their endpoint and credentials. Admission requires an enabled
+entry, a readable OpenCode invocation-root count below `maxConcurrent`
+(default 2), and an inactive `opencode-custom` cooldown. The lane is evaluated
+independently of subscription quota. The Venice console prefix is reserved
+from local admission.
+
+Model family inference recognizes `gpt-6.3-astra` as Codex and
+`gemini-helium` as Gemini, including when OpenCode supplies the model via a
+custom prefix. A self-hosted `deepseek/DeepSeek-V4.1-Flash-1214` model can use
+the local identity with endpoint evidence. A metered
+`oci-grok/xai.grok-4.7` model uses the LiteLLM identity above.
+
 ### 2.7 Vendor families and the xhigh loop guard
 
 **Families.** A vendor family is whose model does the work. The families and

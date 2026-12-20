@@ -9,7 +9,7 @@ import { resolveSeatLane } from "../seats.js";
 import { applyAfterExpiry, cancelReservationSafely, type reconcileReservation } from "../daily-ceiling.js";
 import { mergeGauges } from "../capacity.js";
 import type { MachineGauges } from "../machine.js";
-import { prepareCloudGateways } from "../cloud-gateway.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { prepareLocalGateway } from "../local-gateway.js";
 import { routeLane, type LaneTarget, type RouterResult } from "../router.js";
 import { homeDir, loadState, saveState, withStateLock } from "../state.js";
@@ -94,11 +94,11 @@ export async function evaluateDescriptor(
   }
   const laneCandidates = laneCandidatesFor(policy, request);
   const gaugesPromise = mergeGauges(quota);
-  const [privateGatewayRefusals, localGateway, gauges, cloudGatewayRefusalFor] = await Promise.all([
+  const [privateGatewayRefusals, localGateway, gauges, meteredOpencodeRefusalFor] = await Promise.all([
     preparePrivateGateways(policy, laneCandidates),
     prepareLocalGateway(policy),
     gaugesPromise,
-    gaugesPromise.then((gauges) => prepareCloudGateways(policy, laneCandidates, gauges)),
+    gaugesPromise.then((gauges) => prepareMeteredOpencode(policy, laneCandidates, gauges, request.project)),
   ]);
 
   const result = withStateLock(() => {
@@ -119,7 +119,7 @@ export async function evaluateDescriptor(
       now,
       home: homeDir(),
       privateGatewayRefusals,
-      cloudGatewayRefusalFor,
+      meteredOpencodeRefusalFor,
     });
     try {
       accept?.(evaluation);

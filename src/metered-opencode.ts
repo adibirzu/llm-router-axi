@@ -1,24 +1,64 @@
 import { isLocalOrTailscaleUrl } from "./local-discovery.js";
 import { fetchGatewayHealth, fetchGatewayModels } from "./local-gateway.js";
 import { countHarnessWorkers, type MachineGauges } from "./machine.js";
-import type { Candidate, CloudGatewayConfig, Policy } from "./policy/types.js";
-import { CLOUD_PROVIDER, type EngineProfile } from "./selector.js";
+import type { Candidate, CloudGatewayConfig, CustomProviderConfig, Policy } from "./policy/types.js";
+import { CLOUD_PROVIDER, CUSTOM_OPENCODE_PROVIDER, type EngineProfile } from "./selector.js";
 
-const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_CLOUD_CONCURRENCY = 4;
+const DEFAULT_CUSTOM_CONCURRENCY = 2;
 const DEFAULT_TIMEOUT_MS = 3000;
 
-export type CloudGatewayRefusalFor = (profile: EngineProfile) => string | null;
+export type MeteredOpencodeRefusalFor = (profile: EngineProfile) => string | null;
 type ModelRefusal = (model: string) => string | null;
 
 export function isCloudProbePath(path: string): boolean {
   return path.startsWith("/") && !path.startsWith("//") && !/[\\?#\s]/.test(path);
 }
 
-export function cloudModelAllowed(config: CloudGatewayConfig, model: string): boolean {
+export function modelAllowed(
+  config: Pick<CloudGatewayConfig, "allowedModels" | "allowedPrefixes">,
+  model: string,
+): boolean {
   const models = config.allowedModels ?? [];
   const prefixes = config.allowedPrefixes ?? [];
   return (models.length === 0 && prefixes.length === 0) ||
     models.includes(model) || prefixes.some((prefix) => model.startsWith(prefix));
+}
+
+export function matchesCustomPrefix(config: CustomProviderConfig, model: string): boolean {
+  return config.prefix.trim() !== "" && model.startsWith(config.prefix) &&
+    model.slice(config.prefix.length).trim() !== "";
+}
+
+function workerRefusal(workers: number | null, maxConcurrent: number): string | null {
+  if (workers === null) return "running opencode worker count is unreadable";
+  if (workers >= maxConcurrent) {
+    return `${workers} opencode workers already running, at the maxConcurrent cap ${maxConcurrent}`;
+  }
+  return null;
+}
+
+function customProviderRefusal(
+  policy: Policy,
+  profile: EngineProfile,
+  workers: number | null,
+  project: string | undefined,
+): string | null {
+  const { customProvider, model } = profile;
+  const providers = policy.customProviders;
+  if (!customProvider || !model?.trim() || !providers || !Object.hasOwn(providers, customProvider)) {
+    return "custom_provider_unverified";
+  }
+  const config = providers[customProvider];
+  if (!config || !matchesCustomPrefix(config, model) || !modelAllowed(config, model)) {
+    return "custom_provider_unverified: model is not allowed by the custom provider";
+  }
+  if (config.enabled === false) return "custom_provider_unavailable: custom provider is disabled";
+  if (config.allowedProjects && (project === undefined || !config.allowedProjects.includes(project))) {
+    return "custom_provider_unavailable: requires a project allowed by the custom provider";
+  }
+  const capacity = workerRefusal(workers, config.maxConcurrent ?? DEFAULT_CUSTOM_CONCURRENCY);
+  return capacity ? `custom_provider_unavailable: ${capacity}` : null;
 }
 
 function gatewayConfig(policy: Policy, name: string | undefined): CloudGatewayConfig | undefined {
@@ -41,11 +81,8 @@ async function probeCloudGateway(
   if (config.apiKeyEnv && !key?.trim()) {
     return () => "cloud_gateway_unavailable: configured API key environment variable is missing or empty";
   }
-  const maxConcurrent = config.maxConcurrent ?? DEFAULT_CONCURRENCY;
-  if (workers === null) return () => "cloud_gateway_unavailable: running opencode worker count is unreadable";
-  if (workers >= maxConcurrent) {
-    return () => `cloud_gateway_unavailable: ${workers} opencode workers already running, at the maxConcurrent cap ${maxConcurrent}`;
-  }
+  const capacity = workerRefusal(workers, config.maxConcurrent ?? DEFAULT_CLOUD_CONCURRENCY);
+  if (capacity) return () => `cloud_gateway_unavailable: ${capacity}`;
 
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const base = new URL(baseUrl).href.replace(/\/+$/, "");
@@ -73,12 +110,13 @@ async function probeCloudGateway(
 }
 
 /** Probe each referenced gateway once, before entering the selection lock. */
-export async function prepareCloudGateways(
+export async function prepareMeteredOpencode(
   policy: Policy,
   candidates: readonly Candidate[],
   gauges: Pick<MachineGauges, "roots">,
+  project?: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<CloudGatewayRefusalFor> {
+): Promise<MeteredOpencodeRefusalFor> {
   const gateways = new Map<string, CloudGatewayConfig>();
   for (const candidate of candidates) {
     if (candidate.provider !== CLOUD_PROVIDER || !candidate.cloudGateway) continue;
@@ -90,13 +128,14 @@ export async function prepareCloudGateways(
     [...gateways].map(async ([name, config]) => [name, await probeCloudGateway(config, workers, env)] as const),
   ));
   return (profile) => {
+    if (profile.provider === CUSTOM_OPENCODE_PROVIDER) return customProviderRefusal(policy, profile, workers, project);
     if (profile.provider !== CLOUD_PROVIDER) return null;
     const { cloudGateway, model } = profile;
     if (!cloudGateway || !model?.trim()) return "cloud_gateway_unverified";
     const config = gateways.get(cloudGateway);
     const verdict = verdicts.get(cloudGateway);
     if (!config || !verdict) return "cloud_gateway_unverified";
-    if (!cloudModelAllowed(config, model)) return "cloud_model_unavailable: candidate model is not allowed by the gateway";
+    if (!modelAllowed(config, model)) return "cloud_model_unavailable: candidate model is not allowed by the gateway";
     return verdict(model);
   };
 }

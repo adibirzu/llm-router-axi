@@ -7,7 +7,7 @@ import type { Candidate, Policy } from "./policy/types.js";
 import { identityRefusal } from "./dispatch-profiles.js";
 import { collectVerifiedLocalModels } from "./local-discovery.js";
 import {
-  CLOUD_PROVIDER, LOCAL_PROVIDER,
+  isMeteredOpencodeProvider, LOCAL_PROVIDER,
   resolveProviderRow,
   type EngineProfile,
   type QuotaProvider,
@@ -145,7 +145,7 @@ function resolvePool(
   quota: QuotaRead,
 ): PoolDeclaration {
   // Gateway-backed admission has no subscription quota pool.
-  if (providerName === LOCAL_PROVIDER || providerName === CLOUD_PROVIDER) return {};
+  if (providerName === LOCAL_PROVIDER || isMeteredOpencodeProvider(providerName)) return {};
   const provider = usageProvider(quota, providerName);
   const declared = candidate.pool ?? opencodeDefaultPool(policy, candidate, provider);
 
@@ -324,6 +324,7 @@ export function candidateToProfile(
     ...(pool.poolLabel ? { poolLabel: pool.poolLabel } : {}),
     ...(candidate.privateGateway ? { privateGateway: candidate.privateGateway } : {}),
     ...(candidate.cloudGateway ? { cloudGateway: candidate.cloudGateway } : {}),
+    ...(candidate.customProvider ? { customProvider: candidate.customProvider } : {}),
   };
   return { profile };
 }

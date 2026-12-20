@@ -16,6 +16,11 @@ import type { WorkerGauges } from "./machine.js";
  */
 export const LOCAL_PROVIDER = "local";
 export const CLOUD_PROVIDER = "litellm-cloud";
+export const CUSTOM_OPENCODE_PROVIDER = "opencode-custom";
+
+export function isMeteredOpencodeProvider(provider: string): boolean {
+  return provider === CLOUD_PROVIDER || provider === CUSTOM_OPENCODE_PROVIDER;
+}
 
 export interface EngineProfile {
   harness: string;
@@ -38,6 +43,7 @@ export interface EngineProfile {
    */
   privateGateway?: string;
   cloudGateway?: string;
+  customProvider?: string;
 }
 
 export interface EngineSettings {
@@ -229,6 +235,7 @@ export function profileIdentity(profile: EngineProfile): string {
     ...clean,
     quotaWindow: profile.quotaWindow ?? null,
     ...(profile.cloudGateway ? { cloudGateway: profile.cloudGateway } : {}),
+    ...(profile.customProvider ? { customProvider: profile.customProvider } : {}),
   });
 }
 
@@ -684,8 +691,8 @@ export function selectProfiles(params: {
    * `undefined` fails closed (`private_gateway_unverified`).
    */
   privateGatewayRefusalFor?: (profile: EngineProfile) => string | null | undefined;
-  /** A cloud route requires a verified gateway and worker-count snapshot. */
-  cloudGatewayRefusalFor?: (profile: EngineProfile) => string | null;
+  /** Metered OpenCode routes require a verified policy binding and worker-count snapshot. */
+  meteredOpencodeRefusalFor?: (profile: EngineProfile) => string | null;
   /**
    * Opt-in unknown-quota admissions, keyed by profile. A listed profile whose
    * fresh provider telemetry carries no quota figure at all (no numeric
@@ -783,13 +790,14 @@ export function selectProfiles(params: {
       }
       continue;
     }
-    if (provider === CLOUD_PROVIDER) {
+    if (isMeteredOpencodeProvider(provider)) {
       const admitted: EngineProfile[] = [];
       for (const profile of providerProfiles) {
-        const refusal = params.cloudGatewayRefusalFor
-          ? params.cloudGatewayRefusalFor(profile)
-          : "cloud_gateway_unverified";
-        const detail = refusal ?? "metered cloud gateway ready";
+        const refusal = params.meteredOpencodeRefusalFor
+          ? params.meteredOpencodeRefusalFor(profile)
+          : "metered_opencode_unverified";
+        const ready = provider === CLOUD_PROVIDER ? "metered cloud gateway ready" : "metered OpenCode custom provider ready";
+        const detail = refusal ?? ready;
         evaluations.push({
           profile,
           provider,

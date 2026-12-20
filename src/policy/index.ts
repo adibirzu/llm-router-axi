@@ -6,6 +6,7 @@ export type {
   Candidate,
   CapacitySettings,
   CloudGatewayConfig,
+  CustomProviderConfig,
   DailyAccountSettings,
   DailyCeilingExpiry,
   DailyQuotaCeilingSettings,

@@ -20,6 +20,7 @@ const DEFAULT_DISCOVERY_SEATS: readonly Seat[] = ["worker", "router"];
 export const RESERVED_CLOUD_PREFIXES: ReadonlySet<string> = new Set([
   "opencode-go",
   "opencode",
+  "console-venice-ai",
   "anthropic",
   "openai",
   "google",
