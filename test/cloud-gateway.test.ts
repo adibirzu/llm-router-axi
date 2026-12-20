@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { identityRefusal } from "../src/dispatch-profiles.js";
 import { candidateFamilies } from "../src/families.js";
+import { loadLocalOpencodeModels } from "../src/local-discovery.js";
 import { prepareMeteredOpencode } from "../src/metered-opencode.js";
 import { guardMainWithExit } from "../src/orca-guard.js";
 import { validatePolicy, type Policy } from "../src/policy/index.js";
@@ -94,6 +95,42 @@ describe("cloud gateway policy", () => {
           message: expect.stringContaining("allowed"),
         })]),
       });
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])("rejects reserved gateway map key %s", (key) => {
+    const input = policy();
+    Object.defineProperty(input.cloudGateways, key, {
+      enumerable: true,
+      value: { baseUrl: "http://127.0.0.1:4000" },
+    });
+    expect(validatePolicy(input)).toMatchObject({
+      ok: false,
+      issues: expect.arrayContaining([expect.objectContaining({ path: "/cloudGateways" })]),
+    });
+  });
+
+  it.each(["oci-grok", "fixture-claude", "fixture-gemini", "fixture-codex", "fixture-grok"])(
+    "keeps models under %s out of local identity and config discovery",
+    (prefix) => {
+      const endpoint = "http://127.0.0.1:4000";
+      const names = ["custom-alias", "llama-3.3-70b"];
+      const config = sandbox.writeJson("opencode.json", {
+        provider: {
+          [prefix]: { options: { baseURL: endpoint }, models: { [names[0]!]: {}, [names[1]!]: {} } },
+          "fixture-deepseek": { options: { baseURL: endpoint }, models: { "local-model": {} } },
+        },
+      });
+      for (const name of names) {
+        expect.soft(identityRefusal("opencode", "local", `${prefix}/${name}`, { localEndpoint: endpoint }))
+          .toContain(`${prefix}/ prefix`);
+      }
+      expect(loadLocalOpencodeModels({ LLM_ROUTER_OPENCODE_CONFIG: config }).map(({ id }) => id))
+        .toEqual(["fixture-deepseek/local-model"]);
+    },
+  );
+
+  it.each(["opencode", "opencode-go"])("refuses static cloud aliases on subscription provider %s", (provider) => {
+    expect(identityRefusal("opencode", provider, "oci-grok/custom-alias")).toMatch(/metered/i);
   });
 
   it("keeps local Grok refusals and identifies both the OpenCode and Grok families", () => {
@@ -191,6 +228,109 @@ describe("cloud gateway admission", () => {
       }
     },
   );
+
+  it.each([
+    "http://0x7f000001:4000",
+    "http://0177.0.0.1:4000",
+    "http://2130706433:4000",
+    "http://127.1:4000",
+    "http://127.0.0.1:4000\n",
+    "http://127.0.0.1:4000/proxy\\health",
+  ])("rejects non-canonical gateway URL %j", (url) => {
+    expect(validatePolicy(policy({ baseUrl: url }))).toMatchObject({
+      ok: false,
+      issues: expect.arrayContaining([expect.objectContaining({ path: "/cloudGateways/oci-litellm/baseUrl" })]),
+    });
+  });
+
+  it.each([
+    "/../admin", "/health/../../admin", "/%2e%2e/admin", "/@evil", "/health\u0000/foo",
+    "/health//foo", "/health/./foo", "/health/", "/health%2Ffoo", "/health%5Cfoo", "/%zz",
+  ])("rejects unsafe probe path %j in policy and before making requests", async (path) => {
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const gateway = { baseUrl: `${baseUrl}/proxy/`, healthPath: path };
+      const preloaded: Policy = { ...cloneDefault(), cloudGateways: { "oci-litellm": gateway } };
+      expect.soft(validatePolicy(policy(gateway))).toMatchObject({
+        ok: false,
+        issues: expect.arrayContaining([expect.objectContaining({ path: "/cloudGateways/oci-litellm/healthPath" })]),
+      });
+      const verdict = await prepareMeteredOpencode(preloaded, [{ ...candidate, harness: "opencode" }], { roots: [] });
+      expect.soft(verdict(candidate)).toMatch(/invalid gateway URL or probe path/);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["toString", "constructor", "valueOf", "__proto__", "NON_STRING"])(
+    "refuses a credential setting %s without an own string value",
+    async (apiKeyEnv) => {
+      const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+      vi.stubGlobal("fetch", fetch);
+      try {
+        const preloaded: Policy = { ...cloneDefault(), cloudGateways: { "oci-litellm": { baseUrl, apiKeyEnv } } };
+        const env = { NON_STRING: 42 } as unknown as NodeJS.ProcessEnv;
+        const verdict = await prepareMeteredOpencode(
+          preloaded, [{ ...candidate, harness: "opencode" }], { roots: [] }, undefined, env,
+        );
+        expect(verdict(candidate)).toMatch(/API key environment variable is missing or empty/);
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("has no OpenCode Go pool even when its policy names one or OpenCode Go is held", async () => {
+    const flags = ["route", ...descriptor, "--json", "--usage-json", fixture()];
+    configure();
+    const routed = JSON.parse((await run(flags)).output);
+    expect.soft(routed).not.toHaveProperty("pool");
+    sandbox.writePolicy({
+      ...policy({ baseUrl }, { ...candidate, pool: "opencode-go" }),
+      admissionHolds: {
+        holds: {
+          subscription: {
+            active: true, target: { harness: "opencode", pool: "opencode-go" },
+            reason: "subscription paused", noAutoExpiry: true,
+          },
+        },
+      },
+    });
+    const admitted = JSON.parse((await run(flags)).output);
+    expect(admitted).toMatchObject({ provider: "litellm-cloud" });
+    expect(admitted).not.toHaveProperty("pool");
+  });
+
+  it.each([
+    ["oci-grok/xai.grok-4.6", {}],
+    ["fixture-cloud/other", { allowedPrefixes: ["fixture-cloud/"] }],
+    ["fixture-cloud/exact", { allowedModels: ["fixture-cloud/exact"] }],
+  ] as const)("requires a pinned cloud provider for %s", async (unlisted, gateway) => {
+    fixture();
+    const base = policy({ baseUrl, ...gateway }, { harness: "opencode", provider: "opencode" });
+    sandbox.writePolicy(base);
+    const telemetry = sandbox.writeJson("healthy-subscription.json", usage([fresh("opencode", 80)]));
+    const mockUsage = join(sandbox.dir(), "mock-usage");
+    writeFileSync(mockUsage, `#!/bin/sh\ncat '${telemetry}'\n`, { mode: 0o700 });
+    process.env.LLM_ROUTER_USAGE_AXI = mockUsage;
+    vi.stubEnv("LLM_ROUTER_HARNESS_BIN", "/usr/bin/true");
+    for (const command of ["check", "launch"]) {
+      const result = await run([
+        command, "--harness", "opencode", "--model", unlisted, "--project", "aetherops",
+        "--usage-json", telemetry, "--now", NOW, "--json",
+      ]);
+      expect.soft(result.exitCode, command).toBe(2);
+      expect.soft(result.output, command).toContain("override is not represented in policy");
+    }
+    const guard = await guardMainWithExit([
+      "--json", "--dry-run", "--now", NOW, "--", "orchestration", "worker-start",
+      "--agent", "opencode", "--model", unlisted, "--repo", "name:aetherops",
+    ], { cwd: sandbox.dir() });
+    expect(guard.exitCode).toBe(1);
+  });
 
   it("uses configured probe paths under the base URL", async () => {
     configure({ baseUrl: `${baseUrl}/proxy/`, healthPath: "/ready", modelsPath: "/inventory" });

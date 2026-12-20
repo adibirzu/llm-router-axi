@@ -109,6 +109,22 @@ describe("custom provider policy", () => {
     });
   });
 
+  it.each(["__proto__", "constructor", "prototype"])("rejects reserved custom provider map key %s", (key) => {
+    const input = policy();
+    Object.defineProperty(input.customProviders, key, {
+      enumerable: true,
+      value: { prefix: "fixture-console/" },
+    });
+    expect(validatePolicy(input)).toMatchObject({
+      ok: false,
+      issues: expect.arrayContaining([expect.objectContaining({ path: "/customProviders" })]),
+    });
+  });
+
+  it.each(["opencode", "opencode-go"])("refuses static custom aliases on subscription provider %s", (provider) => {
+    expect(identityRefusal("opencode", provider, "console-venice-ai/unlisted")).toMatch(/metered/i);
+  });
+
   it("keeps the Venice console prefix metered even with a valid local endpoint", () => {
     expect(identityRefusal("opencode", "local", model, { localEndpoint: "http://127.0.0.1:4000" }))
       .toContain("console-venice-ai/ prefix");
@@ -170,6 +186,67 @@ describe("custom provider admission", () => {
     const routed = await run(["route", ...flags]);
     expect(JSON.parse(routed.output)).toMatchObject({ provider: "codex" });
   });
+
+  it("is admitted without a Go pool even under a Go admission hold", async () => {
+    const flags = ["route", "--project", "aetherops", "--json", ...configure()];
+    expect.soft(JSON.parse((await run(flags)).output)).not.toHaveProperty("pool");
+    sandbox.writePolicy({
+      ...policy(),
+      admissionHolds: {
+        holds: {
+          subscription: {
+            active: true, target: { harness: "opencode", pool: "opencode-go" },
+            reason: "subscription paused", noAutoExpiry: true,
+          },
+        },
+      },
+    });
+    const admitted = JSON.parse((await run(flags)).output);
+    expect(admitted).toMatchObject({ provider: "opencode-custom" });
+    expect(admitted).not.toHaveProperty("pool");
+  });
+
+  it.each(["console-venice-ai/unlisted", "fixture-console/unlisted"])(
+    "requires a pinned custom provider for %s",
+    async (unlisted) => {
+      configure();
+      const base = policy({ prefix: "fixture-console/" }, { harness: "opencode", provider: "opencode" });
+      sandbox.writePolicy(base);
+      const telemetry = sandbox.writeJson("healthy-subscription.json", usage([fresh("opencode", 80)]));
+      const mockUsage = join(sandbox.dir(), "mock-usage");
+      writeFileSync(mockUsage, `#!/bin/sh\ncat '${telemetry}'\n`, { mode: 0o700 });
+      process.env.LLM_ROUTER_USAGE_AXI = mockUsage;
+      vi.stubEnv("LLM_ROUTER_HARNESS_BIN", "/usr/bin/true");
+      for (const command of ["check", "launch"]) {
+        const result = await run([
+          command, "--harness", "opencode", "--model", unlisted, "--project", "aetherops",
+          "--usage-json", telemetry, "--now", NOW, "--json",
+        ]);
+        expect.soft(result.exitCode, command).toBe(2);
+        expect.soft(result.output, command).toContain("override is not represented in policy");
+      }
+      const guard = await guardMainWithExit([
+        "--json", "--dry-run", "--now", NOW, "--", "orchestration", "worker-start",
+        "--agent", "opencode", "--model", unlisted, "--repo", "name:aetherops",
+      ], { cwd: sandbox.dir() });
+      expect(guard.exitCode).toBe(1);
+    },
+  );
+
+  it.each([["--repo", "id:fixture"], ["--worktree", "branch:fixture"]])(
+    "explicitly refuses an opaque %s selector under a custom-provider project allowlist",
+    async (flag, value) => {
+      configure();
+      const outcome = await guardMainWithExit([
+        "--json", "--dry-run", "--now", NOW, "--", "orchestration", "worker-start",
+        "--agent", "opencode", "--model", model, flag, value,
+      ], { cwd: sandbox.dir() });
+      expect(outcome.exitCode).toBe(1);
+      expect(JSON.parse(outcome.output)).toMatchObject({
+        reason: expect.stringContaining(`opaque ${flag} selector`),
+      });
+    },
+  );
 
   it("allows a policy with no project allowlist and excludes vendor families from model IDs", async () => {
     const pinned = { ...candidate, model: prefix + "gemini-helium" };
