@@ -7,8 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { identityRefusal } from "../src/dispatch-profiles.js";
 import { candidateFamilies } from "../src/families.js";
+import { prepareMeteredOpencode } from "../src/metered-opencode.js";
 import { guardMainWithExit } from "../src/orca-guard.js";
-import { validatePolicy } from "../src/policy/index.js";
+import { validatePolicy, type Policy } from "../src/policy/index.js";
 import { cloneDefault, fresh, NOW, run, usage, useSandbox } from "./helpers.js";
 
 const sandbox = useSandbox("cloud-gateway");
@@ -51,6 +52,7 @@ describe("cloud gateway policy", () => {
   it.each([
     [{ baseUrl: "https://example.invalid" }, "/cloudGateways/oci-litellm/baseUrl"],
     [{ baseUrl: "http://user@127.0.0.1:4000" }, "/cloudGateways/oci-litellm/baseUrl"],
+    [{ baseUrl: "http://@127.0.0.1:4000" }, "/cloudGateways/oci-litellm/baseUrl"],
     [{ baseUrl: "ftp://127.0.0.1:4000" }, "/cloudGateways/oci-litellm/baseUrl"],
     [{ baseUrl: "http://127.0.0.1:4000/?token=value" }, "/cloudGateways/oci-litellm/baseUrl"],
     [{ apiKeyEnv: ["sk", "inline-example"].join("-") }, "/cloudGateways/oci-litellm/apiKeyEnv"],
@@ -170,6 +172,25 @@ describe("cloud gateway admission", () => {
       { url: "/v1/models", auth: "Bearer fixture-authorization" },
     ]);
   });
+
+  it.each(["https://example.invalid", "http://@127.0.0.1:4000"])(
+    "refuses unsafe gateway URL %s even when handed a preloaded policy",
+    async (url) => {
+      const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetch);
+      try {
+        const preloaded: Policy = {
+          ...cloneDefault(),
+          cloudGateways: { "oci-litellm": { baseUrl: url } },
+        };
+        const verdict = await prepareMeteredOpencode(preloaded, [{ ...candidate, harness: "opencode" }], { roots: [] });
+        expect(verdict(candidate)).toMatch(/invalid gateway URL/);
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("uses configured probe paths under the base URL", async () => {
     configure({ baseUrl: `${baseUrl}/proxy/`, healthPath: "/ready", modelsPath: "/inventory" });
