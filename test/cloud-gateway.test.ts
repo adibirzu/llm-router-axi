@@ -269,6 +269,29 @@ describe("cloud gateway admission", () => {
     }
   });
 
+  it("keeps the LiteLLM binding when a project declares a generic OpenCode lane", async () => {
+    fixture();
+    const scoped = policy({ baseUrl });
+    sandbox.writePolicy({
+      ...scoped,
+      projects: {
+        ...scoped.projects,
+        unrelated: { candidates: [{ harness: "opencode", provider: "opencode" }, fallback] },
+      },
+    });
+    const telemetry = sandbox.writeJson("generic-subscription.json", usage([fresh("opencode", 80)]));
+    health = 503;
+    const result = await run([
+      "check", "--harness", "opencode", "--model", model, "--project", "unrelated",
+      "--usage-json", telemetry, "--now", NOW, "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output)).toMatchObject({
+      requested: { provider: "litellm-cloud" },
+      reason: expect.stringMatching(/health.*503/i),
+    });
+  });
+
   it("consistently gates an override and Orca worker on health and provider cooldown", async () => {
     configure();
     const telemetry = fixture();

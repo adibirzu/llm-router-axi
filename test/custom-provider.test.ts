@@ -181,6 +181,28 @@ describe("custom provider admission", () => {
     expect(JSON.parse(excluded.output)).toMatchObject({ provider: "codex" });
   });
 
+  it("keeps configured custom models scoped when another project declares a generic OpenCode lane", async () => {
+    configure();
+    const scoped = policy();
+    sandbox.writePolicy({
+      ...scoped,
+      projects: {
+        ...scoped.projects,
+        unrelated: { candidates: [{ harness: "opencode", provider: "opencode" }, fallback] },
+      },
+    });
+    const telemetry = sandbox.writeJson("generic-subscription.json", usage([fresh("opencode", 80)]));
+    const result = await run([
+      "check", "--harness", "opencode", "--model", model, "--project", "unrelated",
+      "--usage-json", telemetry, "--now", NOW, "--json",
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.output)).toMatchObject({
+      requested: { provider: "opencode-custom" },
+      reason: expect.stringMatching(/project/i),
+    });
+  });
+
   it("checks project scope and provider cooldown at check, launch, and Orca worker-start", async () => {
     const telemetry = configure();
     const child = join(sandbox.dir(), "mock-opencode");
