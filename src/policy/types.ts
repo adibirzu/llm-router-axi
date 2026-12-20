@@ -66,6 +66,11 @@ export interface Candidate {
   /** Name of a `privateGateways` entry this candidate routes through. */
   privateGateway?: string;
   /**
+   * Explicit http(s) loopback or Tailscale endpoint backing a `provider: "local"`
+   * candidate whose model uses a non-reserved prefix (such as `deepseek/`).
+   */
+  localEndpoint?: string;
+  /**
    * Restrict this candidate to isolated (Orca worktree) working directories.
    * Required before `approvalPolicy` may be `"auto-approve"`.
    */
@@ -293,6 +298,11 @@ export interface DailyAccountSettings {
    * refused rather than mis-accounted.
    */
   allowRollingOnly?: boolean;
+  /**
+   * Optional tighter daily ceiling enforced when the account falls back to a
+   * rolling-proxy denominator under `allowRollingOnly: true`.
+   */
+  rollingFallbackMaxPercent?: number;
   /** Explicit opt-in to unlimited/metered-on-demand telemetry. */
   allowUnbounded?: boolean;
 }
@@ -346,12 +356,49 @@ export interface LocalGatewaySettings {
   timeoutMs?: number;
 }
 
+export interface ProviderGuardSettings {
+  /** Per-provider reserve floor (0..99); composes with project overrides via max(). */
+  reservePercent?: number;
+  /** Reserve provider for explicit advanced escalation only. */
+  advancedOnly?: boolean;
+  /** Hard allowlist of task kinds that may route to this provider. */
+  allowedKinds?: Kind[];
+  /** Allowed task difficulties (defaults to ["hard"] when advancedOnly is true). */
+  allowedDifficulties?: Difficulty[];
+  /** Allowed seats (defaults to ["lead"] when advancedOnly is true). */
+  allowedSeats?: Seat[];
+  /** Whether this provider may appear in fallback lists or route chain moves. */
+  allowInFallback?: boolean;
+}
+
+export interface AutoDiscoverySettings {
+  enabled: boolean;
+  /** Where discovered candidates merge into matching lanes (default prepend). */
+  position?: "prepend" | "append";
+  /** Task kinds eligible for auto-discovered candidates (default ["ship", "scout"]). */
+  kinds?: Kind[];
+  /** Seats eligible for auto-discovered candidates (default ["worker", "router"]). */
+  seats?: Seat[];
+  /** Include local/Tailscale models from usage-axi discovery and fallback policies. */
+  includeLocalModels?: boolean;
+  /** Include local/Tailscale models from OpenCode JSONC config (default true). */
+  includeOpencodeConfig?: boolean;
+  /** Include discovered cline harness availability (default true). */
+  includeCline?: boolean;
+  /** Mark discovered candidates worktreeOnly: true (default true). */
+  worktreeOnly?: boolean;
+  /** Optional default effort attached to discovered candidates. */
+  effort?: Effort;
+}
+
 export interface Policy {
   $schema?: string;
   version: 1;
   routing: RoutingSettings;
   capacity: CapacitySettings;
   pools: PoolSettings;
+  providers?: Record<string, ProviderGuardSettings>;
+  autoDiscovery?: AutoDiscoverySettings;
   spendPriority: SpendPrioritySettings;
   candidateGroups: Record<string, Candidate[]>;
   projects?: Record<string, ProjectRouting>;

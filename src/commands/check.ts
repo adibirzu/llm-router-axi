@@ -13,6 +13,7 @@ import {
 } from "../daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
+import { buildProviderReserveMap, effectiveProviderReserve } from "../provider-guards.js";
 import { loadEffectivePolicy, resolveLaneCandidates, stateDir } from "../policy/index.js";
 import { preparePrivateGateways } from "../private-gateway.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
@@ -127,6 +128,7 @@ export function evaluateExplicitAdmissionGates(
     now,
     ...(project !== undefined ? { project } : {}),
     reserve,
+    reservePercent: effectiveProviderReserve(policy, profile.provider),
     ...(taskId !== undefined ? { taskId } : {}),
   });
   if (!gate.ok) {
@@ -211,6 +213,7 @@ export async function checkCommand(args: string[]): Promise<string> {
       now,
       ...(project !== undefined ? { project } : {}),
       reserve: false,
+      reservePercent: effectiveProviderReserve(policy, pair.profile.provider),
     }).ok;
   });
   const settings = {
@@ -242,10 +245,15 @@ export async function checkCommand(args: string[]): Promise<string> {
       });
     }
   });
+  const providerReservePercent = buildProviderReserveMap(
+    policy,
+    profiles.map((profile) => profile.provider),
+  );
   const evaluated = withStateLock(() => {
     const state = loadState();
     const requested = selectProfiles({
       profiles: [profiles[0] as EngineProfile], quota, settings, now, state, home: homeDir(), ranks: [0],
+      providerReservePercent,
       localRefusal,
       privateGatewayRefusalFor,
       localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),
@@ -272,6 +280,7 @@ export async function checkCommand(args: string[]): Promise<string> {
           state: gatedState,
           home: homeDir(),
           ranks: alternatives.map((_, index) => index),
+          providerReservePercent,
           localRefusal,
           privateGatewayRefusalFor,
           localRefusalFor: (profile) => localGatewayRefusal(localGateway, profile),

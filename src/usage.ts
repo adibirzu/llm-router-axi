@@ -5,8 +5,10 @@ import { dirname, join } from "node:path";
 import { stateDir } from "./policy/index.js";
 import type { Candidate, Policy } from "./policy/types.js";
 import { identityRefusal } from "./dispatch-profiles.js";
+import { collectVerifiedLocalModels } from "./local-discovery.js";
 import {
   LOCAL_PROVIDER,
+  resolveProviderRow,
   type EngineProfile,
   type QuotaProvider,
   type QuotaRead,
@@ -125,8 +127,7 @@ function usageProvider(
   quota: QuotaRead,
   providerName: string,
 ): QuotaProvider | undefined {
-  if (!quota.available) return undefined;
-  return quota.data.providers.find((item) => item?.provider === providerName);
+  return resolveProviderRow(quota, providerName);
 }
 
 /**
@@ -291,7 +292,10 @@ export function candidateToProfile(
   quota: QuotaRead,
 ): { profile: EngineProfile } | { error: string } {
   // Provider identity is the router's job: native harnesses resolve by name.
-  const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model);
+  const refusal = identityRefusal(candidate.harness, candidate.provider, candidate.model, {
+    ...(candidate.localEndpoint !== undefined ? { localEndpoint: candidate.localEndpoint } : {}),
+    verifiedLocalModels: collectVerifiedLocalModels(quota),
+  });
   if (refusal) return { error: refusal };
   if (!candidate.provider) {
     return {

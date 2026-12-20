@@ -40,7 +40,8 @@
       "free": "opencode",
       "goWindows": [
         "rolling",
-        "weekly"
+        "weekly",
+        "monthly"
       ]
     }
   },

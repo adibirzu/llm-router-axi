@@ -73,7 +73,7 @@ export type PolicyRead =
 
 export function readPolicyFile(
   path: string,
-  options?: { noFollow?: boolean },
+  options?: { noFollow?: boolean; deferLocalPrefixCheck?: boolean },
 ): PolicyRead {
   let raw: string;
   if (options?.noFollow) {
@@ -150,7 +150,9 @@ export function readPolicyFile(
     };
   }
 
-  const result = validatePolicy(parsed);
+  const result = validatePolicy(parsed, {
+    ...(options?.deferLocalPrefixCheck ? { deferLocalPrefixCheck: true } : {}),
+  });
   if (!result.ok) {
     return {
       ok: false,
@@ -177,7 +179,7 @@ function readDefaultPolicyAt(path: string): PolicyRead {
 
 export function loadEffectivePolicy(
   env: Env = process.env,
-  options?: { noFollow?: boolean },
+  options?: { noFollow?: boolean; deferLocalPrefixCheck?: boolean },
 ): PolicyRead {
   const path = configPath(env);
   if (options?.noFollow) {

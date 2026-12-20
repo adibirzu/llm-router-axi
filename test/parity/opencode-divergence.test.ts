@@ -88,7 +88,7 @@ function opencodeGoQuota(): unknown {
         windows: [
           { id: "rolling", percentRemaining: 89 },
           { id: "weekly", percentRemaining: 51 },
-          { id: "monthly", percentRemaining: 4 },
+          { id: "monthly", percentRemaining: 64 },
         ],
         quotaSemantics: {
           status: "unknown",

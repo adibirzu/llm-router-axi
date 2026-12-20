@@ -9,6 +9,7 @@ import { evaluateGauges, llamaSlotRefusal, mergeGauges } from "../capacity.js";
 import { applyAfterExpiry, cancelReservationSafely } from "../daily-ceiling.js";
 import { localGatewayRefusal, prepareLocalGateway, type LocalGatewayVerdict } from "../local-gateway.js";
 import { countHarnessWorkers } from "../machine.js";
+import { buildProviderReserveMap } from "../provider-guards.js";
 import { loadEffectivePolicy } from "../policy/index.js";
 import type { Candidate, Harness, Policy } from "../policy/types.js";
 import { launchPrivateGateway, PrivateGatewayLaunchError } from "../private-gateway-launcher.js";
@@ -525,6 +526,7 @@ export async function launchCommand(args: string[]): Promise<string> {
       state,
       home: homeDir(),
       ranks: [0],
+      providerReservePercent: buildProviderReserveMap(policy, [profile.provider]),
       localRefusal,
       // For private launch, launchPrivateGateway owns the authoritative single-snapshot
       // credential, isolation, lease, and /models gate immediately below.

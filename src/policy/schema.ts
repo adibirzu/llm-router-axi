@@ -187,7 +187,7 @@ export const POLICY_SCHEMA = {
               minItems: 1,
               items: { type: "string", minLength: 1 },
               description:
-                "Window ids the paid Go pool is priced on (quota-axi cannot claim the opencode-go windows jointly bind, so the doctrine names them, as agy gemini does).",
+                "Window ids the paid Go pool is priced on (default [\"rolling\", \"weekly\", \"monthly\"]). quota-axi cannot claim the opencode-go windows jointly bind, so the doctrine names them explicitly; including monthly blocks routing when the monthly allowance hits 0%.",
             },
           },
         },
@@ -216,6 +216,66 @@ export const POLICY_SCHEMA = {
             "When true, a candidate with a known spendPriority outranks one without.",
         },
       },
+    },
+    providers: {
+      type: "object",
+      propertyNames: {
+        minLength: 1,
+        not: { enum: ["__proto__", "constructor", "prototype"] },
+      },
+      additionalProperties: { $ref: "#/definitions/providerGuard" },
+      description:
+        "Optional per-provider conservation guards (reservePercent, advancedOnly, allowedKinds/Difficulties/Seats, allowInFallback).",
+    },
+    autoDiscovery: {
+      type: "object",
+      additionalProperties: false,
+      required: ["enabled"],
+      properties: {
+        enabled: {
+          type: "boolean",
+          description:
+            "When true, dynamically merge discovered local/Tailscale OpenCode models and cline harness metadata into matching lanes (fail-soft when absent).",
+        },
+        position: {
+          enum: ["prepend", "append"],
+          description:
+            "Where discovered candidates are merged into matching lanes (default prepend; preserves noFallback privateGateway primaries at index 0).",
+        },
+        kinds: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { enum: ["ship", "scout", "review", "architecture", "admin"] },
+          description: "Task kinds eligible for auto-discovered candidates (default [\"ship\", \"scout\"]).",
+        },
+        seats: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { enum: ["router", "lead", "worker", "critic", "scribe", "grader"] },
+          description: "Seats eligible for auto-discovered candidates (default [\"worker\", \"router\"]).",
+        },
+        includeLocalModels: {
+          type: "boolean",
+          description: "Include verified local/Tailscale models from usage-axi discovery and fallback policies (default true).",
+        },
+        includeOpencodeConfig: {
+          type: "boolean",
+          description: "Include verified local/Tailscale models from OpenCode JSONC config (default true).",
+        },
+        includeCline: {
+          type: "boolean",
+          description: "Include discovered cline harness candidates when available (default true).",
+        },
+        worktreeOnly: {
+          type: "boolean",
+          description: "Restrict auto-discovered candidates to isolated worktrees (default true).",
+        },
+        effort: { $ref: "#/definitions/effort" },
+      },
+      description:
+        "Optional self-discovery autorouting settings consuming usage-axi discovery metadata and OpenCode JSONC local/Tailscale models.",
     },
     candidateGroups: {
       type: "object",
@@ -422,6 +482,56 @@ export const POLICY_SCHEMA = {
     },
   },
   definitions: {
+    providerGuard: {
+      type: "object",
+      additionalProperties: false,
+      minProperties: 1,
+      properties: {
+        reservePercent: {
+          type: "integer",
+          minimum: 0,
+          maximum: 99,
+          description:
+            "Per-provider reserve floor (0..99). Composes strictly with project reservePercent via max().",
+        },
+        advancedOnly: {
+          type: "boolean",
+          description:
+            "When true, reserve this provider for explicit advanced escalation (defaults to architecture/admin at hard difficulty, or lead seat at hard difficulty, unless --allow-advanced is passed).",
+        },
+        allowedKinds: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { enum: ["ship", "scout", "review", "architecture", "admin"] },
+          description:
+            "Hard allowlist of task kinds that may route to this provider (not lifted by --allow-advanced).",
+        },
+        allowedDifficulties: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { enum: ["easy", "medium", "hard"] },
+          description:
+            "Allowed task difficulties (defaults to [\"hard\"] when advancedOnly is true).",
+        },
+        allowedSeats: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { enum: ["router", "lead", "worker", "critic", "scribe", "grader"] },
+          description:
+            "Allowed seats for route --seat (defaults to [\"lead\"] when advancedOnly is true).",
+        },
+        allowInFallback: {
+          type: "boolean",
+          description:
+            "Whether this provider may appear in fallback lists or route chain moves (defaults to false when advancedOnly is true).",
+        },
+      },
+      description:
+        "Per-provider conservation guard controlling reserve floor, allowed kinds/difficulties/seats, and fallback participation.",
+    },
     effort: { enum: ["low", "medium", "high", "xhigh"] },
     harness: {
       enum: [
@@ -459,6 +569,12 @@ export const POLICY_SCHEMA = {
           minLength: 1,
           description:
             "Name of a `privateGateways` entry this candidate routes through.",
+        },
+        localEndpoint: {
+          type: "string",
+          minLength: 1,
+          description:
+            "Explicit http(s) loopback or Tailscale (100.64.0.0/10 or fd7a:115c:a1e0::/48) endpoint backing a provider local model with a non-reserved prefix (e.g. deepseek/). Must carry no credentials, query, or fragment.",
         },
         worktreeOnly: {
           type: "boolean",
@@ -555,7 +671,14 @@ export const POLICY_SCHEMA = {
         allowRollingOnly: {
           type: "boolean",
           description:
-            "Explicit opt-in to rolling-only telemetry. Absent or false fails closed when the account exposes no fixed-reset cycle window.",
+            "Explicit opt-in to rolling-only telemetry when no fixed >=24h cycle window exists. Absent or false fails closed (rolling_window_unsupported, remainingDailyPercent 0, admissible false).",
+        },
+        rollingFallbackMaxPercent: {
+          type: "number",
+          exclusiveMinimum: 0,
+          maximum: 100,
+          description:
+            "Optional tighter daily ceiling percentage enforced whenever an account is metered on a rolling-proxy denominator (allowRollingOnly: true).",
         },
         allowUnbounded: {
           type: "boolean",

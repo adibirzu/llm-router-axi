@@ -68,6 +68,10 @@ export const DESCRIPTOR_FLAGS: FlagSpec[] = [
     description: "Lift the xhigh loop guard for this route (a benchmark run)",
   },
   {
+    name: "--allow-advanced",
+    description: "Explicitly authorize advancedOnly providers on allowed kinds/seats at non-default difficulties",
+  },
+  {
     name: "--usage-json",
     value: "path",
     description: "Read usage telemetry from this file instead of usage-axi",
@@ -99,6 +103,7 @@ export interface Descriptor {
   target: LaneTarget;
   excludeFamilies: Family[];
   allowXhigh: boolean;
+  allowAdvanced: boolean;
   surface?: (typeof SURFACE_VALUES)[number];
   project?: string;
   usageJson?: string;
@@ -149,6 +154,7 @@ export function parseDescriptor(
     target,
     excludeFamilies: parseFamilies(values.get("--exclude-family")),
     allowXhigh: booleans.has("--allow-xhigh"),
+    allowAdvanced: booleans.has("--allow-advanced"),
     ...(surface ? { surface } : {}),
     ...(project !== undefined ? { project } : {}),
     ...(usageJson ? { usageJson } : {}),

@@ -56,7 +56,9 @@ Top-level routing keys are listed below. The schema rejects unknown keys.
 | `version` | Schema version, currently `1`. |
 | `routing` | `reservePercent` (20), `cooldownSeconds` (1800), `telemetryMaxAgeSeconds` (300), `maxFallbacks` (4), optional `allowXhighInLoops` (false, §2.7). |
 | `capacity` | `agentCeiling` (10, 1-256), `oneSuiteAtATime` (true, legacy alias), `maxConcurrentSuites` (1, 1-32), `memoryFreeReservePercent` (**10**), `maxLoadPerCore` (2, 0-128), `llamaParallel` (2, 1-64), `memoryPressureMax` (`warn`), `maxSwapUsedPercent` (`null`). The bounds are the schema ceilings; the shipped default keeps conservative values. |
-| `pools` | Split-pool window ids: cursor `auto_usage`/`api_usage`, agy `gemini_5h`/`gemini_weekly` vs `claude_gpt_5h`/`claude_gpt_weekly`, opencode `opencode-go`/`opencode`. |
+| `pools` | Split-pool window ids: cursor `auto_usage`/`api_usage`, agy `gemini_5h`/`gemini_weekly` vs `claude_gpt_5h`/`claude_gpt_weekly`, opencode `opencode-go`/`opencode` (default `goWindows`: `["rolling", "weekly", "monthly"]`). |
+| `providers` | Optional per-provider conservation guards (`reservePercent`, `advancedOnly`, `allowedKinds`, `allowedDifficulties`, `allowedSeats`, `allowInFallback`). |
+| `autoDiscovery` | Optional self-discovery autorouting (`enabled`, `position`, `kinds`, `seats`, `includeLocalModels`, `includeOpencodeConfig`, `includeCline`, `worktreeOnly`, `effort`). |
 | `spendPriority` | `weight`, `tieBreaker` (`least-recent-use` \| `declared-order`), `preferKnown`, and optional `preferExpiring`. |
 | `candidateGroups` | Named, ordered candidate lists. |
 | `projects` | Optional overrides keyed by project slug (lowercase names joined by `-` or `.`, such as `pentforge.app`). |
@@ -262,10 +264,16 @@ is local. The rule is positive, not a list of known cloud routes, and
 - **A model id is required.** An omitted or blank one is refused with
   `provider local requires a model id`: with no `--model`, the harness would
   launch on whatever default it is configured with, which may be a cloud one.
-- **At most one prefix, and only a local gateway.** `local/`, `litellm/`,
-  `vllm/`, `ollama/`, and `lmstudio/` are accepted. Any other prefix
-  (`openrouter/`, `opencode-go/`, `openai/`, ...) and any second prefix
-  (`litellm/openai/...`) is refused with
+- **At most one prefix, and only a local gateway or verified local endpoint.**
+  `local/`, `litellm/`, `vllm/`, `ollama/`, and `lmstudio/` are accepted
+  unconditionally. Non-reserved single-segment prefixes (such as `deepseek/`)
+  are accepted only when backed by a credential-free loopback or Tailscale
+  (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) `localEndpoint`, OpenCode JSONC
+  config (`providers`/`provider` with enabled model), or `usage-axi` discovery
+  inventory. Reserved cloud prefixes (`opencode-go/`, `opencode/`, `anthropic/`,
+  `openai/`, `google/`, `xai/`, `cursor/`, `claude/`, `codex/`, `agy/`,
+  `openrouter/`), any unbacked prefix, and any second prefix
+  (`litellm/openai/...`) are refused with
   `provider local cannot run a metered model (<prefix>/ prefix)`.
 - **Not a cloud vendor's name.** The name, bare or behind a local prefix, is
   read by the same recognizer that assigns vendor families (§2.7), together

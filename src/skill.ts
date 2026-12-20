@@ -68,11 +68,44 @@ An optional \`seats\` block adds seat lanes (\`router\`, \`lead\`, \`worker\`,
 \`critic\`, \`scribe\`, \`grader\`) for \`route --seat\`. Each seat declares an
 effort, an optional \`effortCap\`, a candidate chain, and optional per-difficulty
 \`tiers\`. A policy without \`seats\` routes by kind only. A candidate with
-\`provider: "local"\` (harness \`opencode\` or \`local\`) is the unmetered local
-gateway: it needs no quota telemetry and is held back only by a cooldown or a
-full llama.cpp slot pool. It must name a model that is plainly local: no
-prefix or a local-gateway one, and not a cloud vendor's model name. \`examples/policy.neon-pstack.json\` is a complete
-seat policy to copy from.
+\`provider: "local"\` (harness \`opencode\`, \`cline\`, or \`local\`) is the
+unmetered local gateway: it needs no quota telemetry and is held back only by a
+cooldown or a full llama.cpp slot pool. It must name a model that is plainly
+local: no prefix, a local-gateway prefix (\`local/\`, \`litellm/\`, \`vllm/\`,
+\`ollama/\`, \`lmstudio/\`), or a non-reserved prefix (such as \`deepseek/\`)
+explicitly backed by a loopback/Tailscale \`localEndpoint\`, OpenCode JSONC
+config, or \`usage-axi\` discovery inventory, and never a cloud vendor's model
+name or reserved cloud prefix. \`examples/policy.neon-pstack.json\` is a
+complete seat policy to copy from.
+
+An optional top-level \`providers\` block declares per-provider conservation
+guards (\`reservePercent\`, \`advancedOnly\`, \`allowedKinds\`,
+\`allowedDifficulties\`, \`allowedSeats\`, \`allowInFallback\`). Reserve floors
+compose strictly with project overrides via \`max()\`. An \`advancedOnly\`
+provider is reserved for explicit advanced escalation (default
+\`architecture\`/\`admin\` at \`hard\` difficulty, or \`lead\` seat at \`hard\`,
+unless \`--allow-advanced\` is passed; \`allowedKinds\` remains a hard
+allowlist) and is excluded from \`fallbacks[]\` and \`route chain\` moves.
+
+\`cline\` is a first-class harness and provider across \`policy validate\`,
+\`route\`, \`explain\`, \`select\`, \`check\`, and \`orca-worker-guard\`, honoring
+project \`excludeHarnesses\` fences. An optional \`autoDiscovery\` block
+(\`enabled\`, \`position\`, \`kinds\`, \`seats\`, \`includeLocalModels\`,
+\`includeOpencodeConfig\`, \`includeCline\`, \`worktreeOnly\`, \`effort\`)
+merges verified local/Tailscale OpenCode models and discovered \`cline\`
+availability from \`usage-axi\` (and \`routing.fallbackPolicies\`) into matching
+lanes and fails soft when metadata is absent.
+
+OpenCode Go defaults \`pools.opencode.goWindows\` to
+\`["rolling", "weekly", "monthly"]\`, so \`monthly: 0%\` blocks Go lanes unless
+overridden. Telemetry resolution prefers fresh non-\`cacheStale\` OpenUsage rows
+(including \`provider@account\`) over empty/error fallback rows while staying
+conservative across multiple accounts and fail-closed when every source is bad.
+In \`daily-status\`, refused accounts (including \`rolling_window_unsupported\`)
+report \`admissible: false\` and \`remainingDailyPercent: 0\`, never full daily
+headroom; fixed cycles cap remaining daily percent by \`cycleRemainingPercent\`,
+and opt-in \`allowRollingOnly: true\` accepts an optional tighter
+\`rollingFallbackMaxPercent\`.
 
 The same file carries the in-run step-down doctrine under \`modelFallback\`
 (harness to ordered model ids), \`fallbackLanes\` (lane order), and
@@ -147,6 +180,8 @@ of the lead or worker decision. When nothing remains the route fails closed
 with \`NO_ELIGIBLE_CANDIDATE\`. The loop seats (\`lead\`, \`worker\`, \`critic\`)
 step an \`xhigh\` effort down to \`high\` and refuse an xhigh model unless
 \`--allow-xhigh\` or policy \`routing.allowXhighInLoops\` lifts the guard.
+\`--allow-advanced\` authorizes \`advancedOnly\` providers on allowed kinds/seats
+at non-default difficulties (\`allowedKinds\` remains a hard allowlist).
 \`--mcp-mode none|project\` defaults to \`none\` on a seat route. In \`none\`,
 \`--flags\` appends the harness's zero-MCP launch flags after the fm-spawn
 flags: \`--strict-mcp-config\` for claude, \`--disable plugins\` for codex plus

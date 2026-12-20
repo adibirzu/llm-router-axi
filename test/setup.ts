@@ -18,3 +18,9 @@ process.env.LLM_ROUTER_MACHINE_JSON = fileURLToPath(
  * path sets `LLM_ROUTER_LLAMA_SLOTS_URL`/`LLM_ROUTER_LLAMA_SLOTS_BUSY` itself.
  */
 process.env.LLM_ROUTER_LLAMA_SLOTS_URL = "off";
+
+/**
+ * Keep tests hermetic from any operator `~/.config/opencode/opencode.jsonc`.
+ * Tests that verify OpenCode config discovery point this env var at a fixture.
+ */
+process.env.LLM_ROUTER_OPENCODE_CONFIG = "off";

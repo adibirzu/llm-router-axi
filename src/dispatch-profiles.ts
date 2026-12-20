@@ -3,6 +3,11 @@ import { createHash } from "node:crypto";
 import { AxiError } from "axi-sdk-js";
 
 import { modelFamilies, SELF_HOSTABLE_FAMILIES } from "./families.js";
+import {
+  collectVerifiedLocalModels,
+  isLocalOrTailscaleUrl,
+  RESERVED_CLOUD_PREFIXES,
+} from "./local-discovery.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
@@ -43,6 +48,7 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  "cline",
   "mistral",
   LOCAL_PROVIDER,
 ]);
@@ -79,28 +85,61 @@ export function nativeCompatible(harness: string, provider: string): boolean {
  */
 const LOCAL_GATEWAY_PREFIXES = ["local", "litellm", "vllm", "ollama", "lmstudio"];
 
+export interface LocalIdentityOptions {
+  /** Explicit loopback or Tailscale endpoint backing a non-reserved prefix. */
+  localEndpoint?: string;
+  /** Pre-collected lowercased local model ids verified by OpenCode config or discovery. */
+  verifiedLocalModels?: ReadonlySet<string>;
+}
+
+const LOCAL_ENDPOINT_REFUSAL =
+  "localEndpoint must be an http(s) loopback or Tailscale (100.64.0.0/10) URL without credentials";
+
 /**
  * Why a model id is not a local model, or null when it is. The local
  * provider is never priced, so this is a positive rule rather than a list of
  * known cloud routes: a model must be named (an omitted one would leave the
  * harness on whatever default it is configured with), it may sit behind one
- * local-gateway prefix and no other, and its name may not point at any
- * family but `local` or a self-hostable one: the open-weight Mistral and GLM
- * lines (`ministral`, `devstral`, `mixtral`, `mistral-small`, `zai-glm-*`)
- * are routinely served from local gateways, so they stay admissible here.
- * The name is read by the same recognizer that assigns vendor families, so
- * `o3` or `opus-5-5` is as much a cloud model here as it is when a critic is
- * chosen.
+ * local-gateway prefix (or a non-reserved prefix explicitly backed by a valid
+ * loopback/Tailscale endpoint or verified discovery inventory), and its name
+ * may not point at any family but `local` or a self-hostable one: the
+ * open-weight Mistral and GLM lines (`ministral`, `devstral`, `mixtral`,
+ * `mistral-small`, `zai-glm-*`) stay admissible here. The name is read by
+ * the same recognizer that assigns vendor families, so `o3` or `opus-5-5` is
+ * as much a cloud model here as it is when a critic is chosen.
  */
-function localModelRefusal(model: string | undefined): string | null {
-  const segments = (model ?? "").trim().toLowerCase().split("/");
+function localModelRefusal(
+  model: string | undefined,
+  options?: LocalIdentityOptions,
+): string | null {
+  if (options?.localEndpoint !== undefined && !isLocalOrTailscaleUrl(options.localEndpoint)) {
+    return LOCAL_ENDPOINT_REFUSAL;
+  }
+  const trimmed = (model ?? "").trim().toLowerCase();
+  const segments = trimmed.split("/");
   const name = segments.pop() ?? "";
   if (name === "") return "provider local requires a model id";
-  const foreign = segments.find(
-    (segment, index) => index > 0 || !LOCAL_GATEWAY_PREFIXES.includes(segment),
-  );
-  if (foreign !== undefined) {
+  if (segments.length > 1) {
+    const foreign = segments.find(
+      (segment, index) => index > 0 || !LOCAL_GATEWAY_PREFIXES.includes(segment),
+    );
     return `provider local cannot run a metered model (${foreign}/ prefix)`;
+  }
+  if (segments.length === 1) {
+    const prefix = segments[0] as string;
+    if (!LOCAL_GATEWAY_PREFIXES.includes(prefix)) {
+      if (RESERVED_CLOUD_PREFIXES.has(prefix)) {
+        return `provider local cannot run a metered model (${prefix}/ prefix)`;
+      }
+      const backedByExplicitEndpoint =
+        options?.localEndpoint !== undefined && isLocalOrTailscaleUrl(options.localEndpoint);
+      if (!backedByExplicitEndpoint) {
+        const verified = options?.verifiedLocalModels ?? collectVerifiedLocalModels();
+        if (!verified.has(trimmed)) {
+          return `provider local cannot run a metered model (${prefix}/ prefix)`;
+        }
+      }
+    }
   }
   const cloud = modelFamilies(name).find((family) => !SELF_HOSTABLE_FAMILIES.has(family));
   return cloud ? `provider local cannot run a metered model (${cloud} family)` : null;
@@ -115,7 +154,11 @@ export function identityRefusal(
   harness: string,
   provider: string,
   model: string | undefined,
+  options?: LocalIdentityOptions,
 ): string | null {
+  if (options?.localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
+    return 'localEndpoint is only valid when provider is "local"';
+  }
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;
   }
@@ -132,7 +175,7 @@ export function identityRefusal(
     // fm-spawn follow-up, not implemented here).
     return "native harness mistral-vibe requires an explicit model pin";
   }
-  return provider === LOCAL_PROVIDER ? localModelRefusal(model) : null;
+  return provider === LOCAL_PROVIDER ? localModelRefusal(model, options) : null;
 }
 
 export interface DispatchProfile {
@@ -194,7 +237,7 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
       die("each dispatch profile needs a non-empty harness");
     }
     const harness = candidate["harness"] as string;
-    for (const field of ["provider", "model", "effort", "quotaWindow"]) {
+    for (const field of ["provider", "model", "effort", "quotaWindow", "localEndpoint"]) {
       if (Object.hasOwn(candidate, field)) {
         const fieldValue = candidate[field];
         if (typeof fieldValue !== "string" || !fieldValue) {
@@ -226,7 +269,17 @@ export function parseDispatchProfiles(input: string): DispatchProfile[] {
     if (!provider || !DISPATCH_PROVIDERS.has(provider)) {
       die(`provider identity is unresolved or unsupported for harness ${harness}`);
     }
-    const refusal = identityRefusal(harness, provider, model);
+    const localEndpoint =
+      typeof candidate["localEndpoint"] === "string" ? (candidate["localEndpoint"] as string) : undefined;
+    if (localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
+      die('localEndpoint is only valid when provider is "local"');
+    }
+    const refusal = identityRefusal(
+      harness,
+      provider,
+      model,
+      localEndpoint !== undefined ? { localEndpoint } : undefined,
+    );
     if (refusal) die(refusal);
     const effort =
       typeof candidate["effort"] === "string" ? (candidate["effort"] as string) : undefined;
