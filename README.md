@@ -159,6 +159,44 @@ flags do cover: `complete` (claude), `named` (codex with `--mcp-servers`),
 is present, Claude Code refuses to start with `--strict-mcp-config`, so the
 zero-MCP launch fails there instead of running.
 
+
+### Metered LiteLLM for OpenCode
+
+Add these entries to your policy to route an AetherOps worker through LiteLLM.
+
+```json
+{
+  "cloudGateways": {
+    "oci-litellm": {
+      "baseUrl": "http://127.0.0.1:4000",
+      "apiKeyEnv": "LITELLM_API_KEY",
+      "allowedPrefixes": ["oci-grok/"]
+    }
+  },
+  "projects": {
+    "aetherops": {
+      "preferExpiring": false,
+      "candidates": [
+        {
+          "harness": "opencode",
+          "provider": "litellm-cloud",
+          "model": "oci-grok/xai.grok-4.7",
+          "cloudGateway": "oci-litellm"
+        },
+        "workers"
+      ]
+    }
+  }
+}
+```
+
+Configure `oci-grok` in OpenCode to use the same gateway and supply the key
+in the named environment variable. Run
+`llm-router-axi route --project aetherops --flags` for the ship/medium lane.
+The router checks health, model availability, OpenCode worker count, and
+the `litellm-cloud` cooldown. A refused gateway allows the next eligible
+candidate in the chain. LiteLLM bills this usage independently of OpenCode Go.
+
 ## Commands
 
 ```sh

@@ -78,6 +78,17 @@ config, or \`usage-axi\` discovery inventory, and never a cloud vendor's model
 name or reserved cloud prefix. \`examples/policy.neon-pstack.json\` is a
 complete seat policy to copy from.
 
+For metered cloud models through LiteLLM, declare an OpenCode candidate with
+\`provider: "litellm-cloud"\`, \`model: "oci-grok/xai.grok-4.7"\`, and
+\`cloudGateway: "oci-litellm"\`. Declare \`cloudGateways.oci-litellm\` with
+\`baseUrl: "http://127.0.0.1:4000"\`, optional
+\`apiKeyEnv: "LITELLM_API_KEY"\`, and \`allowedPrefixes: ["oci-grok/"]\`.
+Configure the corresponding OpenCode provider separately. Admission requires
+gateway health, the listed model, readable OpenCode workers below the cap,
+and an inactive provider cooldown. OpenCode Go quota is independent.
+\`route --project aetherops --flags\` uses that project's ship/medium lane
+when the candidate is in its chain.
+
 An optional top-level \`providers\` block declares per-provider conservation
 guards (\`reservePercent\`, \`advancedOnly\`, \`allowedKinds\`,
 \`allowedDifficulties\`, \`allowedSeats\`, \`allowInFallback\`). Reserve floors

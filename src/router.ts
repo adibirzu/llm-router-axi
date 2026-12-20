@@ -17,6 +17,7 @@ import {
   collectVerifiedLocalModels,
   discoverLaneCandidates,
 } from "./local-discovery.js";
+import type { CloudGatewayRefusalFor } from "./cloud-gateway.js";
 import { localGatewayRefusal, type LocalGatewayVerdict } from "./local-gateway.js";
 import { countHarnessWorkers, type MachineGauges } from "./machine.js";
 import {
@@ -169,6 +170,7 @@ type RouteLaneParams = LaneTarget & {
    * it. Absent means no private-gateway candidate is expected.
    */
   privateGatewayRefusals?: ReadonlyMap<string, string | null>;
+  cloudGatewayRefusalFor?: CloudGatewayRefusalFor;
   /** Persist a daily-ceiling reservation for the admitted candidate. */
   reserve?: boolean;
   /** Task id recorded on the reservation. */
@@ -453,6 +455,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       }
       return params.privateGatewayRefusals.get(profile.privateGateway);
     },
+    ...(params.cloudGatewayRefusalFor ? { cloudGatewayRefusalFor: params.cloudGatewayRefusalFor } : {}),
     ...(params.localGateway ? { localRefusalFor: (profile: EngineProfile) => localGatewayRefusal(params.localGateway as LocalGatewayVerdict, profile) } : {}),
     ...(unknownQuota.size > 0 ? { unknownQuota } : {}),
   };

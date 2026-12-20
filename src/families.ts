@@ -138,9 +138,10 @@ export interface CandidateIdentity {
 export function candidateFamilies(identity: CandidateIdentity): Family[] {
   const named = familiesIn([identity.model], MODEL_VENDOR_BY_NAME);
   const served = named.length > 0 ? named : familiesIn(identity.pools ?? [], MODEL_VENDOR_BY_NAME);
+  const providerFamily = identity.provider === "litellm-cloud" ? undefined : identity.provider;
   return [
     ...new Set([
-      ...familiesIn([identity.harness, identity.provider], FAMILY_BY_ALIAS),
+      ...familiesIn([identity.harness, providerFamily], FAMILY_BY_ALIAS),
       ...served,
     ]),
   ];

@@ -1,0 +1,102 @@
+import { isLocalOrTailscaleUrl } from "./local-discovery.js";
+import { fetchGatewayHealth, fetchGatewayModels } from "./local-gateway.js";
+import { countHarnessWorkers, type MachineGauges } from "./machine.js";
+import type { Candidate, CloudGatewayConfig, Policy } from "./policy/types.js";
+import { CLOUD_PROVIDER, type EngineProfile } from "./selector.js";
+
+const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_TIMEOUT_MS = 3000;
+
+export type CloudGatewayRefusalFor = (profile: EngineProfile) => string | null;
+type ModelRefusal = (model: string) => string | null;
+
+export function isCloudProbePath(path: string): boolean {
+  return path.startsWith("/") && !path.startsWith("//") && !/[\\?#\s]/.test(path);
+}
+
+export function cloudModelAllowed(config: CloudGatewayConfig, model: string): boolean {
+  const models = config.allowedModels ?? [];
+  const prefixes = config.allowedPrefixes ?? [];
+  return (models.length === 0 && prefixes.length === 0) ||
+    models.includes(model) || prefixes.some((prefix) => model.startsWith(prefix));
+}
+
+function gatewayConfig(policy: Policy, name: string | undefined): CloudGatewayConfig | undefined {
+  return name && policy.cloudGateways && Object.hasOwn(policy.cloudGateways, name)
+    ? policy.cloudGateways[name]
+    : undefined;
+}
+
+async function probeCloudGateway(
+  config: CloudGatewayConfig,
+  workers: number | null,
+  env: NodeJS.ProcessEnv,
+): Promise<ModelRefusal> {
+  if (config.enabled === false) return () => "cloud_gateway_unavailable: gateway is disabled";
+  const { baseUrl, healthPath = "/health/liveliness", modelsPath = "/v1/models" } = config;
+  if (!isLocalOrTailscaleUrl(baseUrl) || !isCloudProbePath(healthPath) || !isCloudProbePath(modelsPath)) {
+    return () => "cloud_gateway_unavailable: invalid gateway URL or probe path";
+  }
+  const key = config.apiKeyEnv ? env[config.apiKeyEnv] : undefined;
+  if (config.apiKeyEnv && !key?.trim()) {
+    return () => "cloud_gateway_unavailable: configured API key environment variable is missing or empty";
+  }
+  const maxConcurrent = config.maxConcurrent ?? DEFAULT_CONCURRENCY;
+  if (workers === null) return () => "cloud_gateway_unavailable: running opencode worker count is unreadable";
+  if (workers >= maxConcurrent) {
+    return () => `cloud_gateway_unavailable: ${workers} opencode workers already running, at the maxConcurrent cap ${maxConcurrent}`;
+  }
+
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const base = new URL(baseUrl).href.replace(/\/+$/, "");
+  const probe = {
+    validateUrl: isLocalOrTailscaleUrl,
+    ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}),
+  };
+  const health = await fetchGatewayHealth(`${base}${healthPath}`, timeoutMs, {
+    ...probe,
+    unavailable: "cloud_gateway_unavailable: health probe",
+  });
+  if (health) return () => health;
+
+  const models = await fetchGatewayModels(`${base}${modelsPath}`, timeoutMs, {
+    ...probe,
+    unavailable: "cloud_model_unavailable: models probe",
+  });
+  return (model) => {
+    if (models.refusal) return models.refusal;
+    const suffix = model.slice(model.indexOf("/") + 1);
+    return models.ids.has(model) || models.ids.has(suffix)
+      ? null
+      : "cloud_model_unavailable: candidate model is not listed by the gateway";
+  };
+}
+
+/** Probe each referenced gateway once, before entering the selection lock. */
+export async function prepareCloudGateways(
+  policy: Policy,
+  candidates: readonly Candidate[],
+  gauges: Pick<MachineGauges, "roots">,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<CloudGatewayRefusalFor> {
+  const gateways = new Map<string, CloudGatewayConfig>();
+  for (const candidate of candidates) {
+    if (candidate.provider !== CLOUD_PROVIDER || !candidate.cloudGateway) continue;
+    const config = gatewayConfig(policy, candidate.cloudGateway);
+    if (config) gateways.set(candidate.cloudGateway, config);
+  }
+  const workers = countHarnessWorkers(gauges, "opencode");
+  const verdicts = new Map(await Promise.all(
+    [...gateways].map(async ([name, config]) => [name, await probeCloudGateway(config, workers, env)] as const),
+  ));
+  return (profile) => {
+    if (profile.provider !== CLOUD_PROVIDER) return null;
+    const { cloudGateway, model } = profile;
+    if (!cloudGateway || !model?.trim()) return "cloud_gateway_unverified";
+    const config = gateways.get(cloudGateway);
+    const verdict = verdicts.get(cloudGateway);
+    if (!config || !verdict) return "cloud_gateway_unverified";
+    if (!cloudModelAllowed(config, model)) return "cloud_model_unavailable: candidate model is not allowed by the gateway";
+    return verdict(model);
+  };
+}

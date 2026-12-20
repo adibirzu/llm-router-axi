@@ -8,7 +8,7 @@ import {
   isLocalOrTailscaleUrl,
   RESERVED_CLOUD_PREFIXES,
 } from "./local-discovery.js";
-import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
+import { CLOUD_PROVIDER, LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
  * A faithful port of `fm-dispatch-select.mjs`'s `parseProfiles`/`cleanProfile`
@@ -48,6 +48,7 @@ export const DISPATCH_PROVIDERS: ReadonlySet<string> = new Set([
   "agy",
   "opencode",
   "opencode-go",
+  CLOUD_PROVIDER,
   "cline",
   "mistral",
   LOCAL_PROVIDER,
@@ -71,6 +72,7 @@ export const NATIVE_PROVIDER: ReadonlyMap<string, string> = new Map([
  * row), and it is also the client that fronts the unmetered local gateway.
  */
 export function nativeCompatible(harness: string, provider: string): boolean {
+  if (provider === CLOUD_PROVIDER) return harness === "opencode";
   const native = NATIVE_PROVIDER.get(harness);
   return (
     !native ||
@@ -158,6 +160,10 @@ export function identityRefusal(
 ): string | null {
   if (options?.localEndpoint !== undefined && provider !== LOCAL_PROVIDER) {
     return 'localEndpoint is only valid when provider is "local"';
+  }
+  if (provider === CLOUD_PROVIDER) {
+    if (harness !== "opencode") return "provider litellm-cloud requires the opencode harness";
+    if (!(model ?? "").trim()) return "provider litellm-cloud requires a model id";
   }
   if (!nativeCompatible(harness, provider)) {
     return `native harness ${harness} requires provider ${NATIVE_PROVIDER.get(harness)}`;

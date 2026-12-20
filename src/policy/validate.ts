@@ -2,7 +2,9 @@ import { Ajv, type ErrorObject } from "ajv";
 
 import { POLICY_SCHEMA } from "./schema.js";
 import { identityRefusal } from "../dispatch-profiles.js";
-import { collectVerifiedLocalModels, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
+import { cloudModelAllowed, isCloudProbePath } from "../cloud-gateway.js";
+import { CLOUD_PROVIDER } from "../selector.js";
+import { collectVerifiedLocalModels, isLocalOrTailscaleUrl, RESERVED_CLOUD_PREFIXES } from "../local-discovery.js";
 import { resolveLaneCandidates } from "./resolve.js";
 import type { Candidate, Policy } from "./types.js";
 
@@ -52,6 +54,7 @@ export function validatePolicy(
     issues.push(...checkGroupReferences(value as Policy));
     issues.push(...checkCandidateIdentities(value as Policy, options));
     issues.push(...checkPrivateGateways(value as Policy));
+    issues.push(...checkCloudGateways(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
     issues.push(...checkDailyCeiling(value as Policy));
     issues.push(...checkAdmissionHolds(value as Policy));
@@ -248,6 +251,53 @@ export function checkCandidateIdentities(
         message:
           "unknownQuota allow requires worktreeOnly: true (the unknown-quota lane is admitted only inside isolated worktrees)",
       });
+    }
+  };
+  for (const [name, group] of Object.entries(policy.candidateGroups)) {
+    group.forEach((candidate, index) => check(candidate, `/candidateGroups/${name}/${index}`));
+  }
+  forEachChainEntry(policy, (entry, path) => {
+    if (typeof entry !== "string") check(entry, path);
+  });
+  return issues;
+}
+
+function checkCloudGateways(policy: Policy): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  for (const [name, gateway] of Object.entries(policy.cloudGateways ?? {})) {
+    const path = `/cloudGateways/${name}`;
+    if (!isLocalOrTailscaleUrl(gateway.baseUrl)) {
+      issues.push({
+        path: `${path}/baseUrl`,
+        message: "must be an http(s) loopback or Tailscale URL without credentials, query, or fragment",
+      });
+    }
+    for (const field of ["healthPath", "modelsPath"] as const) {
+      const probePath = gateway[field];
+      if (probePath !== undefined && !isCloudProbePath(probePath)) {
+        issues.push({ path: `${path}/${field}`, message: "must be a gateway path beginning with a single slash" });
+      }
+    }
+  }
+
+  const check = (candidate: Candidate, path: string): void => {
+    const { cloudGateway, model } = candidate;
+    if (candidate.provider !== CLOUD_PROVIDER) {
+      if (cloudGateway !== undefined) {
+        issues.push({ path: `${path}/cloudGateway`, message: 'cloudGateway requires provider "litellm-cloud"' });
+      }
+      return;
+    }
+    if (!cloudGateway?.trim()) {
+      issues.push({ path: `${path}/cloudGateway`, message: "provider litellm-cloud requires a cloudGateway" });
+      return;
+    }
+    const gateways = policy.cloudGateways;
+    const gateway = gateways && Object.hasOwn(gateways, cloudGateway) ? gateways[cloudGateway] : undefined;
+    if (!gateway) {
+      issues.push({ path: `${path}/cloudGateway`, message: "references an unknown cloud gateway in cloudGateways" });
+    } else if (model?.trim() && !cloudModelAllowed(gateway, model)) {
+      issues.push({ path: `${path}/model`, message: "model is not allowed by the cloud gateway" });
     }
   };
   for (const [name, group] of Object.entries(policy.candidateGroups)) {

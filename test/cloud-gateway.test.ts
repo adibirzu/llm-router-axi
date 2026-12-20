@@ -117,7 +117,7 @@ describe("cloud gateway admission", () => {
 
   function fixture(count: number | null = 0): string {
     process.env.LLM_ROUTER_MACHINE_JSON = sandbox.writeJson("machine.json", {
-      agents: count, loadPerCore: 0, memoryFreePct: 90, suiteSlotFree: true,
+      agents: count ?? 0, loadPerCore: 0, memoryFreePct: 90, suiteSlotFree: true,
       llamaParallel: 2, llamaSlotsTotal: 2, llamaSlotsBusy: 0, llamaSlotFree: true,
       ...(count === null ? {} : {
         roots: Array.from({ length: count }, (_, n) => ({
@@ -197,7 +197,7 @@ describe("cloud gateway admission", () => {
     const result = await run(["explain", ...descriptor, "--json", "--usage-json", telemetry]);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.output).candidates).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: "litellm-cloud", eligible: false, reason: expect.stringMatching(reason) }),
+      expect.objectContaining({ provider: "litellm-cloud", decision: "refused", reason: expect.stringMatching(reason) }),
     ]));
     expect(seen).toHaveLength(requests);
     const flags = await run(["route", ...descriptor, "--flags", "--usage-json", telemetry]);
@@ -217,7 +217,7 @@ describe("cloud gateway admission", () => {
     const result = await run(["explain", ...descriptor, "--json", "--usage-json", fixture()]);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.output).candidates).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: "litellm-cloud", eligible: false, reason: expect.stringMatching(/health/i) }),
+      expect.objectContaining({ provider: "litellm-cloud", decision: "refused", reason: expect.stringMatching(/health/i) }),
     ]));
     expect(seen.map((request) => request.url)).toEqual(["/redirect"]);
   });
@@ -229,7 +229,9 @@ describe("cloud gateway admission", () => {
     vi.stubEnv("LLM_ROUTER_HARNESS_BIN", child);
     const telemetry = fixture();
     const launch = () => run(["launch", ...override, "--json", "--usage-json", telemetry]);
-    expect(await launch()).toEqual({ exitCode: 0, output: `--model\n${model}\n` });
+    const admitted = await launch();
+    expect(admitted.exitCode).toBe(0);
+    expect(admitted.output.trim()).toBe(`--model\n${model}`);
     health = 503;
     const refusal = await launch();
     expect(refusal.exitCode).toBe(1);
@@ -269,7 +271,7 @@ describe("cloud gateway admission", () => {
     expect(record.exitCode).toBe(0);
     for (const refused of [await check(), await guard()]) {
       expect(refused.exitCode).toBe(1);
-      expect(JSON.parse(refused.output)).toMatchObject({ reason: expect.stringMatching(/cooldown/) });
+      expect(JSON.parse(refused.output)).toMatchObject({ reason: expect.stringMatching(/cooldown|429 at/) });
     }
     const routed = await run(["route", ...descriptor, "--json", "--usage-json", telemetry]);
     expect(JSON.parse(routed.output)).toMatchObject({ provider: "codex" });

@@ -333,6 +333,12 @@ export const POLICY_SCHEMA = {
         "Optional Jev settings. Absent means every Jev hook is disabled.",
     },
     kinds: { $ref: "#/definitions/kinds" },
+    cloudGateways: {
+      type: "object",
+      propertyNames: { minLength: 1 },
+      additionalProperties: { $ref: "#/definitions/cloudGatewayConfig" },
+      description: "Metered LiteLLM gateways, keyed by the candidate's cloudGateway name.",
+    },
     privateGateways: {
       type: "object",
       additionalProperties: { $ref: "#/definitions/privateGatewayConfig" },
@@ -563,6 +569,11 @@ export const POLICY_SCHEMA = {
         needs: {
           type: "array",
           items: { type: "string", minLength: 1 },
+        },
+        cloudGateway: {
+          type: "string",
+          minLength: 1,
+          description: "Name of the cloudGateways entry for a litellm-cloud candidate.",
         },
         privateGateway: {
           type: "string",
@@ -796,6 +807,22 @@ export const POLICY_SCHEMA = {
         review: { $ref: "#/definitions/kindLanes" },
         architecture: { $ref: "#/definitions/kindLanes" },
         admin: { $ref: "#/definitions/kindLanes" },
+      },
+    },
+    cloudGatewayConfig: {
+      type: "object",
+      required: ["baseUrl"],
+      additionalProperties: false,
+      properties: {
+        baseUrl: { type: "string", minLength: 1 },
+        healthPath: { type: "string", minLength: 1, default: "/health/liveliness" },
+        modelsPath: { type: "string", minLength: 1, default: "/v1/models" },
+        apiKeyEnv: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" },
+        allowedPrefixes: { type: "array", items: { type: "string", minLength: 1 } },
+        allowedModels: { type: "array", items: { type: "string", minLength: 1 } },
+        maxConcurrent: { type: "integer", minimum: 1, default: 4 },
+        timeoutMs: { type: "integer", minimum: 1, default: 3000 },
+        enabled: { type: "boolean", default: true },
       },
     },
     privateGatewayConfig: {

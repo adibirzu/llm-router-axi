@@ -311,6 +311,31 @@ zero.
 first. A local candidate has none, so a policy that wants local ahead of a
 metered lane sets `preferExpiring` to `false` and relies on declared order.
 
+
+#### Metered LiteLLM gateways
+
+An OpenCode candidate with `provider: "litellm-cloud"` names its pinned model
+and a `cloudGateway` in the policy's `cloudGateways` map. For example, an
+`oci-litellm` entry can use `http://127.0.0.1:4000` and
+`allowedPrefixes: ["oci-grok/"]` for `oci-grok/xai.grok-4.7`. A configured
+non-empty allowlist admits an exact `allowedModels` match or an
+`allowedPrefixes` match. The model belongs to the OpenCode and Grok families.
+
+The base URL must be credential-free HTTP(S) on loopback or a Tailscale
+CGNAT or Tailscale ULA address. The gateway defaults to enabled and probes
+`/health/liveliness` and `/v1/models` under that base URL with a
+`timeoutMs` of 3000 per request. Both paths are configurable. Redirects fail
+closed. If `apiKeyEnv` names a variable, both requests require its non-empty
+value as a bearer token. Health must answer 2xx, and the model list must
+contain the exact model ID or the ID following the OpenCode provider prefix.
+
+Admission requires a measured OpenCode invocation-root count below
+`maxConcurrent` (default 4). This counts active roots at evaluation time.
+Provider cooldowns park this lane on their own record key. OpenCode and
+OpenCode Go quota percentages do not enter this decision. OpenCode's native
+provider configuration supplies the transport for the eventual launch.
+
+
 ### 2.7 Vendor families and the xhigh loop guard
 
 **Families.** A vendor family is whose model does the work. The families and

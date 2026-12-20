@@ -5,6 +5,7 @@ export type {
   AutoDiscoverySettings,
   Candidate,
   CapacitySettings,
+  CloudGatewayConfig,
   DailyAccountSettings,
   DailyCeilingExpiry,
   DailyQuotaCeilingSettings,

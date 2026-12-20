@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
-import { capacityVerdict } from "./capacity.js";
+import { evaluateGauges, mergeGauges } from "./capacity.js";
+import { prepareCloudGateways, type CloudGatewayRefusalFor } from "./cloud-gateway.js";
 import {
   applyAfterExpiry,
   cancelReservationSafely,
@@ -18,7 +19,8 @@ import { loadEffectivePolicy } from "./policy/index.js";
 import { resolveLaneCandidates } from "./policy/resolve.js";
 import type { Candidate, DifficultyLane, Policy } from "./policy/types.js";
 import { toon } from "./render.js";
-import type { QuotaRead } from "./selector.js";
+import { CLOUD_PROVIDER, cooldownActive, cooldownLine, type QuotaRead } from "./selector.js";
+import { loadState } from "./state.js";
 import { candidateToProfile, loadUsage } from "./usage.js";
 
 /**
@@ -353,6 +355,7 @@ function effectiveWorkerLane(policy: Policy, project: string | undefined): Candi
 }
 
 function bindUnpinnedCandidate(candidate: Candidate, model: string): Candidate | null {
+  if (candidate.provider === CLOUD_PROVIDER) return null;
   if (identityRefusal(candidate.harness, candidate.provider, model) !== null) {
     return null;
   }
@@ -453,6 +456,7 @@ function sameCandidate(a: Candidate, b: Candidate): boolean {
   return (
     a.harness === b.harness &&
     a.provider === b.provider &&
+    a.cloudGateway === b.cloudGateway &&
     (a.model ?? undefined) === (b.model ?? undefined) &&
     (a.pool ?? undefined) === (b.pool ?? undefined)
   );
@@ -477,6 +481,7 @@ function gateCandidate(
   now: number,
   project: string | undefined,
   localGateway: LocalGatewayVerdict,
+  cloudGatewayRefusalFor: CloudGatewayRefusalFor,
   reserve: boolean,
 ): LaneVerdict {
   const declaredHold = candidateHoldRefusal(policy, candidate);
@@ -490,7 +495,16 @@ function gateCandidate(
     difficulty: "medium",
   });
   if (guardRefusal) return { candidate, error: guardRefusal };
-  const gw = localGatewayRefusal(localGateway, resolved.profile);
+  if (resolved.profile.provider === CLOUD_PROVIDER) {
+    const cooldown = cooldownActive(loadState(), CLOUD_PROVIDER, now);
+    if (cooldown) {
+      return {
+        candidate,
+        error: cooldownLine(cooldown) ?? `candidate provider=${CLOUD_PROVIDER} unavailable: cooldown until epoch ${cooldown.until}`,
+      };
+    }
+  }
+  const gw = cloudGatewayRefusalFor(resolved.profile) ?? localGatewayRefusal(localGateway, resolved.profile);
   if (gw) return { candidate, error: gw };
   const gate = gateDailyAdmission({
     policy,
@@ -513,6 +527,7 @@ function nextLane(
   now: number,
   project: string | undefined,
   localGateway: LocalGatewayVerdict,
+  cloudGatewayRefusalFor: CloudGatewayRefusalFor,
   skip?: Candidate,
 ): Record<string, unknown> | null {
   const fence = project !== undefined && Object.hasOwn(policy.projects ?? {}, project)
@@ -521,7 +536,7 @@ function nextLane(
   for (const candidate of resolveLaneCandidates(policy, policy.kinds.ship.medium)) {
     if (skip !== undefined && sameCandidate(candidate, skip)) continue;
     if ((fence as string[]).includes(candidate.harness)) continue;
-    const verdict = gateCandidate(policy, quota, candidate, now, project, localGateway, false);
+    const verdict = gateCandidate(policy, quota, candidate, now, project, localGateway, cloudGatewayRefusalFor, false);
     if (verdict.hold === undefined && verdict.error === undefined && verdict.gate?.ok) {
       return {
         harness: candidate.harness,
@@ -626,14 +641,23 @@ export async function guardMainWithExit(
   // Resolve target project using native Orca repo/worktree semantics first.
   const cwd = deps.cwd ?? process.cwd();
   const projectResolution = resolveGuardProject(policy, harness, repo, worktree, cwd);
+  const project = projectResolution.project;
+  const lane = resolveLaneCandidates(policy, policy.kinds.ship.medium);
+  const resolution = projectResolution.refusal === undefined
+    ? resolveGuardCandidate(policy, agent, harness, model, project)
+    : {};
+  const cloudCandidates = resolution.candidate ? [...lane, resolution.candidate] : lane;
+  let gauges: Awaited<ReturnType<typeof mergeGauges>> | undefined;
+  if (cloudCandidates.some((candidate) => candidate.provider === CLOUD_PROVIDER)) {
+    gauges = await mergeGauges(quota);
+  }
+  const cloudGatewayRefusalFor = await prepareCloudGateways(policy, cloudCandidates, gauges ?? {});
   if (projectResolution.refusal !== undefined) {
     return refuse({
       reason: projectResolution.refusal,
-      next: nextLane(policy, quota, now, undefined, localGateway),
+      next: nextLane(policy, quota, now, undefined, localGateway, cloudGatewayRefusalFor),
     });
   }
-  const project = projectResolution.project;
-
   // The project fence comes first: a fenced agent is refused as such.
   if (project !== undefined && Object.hasOwn(policy.projects ?? {}, project)) {
     const fence = policy.projects?.[project]?.excludeHarnesses ?? [];
@@ -642,12 +666,10 @@ export async function guardMainWithExit(
     }
   }
 
-  const lane = resolveLaneCandidates(policy, policy.kinds.ship.medium);
   if (lane.length === 0) {
     return refuse({ reason: "the worker lane is empty" });
   }
 
-  const resolution = resolveGuardCandidate(policy, agent, harness, model, project);
   if (resolution.candidate === undefined) {
     // Even if the request cannot resolve to a policy candidate, check any
     // harness/native-provider manual hold so held harnesses still surface
@@ -662,30 +684,30 @@ export async function guardMainWithExit(
       return refuse({
         code: "admission_hold",
         reason: preHold,
-        next: nextLane(policy, quota, now, project, localGateway),
+        next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor),
       });
     }
     if (resolution.unboundReason !== undefined) {
       return refuse({
         reason: resolution.unboundReason,
-        next: nextLane(policy, quota, now, project, localGateway),
+        next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor),
       });
     }
     const wanted = agent.length > 0 ? `agent "${agent}"` : "the requested agent";
     const withModel = model !== undefined ? ` model "${model}"` : "";
     return refuse({
       reason: `no candidate in the worker lane matches ${wanted}${withModel}`,
-      next: nextLane(policy, quota, now, project, localGateway),
+      next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor),
     });
   }
 
   const requested = resolution.candidate;
-  const verdict = gateCandidate(policy, quota, requested, now, project, localGateway, false);
+  const verdict = gateCandidate(policy, quota, requested, now, project, localGateway, cloudGatewayRefusalFor, false);
   if (verdict.hold !== undefined) {
     return refuse({
       code: "admission_hold",
       reason: verdict.hold,
-      next: nextLane(policy, quota, now, project, localGateway, requested),
+      next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor, requested),
     });
   }
   if (verdict.error !== undefined || verdict.gate === undefined || !verdict.gate.ok) {
@@ -695,11 +717,11 @@ export async function guardMainWithExit(
       ...(verdict.gate?.code !== undefined && QUEUEABLE_CODES.has(verdict.gate.code)
         ? { queueRequired: true }
         : {}),
-      next: nextLane(policy, quota, now, project, localGateway, requested),
+      next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor, requested),
     });
   }
 
-  const capacity = await capacityVerdict(policy, quota);
+  const capacity = evaluateGauges(policy, gauges ?? await mergeGauges(quota), "spawn");
   if (!capacity.ok) {
     return refuse({ code: "CAPACITY_REFUSED", reason: capacity.reasons[0], capacity, next: null });
   }
@@ -707,12 +729,12 @@ export async function guardMainWithExit(
   let admitted: LaneVerdict = verdict;
   if (!parsed.dryRun) {
     // Re-gate atomically with the reservation.
-    const reserved = gateCandidate(policy, quota, requested, now, project, localGateway, true);
+    const reserved = gateCandidate(policy, quota, requested, now, project, localGateway, cloudGatewayRefusalFor, true);
     if (reserved.hold !== undefined) {
       return refuse({
         code: "admission_hold",
         reason: reserved.hold,
-        next: nextLane(policy, quota, now, project, localGateway, requested),
+        next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor, requested),
       });
     }
     if (reserved.error !== undefined || reserved.gate === undefined || !reserved.gate.ok) {
@@ -722,7 +744,7 @@ export async function guardMainWithExit(
         ...(reserved.gate?.code !== undefined && QUEUEABLE_CODES.has(reserved.gate.code)
           ? { queueRequired: true }
           : {}),
-        next: nextLane(policy, quota, now, project, localGateway, requested),
+        next: nextLane(policy, quota, now, project, localGateway, cloudGatewayRefusalFor, requested),
       });
     }
     admitted = reserved;

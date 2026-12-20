@@ -38,6 +38,7 @@ const ROUTE_FLAGS: FlagSpec[] = [
 
 export const ROUTE_HELP = `usage: llm-router-axi route --kind <kind> --difficulty <level> [--surface <surface>] [flags]
        llm-router-axi route --seat <seat> [--difficulty <level>] [--exclude-family <vendor>] [flags]
+       llm-router-axi route --project <slug> [flags]         (defaults to ship/medium)
 description: Choose one harness/model/effort from the policy lanes plus live usage.
   --seat routes a seat lane from the policy \`seats\` block instead of a kind lane.
   Spawn admission never refuses because a test suite is running; gate a suite
