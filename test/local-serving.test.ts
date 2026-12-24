@@ -90,15 +90,15 @@ function policyFor(port: number, extra: Policy["localGateway"] = {}): Policy {
   return policy;
 }
 
-function opencodeConfig(port: number): void {
-  const provider = (name: string) => ({
-    options: { baseURL: `http://127.0.0.1:${port}/v1` },
+function opencodeConfig(port: number, qwenPort = port): void {
+  const provider = (name: string, endpointPort = port) => ({
+    options: { baseURL: `http://127.0.0.1:${endpointPort}/v1` },
     models: { [name]: {} },
   });
   process.env["LLM_ROUTER_OPENCODE_CONFIG"] = sandbox.writeJson("opencode.json", {
     provider: {
       deepseek: provider("DeepSeek-V4.1-Flash-1214"),
-      qwen4: provider("qwen4-35b-a3b-exl3-24gb"),
+      qwen4: provider("qwen4-35b-a3b-exl3-24gb", qwenPort),
       cyberfrost: provider("cyber-frost-35b-exl3-24gb"),
     },
   });
@@ -209,6 +209,34 @@ describe("local model serving check", () => {
     expect(offered(result)).toEqual([QWEN, "gpt-5.6", "grok"]);
     expect(backendAuth.every((auth) => auth === undefined)).toBe(true);
   });
+
+  // Direct endpoints are independent of gateway admission (recorded fix decision).
+  // Mixed targets catch both a gateway-wide veto and accidentally bypassing it for all models.
+  it.each(["health unreachable", "model list missing", "model list unreachable"])(
+    "keeps a serving direct endpoint available with gateway %s",
+    async (failure) => {
+      const up = await backend("qwen4-35b-a3b-exl3-24gb");
+      const port = await gateway([]);
+      const down = await closedPort();
+      const empty = await listen((_req, res) => {
+        res.writeHead(200);
+        res.end(JSON.stringify({ data: [] }));
+      });
+      opencodeConfig(port, up);
+      const extra = failure === "health unreachable"
+        ? { healthUrl: `http://127.0.0.1:${down}/health` }
+        : { modelsUrl: `http://127.0.0.1:${failure === "model list missing" ? empty : down}/v1/models` };
+
+      const result = await route(policyFor(port, extra));
+      expect(offered(result)).toEqual([QWEN, "gpt-5.6", "grok"]);
+      expect(reasonFor(result, QWEN)).toBeUndefined();
+      for (const model of [DEEPSEEK, FROST]) {
+        expect(reasonFor(result, model)).toMatch(failure === "health unreachable"
+          ? /local_gateway_unavailable/ : /local_model_unavailable/);
+      }
+      expect(backendAuth).toEqual([undefined]);
+    },
+  );
 
   it("refuses an unauthorized alternate gateway endpoint without sending its key", async () => {
     const auth: Array<string | undefined> = [];

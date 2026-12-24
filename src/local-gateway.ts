@@ -21,11 +21,11 @@ import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
  */
 
 export interface LocalGatewayVerdict {
-  /** Refusal detail for every local candidate, or null when healthy/skipped. */
+  /** Refusal detail for gateway-backed candidates, or null when healthy/skipped. */
   gatewayRefusal: string | null;
   /** Refusal per model id, or null when the model list is not verified. */
   modelRefusal: (model: string | undefined) => string | null;
-  /** Refusal for a profile not proven to be serving, or null when it is or no check is configured. */
+  /** Endpoint-aware admission, including applicable gateway checks. */
   servingRefusal: (profile: Pick<EngineProfile, "harness" | "model">) => string | null;
 }
 
@@ -278,6 +278,7 @@ async function prepareServing(
   apiKeyEnv: string | undefined,
   timeoutMs: number,
   env: Record<string, string | undefined>,
+  gatewayModelRefusal: LocalGatewayVerdict["modelRefusal"],
 ): Promise<ServingRefusal> {
   const key = apiKeyEnv ? env[apiKeyEnv]?.trim() : undefined;
   const opencodeModels = new Map(loadLocalOpencodeModels(env).map((model) => [model.id, model.endpoint]));
@@ -307,7 +308,7 @@ async function prepareServing(
   const direct = new Map(await directPromise);
 
   return ({ harness, model }) => {
-    if (model === undefined) return null;
+    if (model === undefined) return gatewayModelRefusal(model);
     if (harness === "opencode" && !opencodeModels.has(model)) {
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by OpenCode`;
     }
@@ -318,6 +319,8 @@ async function prepareServing(
       if (list?.ids.has(model.slice(model.indexOf("/") + 1))) return null;
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${endpoint} does not list the model)`;
     }
+    const gatewayRefusal = gatewayModelRefusal(model);
+    if (gatewayRefusal) return gatewayRefusal;
     if (info.refusal !== null) return info.refusal;
     const known = deployments.get(model.slice(model.indexOf("/") + 1));
     if (!known) return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not configured on ${diagnosticLabel(url)}`;
@@ -364,20 +367,21 @@ export async function prepareLocalGateway(
   if (!gatewayRefusal && modelsUrl) {
     models = await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: LOCAL_MODEL_UNAVAILABLE });
   }
-  const servingRefusal: ServingRefusal = !gatewayRefusal && modelInfoUrl
-    ? await prepareServing(modelInfoUrl, configured?.apiKeyEnv, timeoutMs, env)
-    : () => null;
+  const modelRefusal = (model: string | undefined): string | null => {
+    if (gatewayRefusal) return gatewayRefusal;
+    if (!models) return null;
+    if (models.refusal) return models.refusal;
+    if (model === undefined) return null;
+    return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsSafeLabel}`;
+  };
+  const servingRefusal: ServingRefusal = modelInfoUrl
+    ? await prepareServing(modelInfoUrl, configured?.apiKeyEnv, timeoutMs, env, modelRefusal)
+    : ({ model }) => modelRefusal(model);
 
   return {
     gatewayRefusal,
     servingRefusal,
-    modelRefusal: (model) => {
-      if (gatewayRefusal) return gatewayRefusal;
-      if (!models) return null;
-      if (models.refusal) return models.refusal;
-      if (model === undefined) return null;
-      return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsSafeLabel}`;
-    },
+    modelRefusal,
   };
 }
 
@@ -387,5 +391,5 @@ export function localGatewayRefusal(
   profile: EngineProfile,
 ): string | null {
   if (profile.provider !== LOCAL_PROVIDER || profile.privateGateway) return null;
-  return verdict.gatewayRefusal ?? verdict.modelRefusal(profile.model) ?? verdict.servingRefusal(profile);
+  return verdict.servingRefusal(profile);
 }
