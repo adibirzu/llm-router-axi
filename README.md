@@ -237,6 +237,23 @@ Antigravity when those models are configured. A self-hosted OpenCode model such
 as `deepseek/DeepSeek-V4.1-Flash-1214` uses `provider: "local"` with verified
 endpoint evidence. `oci-grok/xai.grok-4.7` uses the metered LiteLLM policy above.
 
+### Local models that are serving
+
+A LiteLLM gateway lists local models whether or not they are running. Add this
+to the policy to offer only the ones that serve right now:
+
+```json
+{
+  "localGateway": {
+    "modelInfoUrl": "http://127.0.0.1:4000/model/info",
+    "apiKeyEnv": "LITELLM_API_KEY"
+  }
+}
+```
+
+See [the local-provider design](docs/design.md#26-the-local-provider) for
+OpenCode name verification, direct endpoint checks, and refusal behavior.
+
 
 ## Commands
 

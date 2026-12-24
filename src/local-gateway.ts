@@ -1,24 +1,19 @@
+import { isLocalOrTailscaleUrl, loadLocalOpencodeModels } from "./local-discovery.js";
 import type { LocalGatewaySettings, Policy } from "./policy/types.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
- * Health and model verification for `provider: "local"` candidates: the local
- * gateway is probed over plain HTTP (healthUrl, then modelsUrl for the
- * candidate's model id) instead of cloud quota telemetry or a daemon CLI.
- *
- * Configuration comes from the policy `localGateway` block, overridden by
- * `LLM_ROUTER_LOCAL_HEALTH_URL` / `LLM_ROUTER_LOCAL_MODELS_URL`; either env
- * var set to `off` disables that probe. With no configuration at all nothing
- * is verified (the historical unmetered behavior); when a probe is configured
- * and fails, the candidate is refused (`local_gateway_unavailable` /
- * `local_model_unavailable`).
+ * Optional endpoint-aware verification for `provider: "local"` candidates.
+ * See docs/design.md §2.6 for configuration and refusal semantics.
  */
 
 export interface LocalGatewayVerdict {
-  /** Refusal detail for every local candidate, or null when healthy/skipped. */
+  /** Refusal detail for gateway-backed candidates, or null when healthy/skipped. */
   gatewayRefusal: string | null;
   /** Refusal per model id, or null when the model list is not verified. */
   modelRefusal: (model: string | undefined) => string | null;
+  /** Endpoint-aware admission, including applicable gateway checks. */
+  servingRefusal: (profile: Pick<EngineProfile, "harness" | "model">) => string | null;
 }
 
 export const LOCAL_GATEWAY_UNAVAILABLE = "local_gateway_unavailable";
@@ -26,6 +21,8 @@ export const LOCAL_MODEL_UNAVAILABLE = "local_model_unavailable";
 
 const DEFAULT_TIMEOUT_MS = 3000;
 const MAX_RESPONSE_BYTES = 65_536;
+/** LiteLLM's `/model/info` carries full pricing metadata: about 1.5 MB for 150 models. */
+const MAX_MODEL_INFO_BYTES = 8 * 1024 * 1024;
 
 /**
  * A diagnostic label that never carries credentials: scheme and host only —
@@ -50,7 +47,9 @@ function diagnosticLabel(raw: string): string {
  */
 function errorDetail(error: unknown): string {
   const name = error instanceof Error ? error.name : "Error";
-  const code = (error as { code?: unknown } | null)?.code;
+  // fetch wraps the socket error, so ECONNREFUSED sits on the cause.
+  const { code: ownCode, cause } = (error ?? {}) as { code?: unknown; cause?: { code?: unknown } };
+  const code = ownCode ?? cause?.code;
   if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(code)) return `${name} ${code}`;
   return name;
 }
@@ -121,6 +120,7 @@ interface GatewayProbeOptions {
   unavailable: string;
   validateUrl?: (url: string) => boolean;
   headers?: Record<string, string>;
+  maxBytes?: number;
 }
 
 function probeUrlCheck(url: string, options: GatewayProbeOptions): GatewayUrlCheck {
@@ -160,21 +160,19 @@ export async function fetchGatewayHealth(
   }
 }
 
-interface ModelList {
-  /** The refusal when the list itself could not be read, else null. */
-  refusal: string | null;
-  ids: Set<string>;
-}
+type JsonRead = { refusal: string } | { refusal: null; body: unknown };
 
-export async function fetchGatewayModels(
+async function fetchGatewayJson(
   url: string,
   timeoutMs: number,
   options: GatewayProbeOptions,
-): Promise<ModelList> {
+): Promise<JsonRead> {
   const check = probeUrlCheck(url, options);
-  if (!check.ok) {
-    return { refusal: `${options.unavailable}: ${check.safeLabel} (${check.detail})`, ids: new Set() };
-  }
+  const refuse = (detail: string): JsonRead => ({
+    refusal: `${options.unavailable}: ${check.safeLabel} ${detail}`,
+  });
+  if (!check.ok) return refuse(`(${check.detail})`);
+  const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -185,33 +183,155 @@ export async function fetchGatewayModels(
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      return { refusal: `${options.unavailable}: ${check.safeLabel} answered ${response.status}`, ids: new Set() };
+      return refuse(`answered ${response.status}`);
     }
     const contentLength = response.headers.get("content-length");
-    if (contentLength !== null && Number(contentLength) > MAX_RESPONSE_BYTES) {
+    if (contentLength !== null && Number(contentLength) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
-      return { refusal: `${options.unavailable}: ${check.safeLabel} (response body exceeds ${MAX_RESPONSE_BYTES} bytes)`, ids: new Set() };
+      return refuse(`(response body exceeds ${maxBytes} bytes)`);
     }
-    const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
-    if (text === null) {
-      return { refusal: `${options.unavailable}: ${check.safeLabel} (response body exceeds ${MAX_RESPONSE_BYTES} bytes)`, ids: new Set() };
-    }
-    const parsed = JSON.parse(text) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> };
-    const ids = new Set<string>();
-    for (const entry of parsed.data ?? []) {
-      if (typeof entry?.id === "string") ids.add(entry.id);
-    }
-    for (const entry of parsed.models ?? []) {
-      if (typeof entry?.id === "string") ids.add(entry.id);
-      if (typeof entry?.name === "string") ids.add(entry.name);
-    }
-    return { refusal: null, ids };
+    const text = await readBoundedText(response, maxBytes);
+    if (text === null) return refuse(`(response body exceeds ${maxBytes} bytes)`);
+    return { refusal: null, body: JSON.parse(text) as unknown };
   } catch (error) {
-    const detail = errorDetail(error);
-    return { refusal: `${options.unavailable}: ${check.safeLabel} (${detail})`, ids: new Set() };
+    return refuse(`(${errorDetail(error)})`);
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface ModelList {
+  /** The refusal when the list itself could not be read, else null. */
+  refusal: string | null;
+  ids: Set<string>;
+}
+
+function listOf(body: unknown, key: string): Array<Record<string, unknown>> {
+  const value = (body as Record<string, unknown> | null)?.[key];
+  return Array.isArray(value) ? value.filter((entry) => entry !== null && typeof entry === "object") : [];
+}
+
+export async function fetchGatewayModels(
+  url: string,
+  timeoutMs: number,
+  options: GatewayProbeOptions,
+): Promise<ModelList> {
+  const read = await fetchGatewayJson(url, timeoutMs, options);
+  const ids = new Set<string>();
+  if (read.refusal !== null) return { refusal: read.refusal, ids };
+  for (const entry of listOf(read.body, "data")) {
+    if (typeof entry["id"] === "string") ids.add(entry["id"]);
+  }
+  for (const entry of listOf(read.body, "models")) {
+    if (typeof entry["id"] === "string") ids.add(entry["id"]);
+    if (typeof entry["name"] === "string") ids.add(entry["name"]);
+  }
+  return { refusal: null, ids };
+}
+
+interface Deployment {
+  /** The model id the backend itself lists. */
+  upstream: string;
+  modelsUrl: string;
+}
+
+/** The self-hosted deployments behind each gateway model name. */
+function localDeployments(body: unknown): Map<string, Deployment[]> {
+  const byName = new Map<string, Deployment[]>();
+  for (const entry of listOf(body, "data")) {
+    const name = entry["model_name"];
+    const params = entry["litellm_params"] as Record<string, unknown> | null | undefined;
+    const [model, apiBase] = [params?.["model"], params?.["api_base"]];
+    if (typeof name !== "string" || typeof model !== "string") continue;
+    const deployments = byName.get(name) ?? [];
+    byName.set(name, deployments);
+    if (typeof apiBase !== "string" || !isLocalOrTailscaleUrl(apiBase)) continue;
+    deployments.push({
+      upstream: model.slice(model.indexOf("/") + 1),
+      modelsUrl: `${apiBase.replace(/\/+$/, "").replace(/\/v1$/, "")}/v1/models`,
+    });
+  }
+  return byName;
+}
+
+type ServingRefusal = LocalGatewayVerdict["servingRefusal"];
+
+/** The API base of the gateway that answers `modelInfoUrl`. */
+function gatewayApiBase(modelInfoUrl: string): string | null {
+  if (!isLocalOrTailscaleUrl(modelInfoUrl)) return null;
+  const { protocol, host, pathname } = new URL(modelInfoUrl);
+  return `${protocol}//${host}${pathname.replace(/(\/v1)?\/model\/info\/?$/, "")}/v1`;
+}
+
+/**
+ * Ask the gateway which deployments back each model, then ask every
+ * self-hosted deployment what it serves.
+ */
+async function prepareServing(
+  url: string,
+  apiKeyEnv: string | undefined,
+  timeoutMs: number,
+  env: Record<string, string | undefined>,
+  gatewayModelRefusal: LocalGatewayVerdict["modelRefusal"],
+): Promise<ServingRefusal> {
+  const key = apiKeyEnv ? env[apiKeyEnv]?.trim() : undefined;
+  const gatewayBase = gatewayApiBase(url);
+  const opencodeModels = new Map(loadLocalOpencodeModels(env).map((model) => [model.id, {
+    upstream: model.upstream ?? model.id.slice(model.id.indexOf("/") + 1),
+    directUrl: model.apiBase && model.apiBase !== gatewayBase ? `${model.apiBase}/models` : null,
+  }]));
+  const directUrls = new Set([...opencodeModels.values()].flatMap(({ directUrl }) => directUrl ?? []));
+  const directPromise = Promise.all([...directUrls].map(async (modelsUrl) => [
+    modelsUrl,
+    await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: LOCAL_MODEL_UNAVAILABLE, validateUrl: isLocalOrTailscaleUrl }),
+  ] as const));
+  const info: JsonRead = apiKeyEnv && !key
+    ? { refusal: `${LOCAL_GATEWAY_UNAVAILABLE}: ${apiKeyEnv} is missing or empty, so serving state is unknown` }
+    : await fetchGatewayJson(url, timeoutMs, {
+        unavailable: LOCAL_GATEWAY_UNAVAILABLE,
+        validateUrl: isLocalOrTailscaleUrl,
+        maxBytes: MAX_MODEL_INFO_BYTES,
+        ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}),
+      });
+  const deployments = info.refusal === null ? localDeployments(info.body) : new Map<string, Deployment[]>();
+  const urls = new Set([...deployments.values()].flat().map((deployment) => deployment.modelsUrl));
+  // The gateway key stays with the gateway: backends are asked without it.
+  const served = new Map(await Promise.all([...urls].map(async (modelsUrl) => [
+    modelsUrl,
+    await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: "backend", validateUrl: isLocalOrTailscaleUrl }),
+  ] as const)));
+
+  const direct = new Map(await directPromise);
+
+  return ({ harness, model }) => {
+    if (model === undefined) return gatewayModelRefusal(model);
+    const configured = harness === "opencode" ? opencodeModels.get(model) : undefined;
+    if (harness === "opencode" && !configured) {
+      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by OpenCode`;
+    }
+    const name = configured?.upstream ?? model.slice(model.indexOf("/") + 1);
+    if (configured?.directUrl) {
+      const list = direct.get(configured.directUrl);
+      if (list?.refusal) return list.refusal;
+      if (list?.ids.has(name)) return null;
+      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${diagnosticLabel(configured.directUrl)} does not list ${name})`;
+    }
+    const gatewayRefusal = gatewayModelRefusal(model);
+    if (gatewayRefusal) return gatewayRefusal;
+    if (info.refusal !== null) return info.refusal;
+    const known = deployments.get(name);
+    if (!known) return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not configured on ${diagnosticLabel(url)}`;
+    if (known.length === 0) {
+      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} has no loopback or Tailscale deployment`;
+    }
+    const failures: string[] = [];
+    for (const { upstream, modelsUrl } of known) {
+      const list = served.get(modelsUrl);
+      if (list?.ids.has(upstream)) return null;
+      failures.push(list?.refusal ?? `backend: ${diagnosticLabel(modelsUrl)} does not list ${upstream}`);
+    }
+    return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${failures.join("; ")})`;
+  };
 }
 
 /**
@@ -224,12 +344,17 @@ export async function prepareLocalGateway(
   env: Record<string, string | undefined> = process.env,
 ): Promise<LocalGatewayVerdict> {
   const configured: LocalGatewaySettings | undefined = policy.localGateway;
-  if (!configured && !env["LLM_ROUTER_LOCAL_HEALTH_URL"] && !env["LLM_ROUTER_LOCAL_MODELS_URL"]) {
-    return { gatewayRefusal: null, modelRefusal: () => null };
+  if (
+    !configured &&
+    !env["LLM_ROUTER_LOCAL_HEALTH_URL"] &&
+    !env["LLM_ROUTER_LOCAL_MODELS_URL"]
+  ) {
+    return { gatewayRefusal: null, modelRefusal: () => null, servingRefusal: () => null };
   }
   const timeoutMs = configured?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const healthUrl = resolve(env["LLM_ROUTER_LOCAL_HEALTH_URL"], configured?.healthUrl);
   const modelsUrl = resolve(env["LLM_ROUTER_LOCAL_MODELS_URL"], configured?.modelsUrl);
+  const modelInfoUrl = configured?.modelInfoUrl;
   const modelsSafeLabel = modelsUrl ? diagnosticLabel(modelsUrl) : "";
 
   const gatewayRefusal = healthUrl
@@ -239,16 +364,21 @@ export async function prepareLocalGateway(
   if (!gatewayRefusal && modelsUrl) {
     models = await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: LOCAL_MODEL_UNAVAILABLE });
   }
+  const modelRefusal = (model: string | undefined): string | null => {
+    if (gatewayRefusal) return gatewayRefusal;
+    if (!models) return null;
+    if (models.refusal) return models.refusal;
+    if (model === undefined) return null;
+    return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsSafeLabel}`;
+  };
+  const servingRefusal: ServingRefusal = modelInfoUrl
+    ? await prepareServing(modelInfoUrl, configured?.apiKeyEnv, timeoutMs, env, modelRefusal)
+    : ({ model }) => modelRefusal(model);
 
   return {
     gatewayRefusal,
-    modelRefusal: (model) => {
-      if (gatewayRefusal) return gatewayRefusal;
-      if (!models) return null;
-      if (models.refusal) return models.refusal;
-      if (model === undefined) return null;
-      return models.ids.has(model) ? null : `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by ${modelsSafeLabel}`;
-    },
+    servingRefusal,
+    modelRefusal,
   };
 }
 
@@ -258,5 +388,5 @@ export function localGatewayRefusal(
   profile: EngineProfile,
 ): string | null {
   if (profile.provider !== LOCAL_PROVIDER || profile.privateGateway) return null;
-  return verdict.gatewayRefusal ?? verdict.modelRefusal(profile.model);
+  return verdict.servingRefusal(profile);
 }

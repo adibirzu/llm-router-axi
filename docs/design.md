@@ -307,6 +307,58 @@ zero.
 - `select` accepts `{"harness":"local"}` and `{"harness":"opencode",
   "provider":"local"}` profiles under the same rules.
 
+**Serving check.** A gateway's `/v1/models` lists every configured model,
+including stopped ones. Set `localGateway.modelInfoUrl` to the LiteLLM
+`/model/info` URL, and `localGateway.apiKeyEnv` to the name of the variable
+holding its key, to offer only models that are serving:
+
+- The router reads the deployments behind each gateway model name, then asks
+  each loopback or Tailscale deployment for its own `/v1/models`, in parallel.
+  One deployment that lists the model is enough. Backends never receive the
+  gateway key, and hosted deployments are neither probed nor counted as local.
+- An `opencode` candidate must also use a name listed in OpenCode's config.
+  An absent, unreadable, or malformed config, or one listing no local models,
+  leaves out every OpenCode local candidate. When its configured `baseURL`
+  is not the gateway's own API base, the router asks `<baseURL>/models` directly,
+  without the gateway key; a bare origin means `/v1`. The list must contain the
+  name OpenCode sends: the model's `modelID` or `id` override, else the name after
+  the provider prefix. For gateway-backed candidates, that name is looked up
+  on the gateway. Matching is exact, tags included. Direct failures refuse with
+  `local_model_unavailable`. These probes run in parallel with the gateway
+  probes under the same `timeoutMs`.
+- A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
+  gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
+  is cached or parked, so the model returns on the first route after it serves.
+- **A check that cannot run refuses.** If the gateway is unreachable, slow, or
+  answers an error, or the key variable is empty, every gateway-backed local
+  candidate is refused with `local_gateway_unavailable`. OpenCode reaches those
+  models through the same gateway, so an unproven model would likely fail at
+  launch. Direct OpenCode endpoints do not depend on `modelInfoUrl` being
+  readable. When `healthUrl` or `modelsUrl` is also set, those checks apply
+  first to gateway-backed candidates only; direct OpenCode endpoints are
+  admitted by their own serving check. Other lanes keep their declared order.
+- Each serving-check round is bounded by `timeoutMs` (default 3000): gateway
+  metadata first, then backend probes, so at most twice `timeoutMs`. Direct endpoint probes start alongside
+  the metadata request. Optional `healthUrl` and `modelsUrl` checks run
+  sequentially before these rounds, each with its own `timeoutMs` bound.
+- The station running the router must be able to reach the backends directly.
+- The check covers every `provider: "local"` candidate except those bound to a
+  `privateGateway`. A gateway-backed model the gateway does not configure is
+  refused.
+- The check follows gateway aliases. An alias repointed at another serving
+  model passes. Naming the backend's own model in the policy makes that less
+  likely but does not prevent it: the gateway's mapping decides what is served.
+
+`localGateway.healthUrl` must answer 2xx; `localGateway.modelsUrl` must return
+an OpenAI-style model list containing the candidate's full model id. Failures
+refuse with `local_gateway_unavailable` and `local_model_unavailable`,
+respectively. `LLM_ROUTER_LOCAL_HEALTH_URL` and `LLM_ROUTER_LOCAL_MODELS_URL`
+override those policy fields; setting either variable to `off` disables only
+that probe. The serving check is enabled solely by policy `modelInfoUrl`.
+Without it, the health and model-list checks apply to all local candidates
+except those bound to a `privateGateway`, with no serving verification or
+OpenCode name check. With no probes configured, no gateway check is performed.
+
 `spendPriority.preferExpiring` ranks candidates with a future quota reset
 first. A local candidate has none, so a policy that wants local ahead of a
 metered lane sets `preferExpiring` to `false` and relies on declared order.

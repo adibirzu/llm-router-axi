@@ -453,10 +453,21 @@ export const POLICY_SCHEMA = {
       properties: {
         healthUrl: { type: "string", minLength: 1 },
         modelsUrl: { type: "string", minLength: 1 },
+        modelInfoUrl: {
+          type: "string",
+          minLength: 1,
+          description:
+            "LiteLLM /model/info URL on loopback or Tailscale. Enables serving verification for local candidates. See docs/design.md §2.6 for OpenCode endpoint matching and refusal semantics.",
+        },
+        apiKeyEnv: {
+          type: "string",
+          pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
+          description: "Name of the environment variable holding the bearer key for modelInfoUrl. The key is never sent to a model backend.",
+        },
         timeoutMs: { type: "integer", minimum: 100, maximum: 60000 },
       },
       description:
-        "Health and model verification for provider local candidates. healthUrl must answer 2xx and modelsUrl (OpenAI /v1/models shape) must list the candidate's model id, else the candidate is refused (local_gateway_unavailable / local_model_unavailable). LLM_ROUTER_LOCAL_HEALTH_URL and LLM_ROUTER_LOCAL_MODELS_URL override; set them to 'off' to skip.",
+        "Health and model verification for provider local candidates. See docs/design.md §2.6 for configuration and refusal semantics.",
     },
     modelFallback: {
       type: "object",

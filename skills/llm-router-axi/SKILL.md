@@ -58,7 +58,7 @@ An optional `seats` block adds seat lanes (`router`, `lead`, `worker`,
 effort, an optional `effortCap`, a candidate chain, and optional per-difficulty
 `tiers`. A policy without `seats` routes by kind only. A candidate with
 `provider: "local"` (harness `opencode`, `cline`, or `local`) is the
-unmetered local gateway: it needs no quota telemetry and is held back only by a
+unmetered local gateway: it needs no quota telemetry and is held back by a
 cooldown or a full llama.cpp slot pool. It must name a model that is plainly
 local: no prefix, a local-gateway prefix (`local/`, `litellm/`, `vllm/`,
 `ollama/`, `lmstudio/`), or a non-reserved prefix (such as `deepseek/`)
@@ -91,6 +91,16 @@ Model pins such as `gpt-6.3-astra` and `gemini-helium` contribute their
 Codex and Gemini families even through OpenCode. A self-hosted
 `deepseek/DeepSeek-V4.1-Flash-1214` pin uses `provider: "local"` with
 verified endpoint evidence.
+
+Set `localGateway.modelInfoUrl` (LiteLLM `/model/info`) and
+`localGateway.apiKeyEnv` to offer only local models that are serving. OpenCode
+candidates must also use a name OpenCode lists. Candidates bound to a
+`privateGateway` skip both checks. Left-out models appear in `refused[]` with
+the reason and return by themselves. An unreadable gateway refuses the models it
+backs; direct OpenCode endpoints and the other lanes are unaffected.
+Names match exactly, tags included; see docs/design.md §2.6.
+A check takes at most twice `timeoutMs`, plus any `healthUrl`/`modelsUrl` checks.
+Naming a model in policy cannot stop the gateway repointing an alias.
 
 An optional top-level `providers` block declares per-provider conservation
 guards (`reservePercent`, `advancedOnly`, `allowedKinds`,

@@ -378,6 +378,10 @@ export interface DailyQuotaCeilingSettings {
 export interface LocalGatewaySettings {
   healthUrl?: string;
   modelsUrl?: string;
+  /** LiteLLM `/model/info` URL, used to offer only models that are serving. */
+  modelInfoUrl?: string;
+  /** Name of the variable holding the bearer key for `modelInfoUrl`. */
+  apiKeyEnv?: string;
   timeoutMs?: number;
 }
 

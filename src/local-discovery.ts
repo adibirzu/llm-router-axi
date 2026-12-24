@@ -48,6 +48,10 @@ export function isMeteredLocalPrefix(prefix: string): boolean {
 export interface DiscoveredLocalModel {
   id: string;
   endpoint?: string;
+  /** The OpenAI-compatible API base under `endpoint`, path included. */
+  apiBase?: string;
+  /** The model name OpenCode sends when the config overrides its key. */
+  upstream?: string;
   harness?: Harness;
   worktreeOnly?: boolean;
   source: "opencode-config" | "usage-discovery" | "usage-fallback";
@@ -120,6 +124,21 @@ export function sanitizeOrigin(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** `sanitizeOrigin` plus the API path; a bare origin means `/v1`. */
+function sanitizeApiBase(raw: string): string | null {
+  const origin = sanitizeOrigin(raw);
+  if (origin === null) return null;
+  const path = new URL(raw).pathname.replace(/\/+$/, "");
+  return `${origin}${path || "/v1"}`;
+}
+
+/** OpenCode v2 names the override `modelID`; v1 named it `id`. */
+function upstreamName(model: unknown): string | undefined {
+  if (!isPlainRecord(model)) return undefined;
+  const name = model["modelID"] ?? model["id"];
+  return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
 }
 
 /**
@@ -290,7 +309,8 @@ export function loadLocalOpencodeModels(
       const baseUrl = extractBaseUrl(rawProvider, preferSettings);
       if (!baseUrl) continue;
       const endpoint = sanitizeOrigin(baseUrl);
-      if (!endpoint) continue;
+      const apiBase = sanitizeApiBase(baseUrl);
+      if (!endpoint || !apiBase) continue;
       const models = rawProvider["models"];
       if (!isPlainRecord(models)) continue;
       for (const [modelName, rawModel] of Object.entries(models)) {
@@ -299,7 +319,8 @@ export function loadLocalOpencodeModels(
         const key = id.toLowerCase();
         if (seen.has(key) || !isAdmissibleLocalModelId(id)) continue;
         seen.add(key);
-        discovered.push({ id, endpoint, source: "opencode-config" });
+        const upstream = upstreamName(rawModel);
+        discovered.push({ id, endpoint, apiBase, ...(upstream ? { upstream } : {}), source: "opencode-config" });
       }
     }
   };
