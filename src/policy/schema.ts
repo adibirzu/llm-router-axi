@@ -457,7 +457,7 @@ export const POLICY_SCHEMA = {
           type: "string",
           minLength: 1,
           description:
-            "LiteLLM /model/info URL on loopback or Tailscale. When set, a provider local candidate is offered only if one of its self-hosted deployments lists the model right now, and an opencode candidate only if OpenCode's config lists its exact name. If the gateway cannot be read, every local candidate is refused. LLM_ROUTER_LOCAL_MODEL_INFO_URL overrides; 'off' skips the check.",
+            "LiteLLM /model/info URL on loopback or Tailscale. When set, a provider local candidate is offered only if one of its self-hosted deployments lists the model right now, and an opencode candidate only if OpenCode's config lists its exact name. If the gateway cannot be read, every local candidate is refused.",
         },
         apiKeyEnv: {
           type: "string",

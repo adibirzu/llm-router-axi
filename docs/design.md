@@ -317,7 +317,8 @@ holding its key, to offer only models that are serving:
   One deployment that lists the model is enough. Backends never receive the
   gateway key, and hosted deployments are neither probed nor counted as local.
 - An `opencode` candidate must also use a name listed in OpenCode's config.
-  The name part is skipped when that config is absent or lists no local model.
+  An absent, unreadable, or malformed config, or one listing no local models,
+  leaves out every OpenCode local candidate.
 - A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
   gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
   is cached or parked, so the model returns on the first route after it serves.
@@ -334,8 +335,7 @@ holding its key, to offer only models that are serving:
 - The check follows gateway aliases. An alias repointed at another serving
   model passes, so pin the backend's own model name in the policy.
 
-Without `modelInfoUrl` nothing changes. `LLM_ROUTER_LOCAL_MODEL_INFO_URL`
-overrides the URL, and `off` skips the check.
+Without `modelInfoUrl` nothing changes.
 
 `spendPriority.preferExpiring` ranks candidates with a future quota reset
 first. A local candidate has none, so a policy that wants local ahead of a

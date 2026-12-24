@@ -1,7 +1,8 @@
+import { writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { validatePolicy, type Policy } from "../src/policy/index.js";
 import { cloneDefault, fresh, NOW, run, usage, useSandbox } from "./helpers.js";
@@ -124,6 +125,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   delete process.env[KEY_ENV];
   await Promise.all(servers.splice(0).map(stop));
 });
@@ -197,6 +199,38 @@ describe("local model serving check", () => {
     const result = await route(policyFor(port));
     expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
     expect(reasonFor(result, QWEN)).toMatch(/not serving/);
+  });
+
+  it.each(["absent", "unreadable", "malformed", "empty"])(
+    "leaves out serving models when OpenCode config is %s",
+    async (state) => {
+      const up = await backend("DeepSeek-V4.1-Flash-1214");
+      const port = await gateway([
+        ["DeepSeek-V4.1-Flash-1214", "openai/DeepSeek-V4.1-Flash-1214", `http://127.0.0.1:${up}/v1`],
+      ]);
+      const config = `${sandbox.dir()}/unverified-opencode.json`;
+      if (state === "malformed") writeFileSync(config, "{");
+      if (state === "empty") writeFileSync(config, JSON.stringify({ provider: {} }));
+      process.env["LLM_ROUTER_OPENCODE_CONFIG"] = state === "unreadable" ? sandbox.dir() : config;
+
+      const result = await route(policyFor(port));
+      expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
+      for (const model of [DEEPSEEK, FROST, QWEN]) {
+        expect(reasonFor(result, model)).toMatch(/not listed by OpenCode/);
+      }
+    },
+  );
+
+  it("keeps the policy serving check enabled despite the former environment bypass", async () => {
+    const port = await gateway([
+      ["DeepSeek-V4.1-Flash-1214", "openai/DeepSeek-V4.1-Flash-1214", `http://127.0.0.1:${await closedPort()}/v1`],
+    ]);
+    opencodeConfig(port);
+    vi.stubEnv("LLM_ROUTER_LOCAL_MODEL_INFO_URL", "off");
+
+    const result = await route(policyFor(port));
+    expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
+    expect(reasonFor(result, DEEPSEEK)).toMatch(/not serving/);
   });
 
   it("sends the gateway key to the gateway only", async () => {

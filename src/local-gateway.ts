@@ -15,8 +15,8 @@ import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
  * `local_model_unavailable`).
  *
  * A gateway's `/v1/models` lists every configured model, stopped or not, so
- * neither probe above proves a model is serving. `modelInfoUrl` (overridden by
- * `LLM_ROUTER_LOCAL_MODEL_INFO_URL`) does: it names the deployments behind each
+ * neither probe above proves a model is serving. `modelInfoUrl` does:
+ * it names the deployments behind each
  * gateway model, and each deployment's own `/v1/models` is asked directly.
  */
 
@@ -301,7 +301,7 @@ async function prepareServing(
 
   return ({ harness, model }) => {
     if (model === undefined) return null;
-    if (harness === "opencode" && opencodeModels.size > 0 && !opencodeModels.has(model)) {
+    if (harness === "opencode" && !opencodeModels.has(model)) {
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by OpenCode`;
     }
     if (info.refusal !== null) return info.refusal;
@@ -333,15 +333,14 @@ export async function prepareLocalGateway(
   if (
     !configured &&
     !env["LLM_ROUTER_LOCAL_HEALTH_URL"] &&
-    !env["LLM_ROUTER_LOCAL_MODELS_URL"] &&
-    !env["LLM_ROUTER_LOCAL_MODEL_INFO_URL"]
+    !env["LLM_ROUTER_LOCAL_MODELS_URL"]
   ) {
     return { gatewayRefusal: null, modelRefusal: () => null, servingRefusal: () => null };
   }
   const timeoutMs = configured?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const healthUrl = resolve(env["LLM_ROUTER_LOCAL_HEALTH_URL"], configured?.healthUrl);
   const modelsUrl = resolve(env["LLM_ROUTER_LOCAL_MODELS_URL"], configured?.modelsUrl);
-  const modelInfoUrl = resolve(env["LLM_ROUTER_LOCAL_MODEL_INFO_URL"], configured?.modelInfoUrl);
+  const modelInfoUrl = configured?.modelInfoUrl;
   const modelsSafeLabel = modelsUrl ? diagnosticLabel(modelsUrl) : "";
 
   const gatewayRefusal = healthUrl
