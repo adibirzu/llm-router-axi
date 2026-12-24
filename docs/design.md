@@ -318,20 +318,24 @@ holding its key, to offer only models that are serving:
   gateway key, and hosted deployments are neither probed nor counted as local.
 - An `opencode` candidate must also use a name listed in OpenCode's config.
   An absent, unreadable, or malformed config, or one listing no local models,
-  leaves out every OpenCode local candidate.
+  leaves out every OpenCode local candidate. When its configured endpoint origin
+  differs from `modelInfoUrl`, the router asks that endpoint's `/v1/models`
+  directly, without the gateway key. It must list the name after the OpenCode
+  provider prefix; failures refuse with `local_model_unavailable`. These probes
+  run in parallel with the gateway probes under the same `timeoutMs`.
 - A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
   gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
   is cached or parked, so the model returns on the first route after it serves.
 - **A check that cannot run refuses.** If the gateway is unreachable, slow, or
-  answers an error, or the key variable is empty, every local candidate is
+  answers an error, or the key variable is empty, every gateway-backed local candidate is
   refused with `local_gateway_unavailable`. OpenCode reaches those models
   through the same gateway, so an unproven model would likely fail at launch.
+  Direct OpenCode endpoints are checked independently of gateway availability.
   Other lanes keep their declared order.
 - Each of the two rounds is bounded by `timeoutMs` (default 3000).
 - The station running the router must be able to reach the backends directly.
 - The check covers every `provider: "local"` candidate except those bound to a
-  `privateGateway`. A local model the gateway does not configure is refused, even
-  if OpenCode reaches it at another address.
+  `privateGateway`. A gateway-backed model the gateway does not configure is refused.
 - The check follows gateway aliases. An alias repointed at another serving
   model passes, so pin the backend's own model name in the policy.
 

@@ -1,4 +1,4 @@
-import { isLocalOrTailscaleUrl, loadLocalOpencodeModels } from "./local-discovery.js";
+import { isLocalOrTailscaleUrl, loadLocalOpencodeModels, sanitizeOrigin } from "./local-discovery.js";
 import type { LocalGatewaySettings, Policy } from "./policy/types.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
@@ -271,8 +271,7 @@ type ServingRefusal = LocalGatewayVerdict["servingRefusal"];
 
 /**
  * Ask the gateway which deployments back each model, then ask every
- * self-hosted deployment what it serves. A check that cannot run refuses every
- * local model: OpenCode reaches them through the same gateway.
+ * self-hosted deployment what it serves.
  */
 async function prepareServing(
   url: string,
@@ -281,6 +280,14 @@ async function prepareServing(
   env: Record<string, string | undefined>,
 ): Promise<ServingRefusal> {
   const key = apiKeyEnv ? env[apiKeyEnv]?.trim() : undefined;
+  const opencodeModels = new Map(loadLocalOpencodeModels(env).map((model) => [model.id, model.endpoint]));
+  const directUrls = new Set([...opencodeModels.values()]
+    .filter((endpoint): endpoint is string => endpoint !== undefined && endpoint !== sanitizeOrigin(url))
+    .map((endpoint) => `${endpoint}/v1/models`));
+  const directPromise = Promise.all([...directUrls].map(async (modelsUrl) => [
+    modelsUrl,
+    await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: LOCAL_MODEL_UNAVAILABLE, validateUrl: isLocalOrTailscaleUrl }),
+  ] as const));
   const info: JsonRead = apiKeyEnv && !key
     ? { refusal: `${LOCAL_GATEWAY_UNAVAILABLE}: ${apiKeyEnv} is missing or empty, so serving state is unknown` }
     : await fetchGatewayJson(url, timeoutMs, {
@@ -297,12 +304,19 @@ async function prepareServing(
     await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: "backend", validateUrl: isLocalOrTailscaleUrl }),
   ] as const)));
 
-  const opencodeModels = new Set(loadLocalOpencodeModels(env).map((model) => model.id));
+  const direct = new Map(await directPromise);
 
   return ({ harness, model }) => {
     if (model === undefined) return null;
     if (harness === "opencode" && !opencodeModels.has(model)) {
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by OpenCode`;
+    }
+    const endpoint = harness === "opencode" ? opencodeModels.get(model) : undefined;
+    if (endpoint && endpoint !== sanitizeOrigin(url)) {
+      const list = direct.get(`${endpoint}/v1/models`);
+      if (list?.refusal) return list.refusal;
+      if (list?.ids.has(model.slice(model.indexOf("/") + 1))) return null;
+      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${endpoint} does not list the model)`;
     }
     if (info.refusal !== null) return info.refusal;
     const known = deployments.get(model.slice(model.indexOf("/") + 1));

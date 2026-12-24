@@ -72,7 +72,7 @@ function gateway(deployments: Deployment[], status = 200): Promise<number> {
 function policyFor(port: number, extra: Policy["localGateway"] = {}): Policy {
   const policy = cloneDefault();
   policy.spendPriority.preferExpiring = false;
-  const local = (model: string) => ({ harness: "opencode", provider: "local", model }) as const;
+  const local = (model: string) => ({ harness: "opencode", provider: "local", model, localEndpoint: `http://127.0.0.1:${port}` }) as const;
   policy.candidateGroups["workers"] = [
     local(DEEPSEEK),
     local(FROST),
@@ -191,14 +191,39 @@ describe("local model serving check", () => {
     expect(reasonFor(await route(policy), "litellm/cyberfrost")).toMatch(/not listed by OpenCode/);
   });
 
-  it("still checks models when OpenCode reaches the gateway by another address", async () => {
+  it("refuses a stopped OpenCode endpoint despite a serving gateway deployment", async () => {
+    const up = await backend("qwen4-35b-a3b-exl3-24gb");
     const port = await gateway([
-      ["qwen4-35b-a3b-exl3-24gb", "openai/qwen4-35b-a3b-exl3-24gb", `http://127.0.0.1:${await closedPort()}/v1`],
+      ["qwen4-35b-a3b-exl3-24gb", "openai/qwen4-35b-a3b-exl3-24gb", `http://127.0.0.1:${up}/v1`],
     ]);
     opencodeConfig(await closedPort());
     const result = await route(policyFor(port));
     expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
-    expect(reasonFor(result, QWEN)).toMatch(/not serving/);
+    expect(reasonFor(result, QWEN)).toMatch(/local_model_unavailable/);
+  });
+
+  it("offers a serving OpenCode endpoint even when the gateway is unreachable", async () => {
+    const up = await backend("qwen4-35b-a3b-exl3-24gb");
+    opencodeConfig(up);
+    const result = await route(policyFor(await closedPort()));
+    expect(offered(result)).toEqual([QWEN, "gpt-5.6", "grok"]);
+    expect(backendAuth.every((auth) => auth === undefined)).toBe(true);
+  });
+
+  it("refuses an unauthorized alternate gateway endpoint without sending its key", async () => {
+    const auth: Array<string | undefined> = [];
+    const alternate = await listen((req, res) => {
+      auth.push(req.headers.authorization);
+      res.writeHead(401);
+      res.end();
+    });
+    const port = await gateway([]);
+    opencodeConfig(alternate);
+    const result = await route(policyFor(port));
+    expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
+    expect(reasonFor(result, QWEN)).toMatch(/local_model_unavailable: .*answered 401/);
+    expect(auth).toEqual([undefined]);
+    expect(result.output).not.toContain(KEY);
   });
 
   it.each(["absent", "unreadable", "malformed", "empty"])(
