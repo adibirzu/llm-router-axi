@@ -98,6 +98,9 @@ candidates must also use a name OpenCode lists. Candidates bound to a
 `privateGateway` skip both checks. Left-out models appear in `refused[]` with
 the reason and return by themselves. An unreadable gateway refuses the models it
 backs; direct OpenCode endpoints and the other lanes are unaffected.
+Names match exactly, tags included; see docs/design.md §2.6.
+A check takes at most twice `timeoutMs`, plus any `healthUrl`/`modelsUrl` checks.
+Naming a model in policy cannot stop the gateway repointing an alias.
 
 An optional top-level `providers` block declares per-provider conservation
 guards (`reservePercent`, `advancedOnly`, `allowedKinds`,
