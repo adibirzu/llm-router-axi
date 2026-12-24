@@ -322,9 +322,10 @@ holding its key, to offer only models that are serving:
   is not the gateway's own API base, the router asks `<baseURL>/models` directly,
   without the gateway key; a bare origin means `/v1`. The list must contain the
   name OpenCode sends: the model's `modelID` or `id` override, else the name after
-  the provider prefix. The same name is looked up on the gateway. Matching is
-  exact, tags included. Direct failures refuse with `local_model_unavailable`. These probes
-  run in parallel with the gateway probes under the same `timeoutMs`.
+  the provider prefix. For gateway-backed candidates, that name is looked up
+  on the gateway. Matching is exact, tags included. Direct failures refuse with
+  `local_model_unavailable`. These probes run in parallel with the gateway
+  probes under the same `timeoutMs`.
 - A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
   gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
   is cached or parked, so the model returns on the first route after it serves.
