@@ -3,21 +3,8 @@ import type { LocalGatewaySettings, Policy } from "./policy/types.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
 /**
- * Health and model verification for `provider: "local"` candidates: the local
- * gateway is probed over plain HTTP (healthUrl, then modelsUrl for the
- * candidate's model id) instead of cloud quota telemetry or a daemon CLI.
- *
- * Configuration comes from the policy `localGateway` block, overridden by
- * `LLM_ROUTER_LOCAL_HEALTH_URL` / `LLM_ROUTER_LOCAL_MODELS_URL`; either env
- * var set to `off` disables that probe. With no configuration at all nothing
- * is verified (the historical unmetered behavior); when a probe is configured
- * and fails, the candidate is refused (`local_gateway_unavailable` /
- * `local_model_unavailable`).
- *
- * A gateway's `/v1/models` lists every configured model, stopped or not, so
- * neither probe above proves a model is serving. `modelInfoUrl` does:
- * it names the deployments behind each
- * gateway model, and each deployment's own `/v1/models` is asked directly.
+ * Optional endpoint-aware verification for `provider: "local"` candidates.
+ * See docs/design.md §2.6 for configuration and refusal semantics.
  */
 
 export interface LocalGatewayVerdict {

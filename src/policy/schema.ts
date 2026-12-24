@@ -457,7 +457,7 @@ export const POLICY_SCHEMA = {
           type: "string",
           minLength: 1,
           description:
-            "LiteLLM /model/info URL on loopback or Tailscale. When set, a provider local candidate is offered only if one of its self-hosted deployments lists the model right now, and an opencode candidate only if OpenCode's config lists its exact name. If the gateway cannot be read, every local candidate is refused.",
+            "LiteLLM /model/info URL on loopback or Tailscale. Enables serving verification for local candidates. See docs/design.md §2.6 for OpenCode endpoint matching and refusal semantics.",
         },
         apiKeyEnv: {
           type: "string",
@@ -467,7 +467,7 @@ export const POLICY_SCHEMA = {
         timeoutMs: { type: "integer", minimum: 100, maximum: 60000 },
       },
       description:
-        "Health and model verification for provider local candidates. healthUrl must answer 2xx and modelsUrl (OpenAI /v1/models shape) must list the candidate's model id, else the candidate is refused (local_gateway_unavailable / local_model_unavailable). LLM_ROUTER_LOCAL_HEALTH_URL and LLM_ROUTER_LOCAL_MODELS_URL override; set them to 'off' to skip.",
+        "Health and model verification for provider local candidates. See docs/design.md §2.6 for configuration and refusal semantics.",
     },
     modelFallback: {
       type: "object",

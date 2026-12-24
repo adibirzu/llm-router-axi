@@ -331,10 +331,13 @@ holding its key, to offer only models that are serving:
   candidate is refused with `local_gateway_unavailable`. OpenCode reaches those
   models through the same gateway, so an unproven model would likely fail at
   launch. Direct OpenCode endpoints do not depend on `modelInfoUrl` being
-  readable. When `healthUrl` or `modelsUrl` is also set, those checks still
-  apply first to every local candidate covered by this check. Other lanes keep
-  their declared order.
-- Each of the two rounds is bounded by `timeoutMs` (default 3000).
+  readable. When `healthUrl` or `modelsUrl` is also set, those checks apply
+  first to gateway-backed candidates only; direct OpenCode endpoints are
+  admitted by their own serving check. Other lanes keep their declared order.
+- Each serving-check round is bounded by `timeoutMs` (default 3000): gateway
+  metadata first, then backend probes. Direct endpoint probes start alongside
+  the metadata request. Optional `healthUrl` and `modelsUrl` checks run
+  sequentially before these rounds, each with its own `timeoutMs` bound.
 - The station running the router must be able to reach the backends directly.
 - The check covers every `provider: "local"` candidate except those bound to a
   `privateGateway`. A gateway-backed model the gateway does not configure is
@@ -342,7 +345,15 @@ holding its key, to offer only models that are serving:
 - The check follows gateway aliases. An alias repointed at another serving
   model passes, so pin the backend's own model name in the policy.
 
-Without `modelInfoUrl` nothing changes.
+`localGateway.healthUrl` must answer 2xx; `localGateway.modelsUrl` must return
+an OpenAI-style model list containing the candidate's full model id. Failures
+refuse with `local_gateway_unavailable` and `local_model_unavailable`,
+respectively. `LLM_ROUTER_LOCAL_HEALTH_URL` and `LLM_ROUTER_LOCAL_MODELS_URL`
+override those policy fields; setting either variable to `off` disables only
+that probe. The serving check is enabled solely by policy `modelInfoUrl`.
+Without it, the health and model-list checks apply to all local candidates
+except those bound to a `privateGateway`, with no serving verification or
+OpenCode name check. With no probes configured, no gateway check is performed.
 
 `spendPriority.preferExpiring` ranks candidates with a future quota reset
 first. A local candidate has none, so a policy that wants local ahead of a

@@ -251,10 +251,8 @@ to the policy to offer only the ones that serve right now:
 }
 ```
 
-A stopped model, or a name `opencode models` does not list, is left out of the
-pick and `fallbacks[]`, with the reason in `refused[]`. It returns by itself
-once it serves. If the gateway cannot be read, local models are left out and
-the other lanes keep their order. See [the design](docs/design.md) §2.6.
+See [the local-provider design](docs/design.md#26-the-local-provider) for
+OpenCode name verification, direct endpoint checks, and refusal behavior.
 
 
 ## Commands
