@@ -189,6 +189,16 @@ describe("local model serving check", () => {
     expect(reasonFor(await route(policy), "litellm/cyberfrost")).toMatch(/not listed by OpenCode/);
   });
 
+  it("still checks models when OpenCode reaches the gateway by another address", async () => {
+    const port = await gateway([
+      ["qwen4-35b-a3b-exl3-24gb", "openai/qwen4-35b-a3b-exl3-24gb", `http://127.0.0.1:${await closedPort()}/v1`],
+    ]);
+    opencodeConfig(await closedPort());
+    const result = await route(policyFor(port));
+    expect(offered(result)).toEqual(["gpt-5.6", "grok"]);
+    expect(reasonFor(result, QWEN)).toMatch(/not serving/);
+  });
+
   it("sends the gateway key to the gateway only", async () => {
     const up = await backend("DeepSeek-V4.1-Flash-1214");
     const port = await gateway([

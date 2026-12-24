@@ -307,6 +307,36 @@ zero.
 - `select` accepts `{"harness":"local"}` and `{"harness":"opencode",
   "provider":"local"}` profiles under the same rules.
 
+**Serving check.** A gateway's `/v1/models` lists every configured model,
+including stopped ones. Set `localGateway.modelInfoUrl` to the LiteLLM
+`/model/info` URL, and `localGateway.apiKeyEnv` to the name of the variable
+holding its key, to offer only models that are serving:
+
+- The router reads the deployments behind each gateway model name, then asks
+  each loopback or Tailscale deployment for its own `/v1/models`, in parallel.
+  One deployment that lists the model is enough. Backends never receive the
+  gateway key, and hosted deployments are neither probed nor counted as local.
+- An `opencode` candidate must also use a name listed in OpenCode's config.
+  The name part is skipped when that config is absent or lists no local model.
+- A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
+  gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
+  is cached or parked, so the model returns on the first route after it serves.
+- **A check that cannot run refuses.** If the gateway is unreachable, slow, or
+  answers an error, or the key variable is empty, every local candidate is
+  refused with `local_gateway_unavailable`. OpenCode reaches those models
+  through the same gateway, so an unproven model would likely fail at launch.
+  Other lanes keep their declared order.
+- Each of the two rounds is bounded by `timeoutMs` (default 3000).
+- The station running the router must be able to reach the backends directly.
+- The check covers every `provider: "local"` candidate except those bound to a
+  `privateGateway`. A local model the gateway does not configure is refused, even
+  if OpenCode reaches it at another address.
+- The check follows gateway aliases. An alias repointed at another serving
+  model passes, so pin the backend's own model name in the policy.
+
+Without `modelInfoUrl` nothing changes. `LLM_ROUTER_LOCAL_MODEL_INFO_URL`
+overrides the URL, and `off` skips the check.
+
 `spendPriority.preferExpiring` ranks candidates with a future quota reset
 first. A local candidate has none, so a policy that wants local ahead of a
 metered lane sets `preferExpiring` to `false` and relies on declared order.

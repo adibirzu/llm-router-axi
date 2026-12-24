@@ -71,6 +71,7 @@ examples:
 const NOOP_LOCAL_GATEWAY: LocalGatewayVerdict = {
   gatewayRefusal: null,
   modelRefusal: () => null,
+  servingRefusal: () => null,
 };
 
 interface HarnessModelBindingSpec {

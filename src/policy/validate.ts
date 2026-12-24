@@ -54,7 +54,7 @@ export function validatePolicy(
     issues.push(...checkGroupReferences(value as Policy));
     issues.push(...checkCandidateIdentities(value as Policy, options));
     issues.push(...checkPrivateGateways(value as Policy));
-    issues.push(...checkCloudGateways(value as Policy));
+    issues.push(...checkGatewayUrls(value as Policy));
     issues.push(...checkFallbacks(value as Policy & { _model_fallback?: Record<string, string[]> }));
     issues.push(...checkDailyCeiling(value as Policy));
     issues.push(...checkAdmissionHolds(value as Policy));
@@ -263,8 +263,15 @@ export function checkCandidateIdentities(
   return issues;
 }
 
-function checkCloudGateways(policy: Policy): PolicyIssue[] {
+function checkGatewayUrls(policy: Policy): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
+  const modelInfoUrl = policy.localGateway?.modelInfoUrl;
+  if (modelInfoUrl !== undefined && !isCloudGatewayUrl(modelInfoUrl)) {
+    issues.push({
+      path: "/localGateway/modelInfoUrl",
+      message: "must be an http(s) loopback or Tailscale URL without credentials, query, or fragment",
+    });
+  }
   for (const [name, gateway] of Object.entries(policy.cloudGateways ?? {})) {
     const path = `/cloudGateways/${name}`;
     if (!isCloudGatewayUrl(gateway.baseUrl)) {

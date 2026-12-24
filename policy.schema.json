@@ -612,6 +612,16 @@
           "type": "string",
           "minLength": 1
         },
+        "modelInfoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "description": "LiteLLM /model/info URL on loopback or Tailscale. When set, a provider local candidate is offered only if one of its self-hosted deployments lists the model right now, and an opencode candidate only if OpenCode's config lists its exact name. If the gateway cannot be read, every local candidate is refused. LLM_ROUTER_LOCAL_MODEL_INFO_URL overrides; 'off' skips the check."
+        },
+        "apiKeyEnv": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Name of the environment variable holding the bearer key for modelInfoUrl. The key is never sent to a model backend."
+        },
         "timeoutMs": {
           "type": "integer",
           "minimum": 100,
