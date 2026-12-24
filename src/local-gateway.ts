@@ -1,4 +1,4 @@
-import { isLocalOrTailscaleUrl, loadLocalOpencodeModels, sanitizeOrigin } from "./local-discovery.js";
+import { isLocalOrTailscaleUrl, loadLocalOpencodeModels } from "./local-discovery.js";
 import type { LocalGatewaySettings, Policy } from "./policy/types.js";
 import { LOCAL_PROVIDER, type EngineProfile } from "./selector.js";
 
@@ -256,6 +256,13 @@ function localDeployments(body: unknown): Map<string, Deployment[]> {
 
 type ServingRefusal = LocalGatewayVerdict["servingRefusal"];
 
+/** The API base of the gateway that answers `modelInfoUrl`. */
+function gatewayApiBase(modelInfoUrl: string): string | null {
+  if (!isLocalOrTailscaleUrl(modelInfoUrl)) return null;
+  const { protocol, host, pathname } = new URL(modelInfoUrl);
+  return `${protocol}//${host}${pathname.replace(/(\/v1)?\/model\/info\/?$/, "")}/v1`;
+}
+
 /**
  * Ask the gateway which deployments back each model, then ask every
  * self-hosted deployment what it serves.
@@ -268,10 +275,12 @@ async function prepareServing(
   gatewayModelRefusal: LocalGatewayVerdict["modelRefusal"],
 ): Promise<ServingRefusal> {
   const key = apiKeyEnv ? env[apiKeyEnv]?.trim() : undefined;
-  const opencodeModels = new Map(loadLocalOpencodeModels(env).map((model) => [model.id, model.endpoint]));
-  const directUrls = new Set([...opencodeModels.values()]
-    .filter((endpoint): endpoint is string => endpoint !== undefined && endpoint !== sanitizeOrigin(url))
-    .map((endpoint) => `${endpoint}/v1/models`));
+  const gatewayBase = gatewayApiBase(url);
+  const opencodeModels = new Map(loadLocalOpencodeModels(env).map((model) => [model.id, {
+    upstream: model.upstream ?? model.id.slice(model.id.indexOf("/") + 1),
+    directUrl: model.apiBase && model.apiBase !== gatewayBase ? `${model.apiBase}/models` : null,
+  }]));
+  const directUrls = new Set([...opencodeModels.values()].flatMap(({ directUrl }) => directUrl ?? []));
   const directPromise = Promise.all([...directUrls].map(async (modelsUrl) => [
     modelsUrl,
     await fetchGatewayModels(modelsUrl, timeoutMs, { unavailable: LOCAL_MODEL_UNAVAILABLE, validateUrl: isLocalOrTailscaleUrl }),
@@ -296,20 +305,21 @@ async function prepareServing(
 
   return ({ harness, model }) => {
     if (model === undefined) return gatewayModelRefusal(model);
-    if (harness === "opencode" && !opencodeModels.has(model)) {
+    const configured = harness === "opencode" ? opencodeModels.get(model) : undefined;
+    if (harness === "opencode" && !configured) {
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not listed by OpenCode`;
     }
-    const endpoint = harness === "opencode" ? opencodeModels.get(model) : undefined;
-    if (endpoint && endpoint !== sanitizeOrigin(url)) {
-      const list = direct.get(`${endpoint}/v1/models`);
+    const name = configured?.upstream ?? model.slice(model.indexOf("/") + 1);
+    if (configured?.directUrl) {
+      const list = direct.get(configured.directUrl);
       if (list?.refusal) return list.refusal;
-      if (list?.ids.has(model.slice(model.indexOf("/") + 1))) return null;
-      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${endpoint} does not list the model)`;
+      if (list?.ids.has(name)) return null;
+      return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not serving (${diagnosticLabel(configured.directUrl)} does not list ${name})`;
     }
     const gatewayRefusal = gatewayModelRefusal(model);
     if (gatewayRefusal) return gatewayRefusal;
     if (info.refusal !== null) return info.refusal;
-    const known = deployments.get(model.slice(model.indexOf("/") + 1));
+    const known = deployments.get(name);
     if (!known) return `${LOCAL_MODEL_UNAVAILABLE}: ${model} is not configured on ${diagnosticLabel(url)}`;
     if (known.length === 0) {
       return `${LOCAL_MODEL_UNAVAILABLE}: ${model} has no loopback or Tailscale deployment`;

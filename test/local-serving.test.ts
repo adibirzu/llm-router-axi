@@ -238,6 +238,53 @@ describe("local model serving check", () => {
     },
   );
 
+  /** Point OpenCode's qwen4 provider at `baseURL`, with an optional per-model override. */
+  function qwenConfig(baseURL: string, model: Record<string, string> = {}): void {
+    process.env["LLM_ROUTER_OPENCODE_CONFIG"] = sandbox.writeJson("opencode.json", {
+      provider: { qwen4: { options: { baseURL }, models: { "qwen4-35b-a3b-exl3-24gb": model } } },
+    });
+  }
+
+  it.each([
+    ["the configured path serves", "/proxy/v1/models", true],
+    ["only the root path serves", "/v1/models", false],
+  ])("asks a direct endpoint under its own base path: %s", async (_name, servingPath, isOffered) => {
+    const port = await listen((req, res) => {
+      res.writeHead(req.url === servingPath ? 200 : 404);
+      res.end(JSON.stringify({ data: [{ id: "qwen4-35b-a3b-exl3-24gb" }] }));
+    });
+    qwenConfig(`http://127.0.0.1:${port}/proxy/v1`);
+    const result = await route(policyFor(await closedPort()));
+    expect(offered(result).includes(QWEN)).toBe(isOffered);
+  });
+
+  it("does not treat another API path on the gateway's origin as the gateway", async () => {
+    const up = await backend("qwen4-35b-a3b-exl3-24gb");
+    const port = await gateway([
+      ["qwen4-35b-a3b-exl3-24gb", "openai/qwen4-35b-a3b-exl3-24gb", `http://127.0.0.1:${up}/v1`],
+    ]);
+    qwenConfig(`http://127.0.0.1:${port}/other/v1`);
+    expect(offered(await route(policyFor(port)))).not.toContain(QWEN);
+    for (const path of ["", "/", "/v1", "/v1/"]) {
+      qwenConfig(`http://127.0.0.1:${port}${path}`);
+      expect(offered(await route(policyFor(port)))).toContain(QWEN);
+    }
+  });
+
+  it.each(["id", "modelID"])("checks the name OpenCode sends when a model sets %s", async (field) => {
+    const real = await backend("qwen-real");
+    qwenConfig(`http://127.0.0.1:${real}/v1`, { [field]: "qwen-real" });
+    expect(offered(await route(policyFor(await closedPort())))).toContain(QWEN);
+
+    const port = await gateway([["qwen-real", "openai/qwen-real", `http://127.0.0.1:${real}/v1`]]);
+    qwenConfig(`http://127.0.0.1:${port}/v1`, { [field]: "qwen-real" });
+    expect(offered(await route(policyFor(port)))).toContain(QWEN);
+
+    const alias = await backend("qwen4-35b-a3b-exl3-24gb");
+    qwenConfig(`http://127.0.0.1:${alias}/v1`, { [field]: "qwen-real" });
+    expect(offered(await route(policyFor(await closedPort())))).not.toContain(QWEN);
+  });
+
   it("refuses an unauthorized alternate gateway endpoint without sending its key", async () => {
     const auth: Array<string | undefined> = [];
     const alternate = await listen((req, res) => {

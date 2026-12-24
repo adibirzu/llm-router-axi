@@ -318,10 +318,12 @@ holding its key, to offer only models that are serving:
   gateway key, and hosted deployments are neither probed nor counted as local.
 - An `opencode` candidate must also use a name listed in OpenCode's config.
   An absent, unreadable, or malformed config, or one listing no local models,
-  leaves out every OpenCode local candidate. When its configured endpoint
-  origin differs from `modelInfoUrl`, the router asks that endpoint's `/v1/models`
-  directly, without the gateway key. It must list the name after the OpenCode
-  provider prefix; failures refuse with `local_model_unavailable`. These probes
+  leaves out every OpenCode local candidate. When its configured `baseURL`
+  is not the gateway's own API base, the router asks `<baseURL>/models` directly,
+  without the gateway key; a bare origin means `/v1`. The list must contain the
+  name OpenCode sends: the model's `modelID` or `id` override, else the name after
+  the provider prefix. The same name is looked up on the gateway. Matching is
+  exact, tags included. Direct failures refuse with `local_model_unavailable`. These probes
   run in parallel with the gateway probes under the same `timeoutMs`.
 - A refused candidate is neither picked nor listed in `fallbacks[]`. `route`
   gives the reason in `refused[]`, and `explain` in its candidate table. Nothing
@@ -335,7 +337,7 @@ holding its key, to offer only models that are serving:
   first to gateway-backed candidates only; direct OpenCode endpoints are
   admitted by their own serving check. Other lanes keep their declared order.
 - Each serving-check round is bounded by `timeoutMs` (default 3000): gateway
-  metadata first, then backend probes. Direct endpoint probes start alongside
+  metadata first, then backend probes, so at most twice `timeoutMs`. Direct endpoint probes start alongside
   the metadata request. Optional `healthUrl` and `modelsUrl` checks run
   sequentially before these rounds, each with its own `timeoutMs` bound.
 - The station running the router must be able to reach the backends directly.
@@ -343,7 +345,8 @@ holding its key, to offer only models that are serving:
   `privateGateway`. A gateway-backed model the gateway does not configure is
   refused.
 - The check follows gateway aliases. An alias repointed at another serving
-  model passes, so pin the backend's own model name in the policy.
+  model passes. Naming the backend's own model in the policy makes that less
+  likely but does not prevent it: the gateway's mapping decides what is served.
 
 `localGateway.healthUrl` must answer 2xx; `localGateway.modelsUrl` must return
 an OpenAI-style model list containing the candidate's full model id. Failures

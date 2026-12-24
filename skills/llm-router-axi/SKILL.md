@@ -93,10 +93,11 @@ Codex and Gemini families even through OpenCode. A self-hosted
 verified endpoint evidence.
 
 Set `localGateway.modelInfoUrl` (LiteLLM `/model/info`) and
-`localGateway.apiKeyEnv` to offer only local models that are serving under a
-name OpenCode lists. Left-out models appear in `refused[]` with the reason and
-return by themselves. An unreadable gateway refuses its local models and leaves
-the other lanes in order.
+`localGateway.apiKeyEnv` to offer only local models that are serving. OpenCode
+candidates must also use a name OpenCode lists. Candidates bound to a
+`privateGateway` skip both checks. Left-out models appear in `refused[]` with
+the reason and return by themselves. An unreadable gateway refuses the models it
+backs; direct OpenCode endpoints and the other lanes are unaffected.
 
 An optional top-level `providers` block declares per-provider conservation
 guards (`reservePercent`, `advancedOnly`, `allowedKinds`,
