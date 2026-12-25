@@ -16,7 +16,11 @@ Status: **P2 implementation.** `route`, `select`, `check`, `explain`, `capacity`
 `fm-dispatch-select.mjs` selector on its 14 fixtures. `route` ranks by the
 policy chain order. `select` keeps the fork's spendPriority rotation.
 The policy can set `spendPriority.preferExpiring` to rank candidates by their
-next quota reset.
+next quota reset. With it on, a closing-reset surplus (a cycle window resetting
+within `closingResetHours`, default 36, that still holds at least
+`minRemainingPercent`, default 40) ranks ahead of a merely sooner reset.
+`promoteAheadOfLocal` (default false) is required before that surplus outranks
+an unmetered local lane. `token-status` reports the same signal read-only.
 
 Run it without a global install:
 
@@ -164,6 +168,7 @@ npx -y llm-router-axi triage --evidence "failed: request failed with status code
 npx -y llm-router-axi pick --task "Fix the login retry bug" --candidate opencode:opencode-go/qwen3.8-flash --candidate claude:claude-opus
 npx -y llm-router-axi doctor
 npx -y llm-router-axi shadow report
+npx -y llm-router-axi token-status --json
 ```
 
 `route` output: `harness, model, effort, provider, pool, reason,

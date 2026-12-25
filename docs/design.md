@@ -59,7 +59,7 @@ Top-level routing keys are listed below. The schema rejects unknown keys.
 | `pools` | Split-pool window ids: cursor `auto_usage`/`api_usage`, agy `gemini_5h`/`gemini_weekly` vs `claude_gpt_5h`/`claude_gpt_weekly`, opencode `opencode-go`/`opencode` (default `goWindows`: `["rolling", "weekly", "monthly"]`). |
 | `providers` | Optional per-provider conservation guards (`reservePercent`, `advancedOnly`, `allowedKinds`, `allowedDifficulties`, `allowedSeats`, `allowInFallback`). |
 | `autoDiscovery` | Optional self-discovery autorouting (`enabled`, `position`, `kinds`, `seats`, `includeLocalModels`, `includeOpencodeConfig`, `includeCline`, `worktreeOnly`, `effort`). |
-| `spendPriority` | `weight`, `tieBreaker` (`least-recent-use` \| `declared-order`), `preferKnown`, and optional `preferExpiring`. |
+| `spendPriority` | `weight`, `tieBreaker` (`least-recent-use` \| `declared-order`), `preferKnown`, optional `preferExpiring`, and the closing-reset knobs below. |
 | `candidateGroups` | Named, ordered candidate lists. |
 | `projects` | Optional overrides keyed by project slug (lowercase names joined by `-` or `.`, such as `pentforge.app`). |
 | `seats` | Optional seat lanes keyed by seat name (§2.5). |
@@ -104,6 +104,30 @@ no future reset in user policies too, so listing one first does not shield it
 from the re-sort. Reserve, freshness, cooldown, and capacity
 checks still apply. When a policy omits both reset preferences it uses the
 declared order. `select` keeps its Firstmate ranking.
+
+When `preferExpiring` is on, a closing-reset surplus outranks a merely sooner
+reset. A surplus needs both halves, read from `windows[]` (so a provider whose
+`selection.spendPriority` is unknown still qualifies):
+
+- the window is a subscription cycle, not a short session (`windowSeconds` at
+  least `minCycleWindowSeconds`, default 86400, and `kind` is not `session`);
+- it is closing: `0 < hoursToReset <= closingResetHours` (default 36) or the
+  fraction of the window still left is at most `closingWindowRemainingRatio`
+  (default 0.25);
+- effective remaining and that window's own remaining are both at least
+  `minRemainingPercent` (default 40) and above the effective reserve.
+
+Qualifying candidates rank by required burn rate
+(`remainingPercent / max(hoursToReset, 1)`, higher first), then by the existing
+reset order. `promoteAheadOfLocal` (default false) is the only switch that
+lets a surplus rank ahead of an unmetered local lane; otherwise local stays
+first and surplus only reorders metered lanes. A project may override
+`closingResetHours`, `minRemainingPercent`, and `promoteAheadOfLocal`. The
+fence, `--exclude-family`, `advancedOnly`, reserve, the daily ceiling,
+cooldown, `unknownQuota`, and capacity gates still refuse before any of this
+ranking matters. `route` and `explain` add `expiringSurplus` only when
+`preferExpiring` ranked the lane. `token-status` reports the same signal
+read-only.
 
 The bundled policy enables reset ranking and configures five projects to use
 the declared Codex, Claude, and agy Gemini chain.
@@ -360,8 +384,10 @@ except those bound to a `privateGateway`, with no serving verification or
 OpenCode name check. With no probes configured, no gateway check is performed.
 
 `spendPriority.preferExpiring` ranks candidates with a future quota reset
-first. A local candidate has none, so a policy that wants local ahead of a
-metered lane sets `preferExpiring` to `false` and relies on declared order.
+first, and a closing-reset surplus ahead of that. A local candidate has no
+reset. With `promoteAheadOfLocal` false (the default) local stays ahead of a
+surplus. A policy that wants local ahead of every metered lane, surplus or
+not, sets `preferExpiring` to `false` and relies on declared order.
 
 
 #### Metered LiteLLM gateways

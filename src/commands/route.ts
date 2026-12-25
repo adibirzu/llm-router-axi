@@ -18,6 +18,7 @@ import type { FetchImpl } from "../jev/client.js";
 import { MCP_MODE_VALUES, mcpPlan, parseMcpServers, type McpPlan } from "../mcp.js";
 import { helpBlock, toon } from "../render.js";
 import type { RouterResult } from "../router.js";
+import type { ExpiringSurplus } from "../usage.js";
 
 const ROUTE_FLAGS: FlagSpec[] = [
   ...DESCRIPTOR_FLAGS,
@@ -352,6 +353,24 @@ function toShadowDecision(
   };
 }
 
+/**
+ * Surplus as flat columns. A nested object would split the TOON candidate
+ * table into one block per row, which existing explain assertions depend on
+ * staying a single table.
+ */
+function surplusColumns(surplus: ExpiringSurplus | undefined): Record<string, unknown> {
+  // Only a matched surplus adds columns. An unmatched row would change the
+  // TOON table header for every explain, including lanes with no surplus.
+  if (!surplus?.matched) return {};
+  return {
+    expiringSurplus: surplus.matched,
+    surplusWindow: surplus.windowId,
+    surplusRemaining: surplus.remainingPercent,
+    surplusHours: surplus.hoursToReset,
+    surplusReason: surplus.reason,
+  };
+}
+
 /** Shared candidate table for `explain` and route refusals. */
 export function candidateRows(result: RouterResult): Array<Record<string, unknown>> {
   const byProfile = new Map(result.evaluations.map((evaluation) => [evaluation.profile, evaluation]));
@@ -373,6 +392,7 @@ export function candidateRows(result: RouterResult): Array<Record<string, unknow
       decision: evaluation?.eligible ? "eligible" : "refused",
       reason: evaluation?.reason ?? "not evaluated",
       ...(evaluation?.cooldown ? { cooldown: evaluation.cooldown } : {}),
+      ...surplusColumns(result.surplus?.get(route.profile)),
     };
   });
 }

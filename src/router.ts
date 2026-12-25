@@ -57,8 +57,11 @@ import {
 import {
   candidatePoolName,
   candidateToProfile,
+  closingResetSettings,
+  expiringSurplusFor,
   nextQuotaReset,
   poolEvidence,
+  type ExpiringSurplus,
 } from "./usage.js";
 
 interface DecisionCandidate {
@@ -108,6 +111,8 @@ interface Decision {
   worktreeOnly?: boolean;
   approvalPolicy?: ApprovalPolicy;
   unknownQuota?: UnknownQuotaAdmission;
+  /** Present when preferExpiring ranked this pick, so the caller sees the surplus signal. */
+  expiringSurplus?: ExpiringSurplus;
   reason: string;
   fallbacks: DecisionCandidate[];
   capacity: {
@@ -135,6 +140,8 @@ export interface RouterResult {
   capacity: CapacityVerdict;
   routes: RoutedCandidate[];
   evaluations: CandidateEvaluation[];
+  /** Closing-reset surplus per profile, set only when preferExpiring ranked the lane. */
+  surplus?: Map<EngineProfile, ExpiringSurplus>;
   decision?: Decision;
   /** The persisted reservation when the route admitted with --reserve. */
   reservation?: LedgerReservation;
@@ -313,20 +320,49 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   const unknownQuotaAllow = (candidate: Candidate): boolean =>
     candidate.unknownQuota?.allow === true;
-  if (!primaryNoFallback && (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring)) {
+  const preferExpiring = projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring;
+  const surplusSettings = closingResetSettings(policy.spendPriority, projectRule);
+  const surplusByProfile = new Map<EngineProfile, ExpiringSurplus>();
+  const attachSurplus = !primaryNoFallback && preferExpiring === true;
+  if (attachSurplus) {
     // A fenced candidate is already refused: its telemetry is never read, so
     // a malformed row for it cannot break the ranking of the rest. A
     // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
     // it is a restricted tail and must not jump ahead of the general workers
     // just because its quota resets sooner. An unknown-quota candidate never
     // re-sorts either: it has no usable percentage to expire on.
-    const resets = new Map(routed.map(({ profile, candidate, fenced }) => [
-      profile,
-      fenced !== undefined || candidate.worktreeOnly === true || unknownQuotaAllow(candidate)
-        ? Infinity
-        : nextQuotaReset(profile, quota, now),
+    const blocked = (route: RoutedCandidate): boolean =>
+      route.fenced !== undefined || route.candidate.worktreeOnly === true || unknownQuotaAllow(route.candidate);
+    for (const route of routed) {
+      if (blocked(route)) continue;
+      surplusByProfile.set(
+        route.profile,
+        expiringSurplusFor(
+          route.profile,
+          quota,
+          now,
+          surplusSettings,
+          effectiveProviderReserve(policy, route.profile.provider, projectRule?.reservePercent),
+        ),
+      );
+    }
+    const resets = new Map(routed.map((route) => [
+      route.profile,
+      blocked(route) ? Infinity : nextQuotaReset(route.profile, quota, now, surplusSettings.minCycleWindowSeconds),
     ]));
+    const localPinned = (route: RoutedCandidate): boolean =>
+      !surplusSettings.promoteAheadOfLocal && route.profile.provider === LOCAL_PROVIDER && !blocked(route);
     routed.sort((a, b) => {
+      // An unmetered local lane stays ahead of surplus unless the operator
+      // opted in. Among everyone else, a matched surplus outranks a merely
+      // sooner reset, ordered by required burn rate.
+      const localDelta = Number(localPinned(b)) - Number(localPinned(a));
+      if (localDelta !== 0) return localDelta;
+      const leftSurplus = surplusByProfile.get(a.profile);
+      const rightSurplus = surplusByProfile.get(b.profile);
+      const leftUrgency = leftSurplus?.matched ? leftSurplus.urgency ?? 0 : -1;
+      const rightUrgency = rightSurplus?.matched ? rightSurplus.urgency ?? 0 : -1;
+      if (leftUrgency !== rightUrgency) return rightUrgency - leftUrgency;
       const left = resets.get(a.profile) ?? Infinity;
       const right = resets.get(b.profile) ?? Infinity;
       return left === right ? 0 : left - right;
@@ -525,6 +561,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     capacity,
     routes: routed,
     evaluations: [...refused, ...report.evaluations],
+    ...(attachSurplus ? { surplus: surplusByProfile } : {}),
     ...(reservation ? { reservation } : {}),
     ...(gateSummary ? { dailyCeiling: gateSummary } : {}),
   };
@@ -590,6 +627,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     ...(selectedRoute.declaredEffort && selectedRoute.declaredEffort !== report.selected.effort
       ? { effortCappedFrom: selectedRoute.declaredEffort }
       : {}),
+    ...surplusField(matchedSurplus(surplusByProfile.get(report.selected))),
     reason: selectedEval?.detail ?? "eligible",
     fallbacks: [],
     capacity: {
@@ -643,6 +681,14 @@ function decisionCandidate(
     ...(candidate.approvalPolicy !== undefined ? { approvalPolicy: candidate.approvalPolicy } : {}),
     ...(unknownQuota ? { unknownQuota } : {}),
   };
+}
+
+function matchedSurplus(surplus: ExpiringSurplus | undefined): ExpiringSurplus | undefined {
+  return surplus?.matched ? surplus : undefined;
+}
+
+function surplusField(surplus: ExpiringSurplus | undefined): { expiringSurplus: ExpiringSurplus } | Record<string, never> {
+  return surplus ? { expiringSurplus: surplus } : {};
 }
 
 /** A candidate the router itself drops before the selector prices it. */

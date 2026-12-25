@@ -266,20 +266,221 @@ function poolFromWindows(windowIds: string[], label: string): PoolDeclaration {
   return { poolWindows: windowIds, poolLabel: label };
 }
 
-/** Next future reset among usable windows in the candidate's quota scope. */
-export function nextQuotaReset(profile: EngineProfile, quota: QuotaRead, now: number): number {
+/** Defaults for the optional closing-reset surplus knobs. */
+export const CLOSING_RESET_DEFAULTS = {
+  closingResetHours: 36,
+  closingWindowRemainingRatio: 0.25,
+  minRemainingPercent: 40,
+  minCycleWindowSeconds: 86_400,
+  promoteAheadOfLocal: false,
+} as const;
+
+export interface ClosingResetSettings {
+  closingResetHours: number;
+  closingWindowRemainingRatio: number;
+  minRemainingPercent: number;
+  minCycleWindowSeconds: number;
+  promoteAheadOfLocal: boolean;
+}
+
+/** Policy knobs with the documented defaults filled in for anything omitted. */
+export function closingResetSettings(
+  spend: Partial<ClosingResetSettings> | undefined,
+  project?: Partial<Pick<ClosingResetSettings, "closingResetHours" | "minRemainingPercent" | "promoteAheadOfLocal">>,
+): ClosingResetSettings {
+  return {
+    closingResetHours: project?.closingResetHours ?? spend?.closingResetHours ?? CLOSING_RESET_DEFAULTS.closingResetHours,
+    closingWindowRemainingRatio: spend?.closingWindowRemainingRatio ?? CLOSING_RESET_DEFAULTS.closingWindowRemainingRatio,
+    minRemainingPercent: project?.minRemainingPercent ?? spend?.minRemainingPercent ?? CLOSING_RESET_DEFAULTS.minRemainingPercent,
+    minCycleWindowSeconds: spend?.minCycleWindowSeconds ?? CLOSING_RESET_DEFAULTS.minCycleWindowSeconds,
+    promoteAheadOfLocal: project?.promoteAheadOfLocal ?? spend?.promoteAheadOfLocal ?? CLOSING_RESET_DEFAULTS.promoteAheadOfLocal,
+  };
+}
+
+export interface ExpiringSurplus {
+  matched: boolean;
+  windowId: string | null;
+  remainingPercent: number | null;
+  hoursToReset: number | null;
+  resetsAt: string | null;
+  /** required burn rate: remainingPercent / max(hoursToReset, 1). Null when unmatched. */
+  urgency: number | null;
+  reason: string;
+}
+
+const UNMATCHED: ExpiringSurplus = {
+  matched: false,
+  windowId: null,
+  remainingPercent: null,
+  hoursToReset: null,
+  resetsAt: null,
+  urgency: null,
+  reason: "no closing cycle window with surplus headroom",
+};
+
+function usablePercent(value: unknown): value is number {
+  return typeof value === "number" && value >= 0 && value <= 100;
+}
+
+/**
+ * The provider-wide figure the selector prices on: the tightest known
+ * effective availability, else the tightest usable window percentage.
+ */
+export function effectiveRemaining(provider: QuotaProvider | undefined): number | null {
+  if (!provider) return null;
+  const known = (provider.quotaSemantics?.effectiveAvailability ?? [])
+    .filter((item) => item?.status === "known" && usablePercent(item.effectivePercentRemaining))
+    .map((item) => item.effectivePercentRemaining as number);
+  if (known.length > 0) return Math.min(...known);
+  const windows = (provider.windows ?? [])
+    .map((window) => window?.percentRemaining)
+    .filter(usablePercent);
+  return windows.length > 0 ? Math.min(...windows) : null;
+}
+
+export interface SurplusWindow {
+  id: string;
+  kind?: string;
+  percentRemaining: number;
+  resetsAt: string;
+  resetEpoch: number;
+  hoursToReset: number;
+  windowSeconds?: number;
+}
+
+/** Future usable windows in the candidate's quota scope. */
+export function scopedFutureWindows(
+  profile: EngineProfile,
+  quota: QuotaRead,
+  now: number,
+  options: { ignoreScope?: boolean } = {},
+): SurplusWindow[] {
   const provider = usageProvider(quota, profile.provider);
-  const scope = profile.poolWindows?.length
-    ? profile.poolWindows
-    : profile.quotaWindow ? [profile.quotaWindow] : undefined;
-  let earliest = Number.POSITIVE_INFINITY;
+  const scope = options.ignoreScope
+    ? undefined
+    : profile.poolWindows?.length
+      ? profile.poolWindows
+      : profile.quotaWindow ? [profile.quotaWindow] : undefined;
+  const found: SurplusWindow[] = [];
   for (const window of provider?.windows ?? []) {
-    if (!window || (scope && (!window.id || !scope.includes(window.id)))) continue;
-    const remaining = window.percentRemaining;
-    if (typeof remaining !== "number" || !(remaining >= 0 && remaining <= 100)) continue;
+    if (!window?.id || (scope && !scope.includes(window.id))) continue;
+    if (!usablePercent(window.percentRemaining)) continue;
     if (typeof window.resetsAt !== "string") continue;
-    const reset = Date.parse(window.resetsAt) / 1000;
-    if (reset > now && reset < earliest) earliest = reset;
+    const resetEpoch = Date.parse(window.resetsAt) / 1000;
+    if (!(resetEpoch > now)) continue;
+    found.push({
+      id: window.id,
+      ...(window.kind ? { kind: window.kind } : {}),
+      percentRemaining: window.percentRemaining,
+      resetsAt: window.resetsAt,
+      resetEpoch,
+      hoursToReset: (resetEpoch - now) / 3600,
+      ...(typeof window.windowSeconds === "number" ? { windowSeconds: window.windowSeconds } : {}),
+    });
+  }
+  return found;
+}
+
+/**
+ * A window that is clearly a short session. An omitted length is not short:
+ * older telemetry and the existing reset fixtures omit `windowSeconds`, and
+ * those windows keep the historical reset ranking. Surplus detection uses
+ * `knownCycleWindow`, which requires the length.
+ */
+function isShortSession(window: SurplusWindow, minCycleWindowSeconds: number): boolean {
+  if (window.kind === "session") return true;
+  return typeof window.windowSeconds === "number" && window.windowSeconds < minCycleWindowSeconds;
+}
+
+function knownCycleWindow(window: SurplusWindow, minCycleWindowSeconds: number): boolean {
+  if (isShortSession(window, minCycleWindowSeconds)) return false;
+  return typeof window.windowSeconds === "number" && window.windowSeconds >= minCycleWindowSeconds;
+}
+
+/**
+ * A closing-reset surplus on one candidate. Both halves are required: a cycle
+ * window that is closing (hours left, or the fraction of the window left) and
+ * headroom at or above the surplus floor and the reserve. A short session
+ * window never qualifies. Selection spendPriority is not consulted, so a
+ * provider whose selection status is unknown still qualifies from its windows.
+ */
+export function expiringSurplusFor(
+  profile: EngineProfile,
+  quota: QuotaRead,
+  now: number,
+  settings: ClosingResetSettings,
+  reservePercent: number,
+): ExpiringSurplus {
+  if (profile.provider === "local") return { ...UNMATCHED, reason: "local lane is unmetered" };
+  const provider = usageProvider(quota, profile.provider);
+  const floor = Math.max(settings.minRemainingPercent, reservePercent);
+  const effective = effectiveRemaining(provider);
+  // Pool scope still prices the candidate. Surplus detection looks at every
+  // future cycle window, because a declared pool can name a window the live
+  // row does not carry while a sibling cycle is the one about to reset.
+  const windows = scopedFutureWindows(profile, quota, now, { ignoreScope: true }).filter((window) =>
+    knownCycleWindow(window, settings.minCycleWindowSeconds),
+  );
+  if (windows.length === 0) return { ...UNMATCHED, reason: "no future subscription-cycle window" };
+  if (effective === null || effective < floor) {
+    return {
+      ...UNMATCHED,
+      reason: `effective remaining ${effective ?? "unknown"}% is below ${floor}% surplus floor`,
+    };
+  }
+  const closing = windows.filter((window) => {
+    const byHours = window.hoursToReset <= settings.closingResetHours;
+    const byRatio = typeof window.windowSeconds === "number"
+      && window.windowSeconds > 0
+      && (window.hoursToReset * 3600) / window.windowSeconds <= settings.closingWindowRemainingRatio;
+    return byHours || byRatio;
+  });
+  if (closing.length === 0) {
+    return { ...UNMATCHED, reason: "cycle window is not closing" };
+  }
+  // The binding closing window is the soonest one that itself still holds the
+  // surplus. A window below the floor cannot be the one we burn down.
+  const qualifying = closing
+    .filter((window) => window.percentRemaining >= floor)
+    .sort((left, right) => left.hoursToReset - right.hoursToReset);
+  const best = qualifying[0];
+  if (!best) {
+    return {
+      ...UNMATCHED,
+      reason: `closing window remaining is below ${floor}% surplus floor`,
+    };
+  }
+  const hours = Math.max(best.hoursToReset, 1);
+  return {
+    matched: true,
+    windowId: best.id,
+    remainingPercent: best.percentRemaining,
+    hoursToReset: best.hoursToReset,
+    resetsAt: best.resetsAt,
+    urgency: best.percentRemaining / hours,
+    reason: `closing reset in ${best.hoursToReset.toFixed(1)}h with ${best.percentRemaining}% remaining`,
+  };
+}
+
+/**
+ * Next future reset among usable cycle windows in the candidate's quota
+ * scope. A session window, or one shorter than `minCycleWindowSeconds`, does
+ * not count: a 5-hour rolling session must not jump a weekly subscription
+ * just because it resets sooner. Eligibility still prices that short window,
+ * so an exhausted one remains a hard blocker.
+ */
+export function nextQuotaReset(
+  profile: EngineProfile,
+  quota: QuotaRead,
+  now: number,
+  minCycleWindowSeconds: number = CLOSING_RESET_DEFAULTS.minCycleWindowSeconds,
+): number {
+  const windows = scopedFutureWindows(profile, quota, now).filter((window) =>
+    !isShortSession(window, minCycleWindowSeconds),
+  );
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const window of windows) {
+    if (window.resetEpoch < earliest) earliest = window.resetEpoch;
   }
   return earliest;
 }

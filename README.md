@@ -343,7 +343,21 @@ primary rank (1-based). The lowest-ranked *eligible* candidate wins, so an
 OpenCode Go model beats a subscription with more headroom; a candidate is skipped
 only for reserve, cooldown, stale telemetry, or machine capacity. `spendPriority`
 (and then least-recent use) breaks a tie only among candidates sharing a chain
-rank.
+rank. With `spendPriority.preferExpiring` on, a closing-reset surplus (cycle
+window resetting within `closingResetHours`, default 36, still holding at least
+`minRemainingPercent`, default 40) ranks ahead of a merely sooner reset.
+`promoteAheadOfLocal` (default false) is required before that surplus outranks
+an unmetered local lane.
+
+`token-status` is the read-only counterpart. It reports every subscription
+window (remaining percent, reset, whether a closing-reset surplus matched) and
+the current decision on `ship/easy`, `ship/medium`, `ship/hard`,
+`review/medium`, and `architecture/medium`. It never writes policy or state.
+
+```sh
+npx llm-router-axi token-status
+npx llm-router-axi token-status --json --usage-json usage.json --now 1767225600
+```
 
 ## Jev (Slices 1-2: classify, triage, pick — never routes)
 
