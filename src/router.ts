@@ -57,8 +57,11 @@ import {
 import {
   candidatePoolName,
   candidateToProfile,
+  closingResetSettings,
+  expiringSurplusFor,
   nextQuotaReset,
   poolEvidence,
+  type ExpiringSurplus,
 } from "./usage.js";
 
 interface DecisionCandidate {
@@ -108,6 +111,8 @@ interface Decision {
   worktreeOnly?: boolean;
   approvalPolicy?: ApprovalPolicy;
   unknownQuota?: UnknownQuotaAdmission;
+  /** Present when preferExpiring ranked this pick, so the caller sees the surplus signal. */
+  expiringSurplus?: ExpiringSurplus;
   reason: string;
   fallbacks: DecisionCandidate[];
   capacity: {
@@ -135,6 +140,8 @@ export interface RouterResult {
   capacity: CapacityVerdict;
   routes: RoutedCandidate[];
   evaluations: CandidateEvaluation[];
+  /** Closing-reset surplus per profile, set only when preferExpiring ranked the lane. */
+  surplus?: Map<EngineProfile, ExpiringSurplus>;
   decision?: Decision;
   /** The persisted reservation when the route admitted with --reserve. */
   reservation?: LedgerReservation;
@@ -313,33 +320,87 @@ export function routeLane(params: RouteLaneParams): RouterResult {
 
   const unknownQuotaAllow = (candidate: Candidate): boolean =>
     candidate.unknownQuota?.allow === true;
-  if (!primaryNoFallback && (projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring)) {
+  const preferExpiring = projectRule?.preferExpiring ?? policy.spendPriority.preferExpiring;
+  const surplusSettings = closingResetSettings(policy.spendPriority, projectRule);
+  const surplusByProfile = new Map<EngineProfile, ExpiringSurplus>();
+  const attachSurplus = !primaryNoFallback && preferExpiring === true;
+  if (attachSurplus) {
     // A fenced candidate is already refused: its telemetry is never read, so
     // a malformed row for it cannot break the ranking of the rest. A
     // worktree-only candidate (the auto-approve lane) likewise never re-sorts:
     // it is a restricted tail and must not jump ahead of the general workers
     // just because its quota resets sooner. An unknown-quota candidate never
     // re-sorts either: it has no usable percentage to expire on.
-    const resets = new Map(routed.map(({ profile, candidate, fenced }) => [
-      profile,
-      fenced !== undefined || candidate.worktreeOnly === true || unknownQuotaAllow(candidate)
-        ? Infinity
-        : nextQuotaReset(profile, quota, now),
+    const blocked = (route: RoutedCandidate): boolean =>
+      route.fenced !== undefined || route.candidate.worktreeOnly === true || unknownQuotaAllow(route.candidate);
+    for (const route of routed) {
+      if (blocked(route)) continue;
+      surplusByProfile.set(
+        route.profile,
+        expiringSurplusFor(
+          route.profile,
+          quota,
+          now,
+          surplusSettings,
+          effectiveProviderReserve(policy, route.profile.provider, projectRule?.reservePercent),
+        ),
+      );
+    }
+    const resets = new Map(routed.map((route) => [
+      route.profile,
+      blocked(route) ? Infinity : nextQuotaReset(route.profile, quota, now, surplusSettings.minCycleWindowSeconds),
     ]));
-    routed.sort((a, b) => {
+    const byRank = (a: RoutedCandidate, b: RoutedCandidate): number => {
+      const leftSurplus = surplusByProfile.get(a.profile);
+      const rightSurplus = surplusByProfile.get(b.profile);
+      const leftUrgency = leftSurplus?.matched ? leftSurplus.urgency ?? 0 : -1;
+      const rightUrgency = rightSurplus?.matched ? rightSurplus.urgency ?? 0 : -1;
+      if (leftUrgency !== rightUrgency) return rightUrgency - leftUrgency;
       const left = resets.get(a.profile) ?? Infinity;
       const right = resets.get(b.profile) ?? Infinity;
       return left === right ? 0 : left - right;
-    });
+    };
+    if (surplusSettings.promoteAheadOfLocal) {
+      routed.sort(byRank);
+    } else {
+      // Local lanes stay where they were declared. Metered lanes reorder
+      // only inside the gaps between those local barriers, so a tail local
+      // never jumps ahead and a leading local, worktree-only or not, is not
+      // overtaken.
+      const next: RoutedCandidate[] = [];
+      let segment: RoutedCandidate[] = [];
+      const flush = (): void => {
+        segment.sort(byRank);
+        next.push(...segment);
+        segment = [];
+      };
+      for (const route of routed) {
+        if (route.profile.provider === LOCAL_PROVIDER && route.fenced === undefined) {
+          flush();
+          next.push(route);
+        } else {
+          segment.push(route);
+        }
+      }
+      flush();
+      routed.splice(0, routed.length, ...next);
+    }
   }
   // An unknown-quota candidate is always last in order: it ranks after every
   // candidate with a real quota percentage and never wins through
   // preferExpiring, so the partition is applied even when that sort is off.
   {
-    const withQuota = routed.filter((route) => !unknownQuotaAllow(route.candidate));
-    const withoutQuota = routed.filter((route) => unknownQuotaAllow(route.candidate));
-    routed.length = 0;
-    routed.push(...withQuota, ...withoutQuota);
+    // Unknown-quota lanes go last, but a local barrier the operator did not
+    // opt to promote past stays where the surplus sort put it.
+    const holdLocal = attachSurplus && !surplusSettings.promoteAheadOfLocal;
+    const next: RoutedCandidate[] = [];
+    const deferred: RoutedCandidate[] = [];
+    for (const route of routed) {
+      const pinned = holdLocal && route.profile.provider === LOCAL_PROVIDER && route.fenced === undefined;
+      if (!pinned && unknownQuotaAllow(route.candidate)) deferred.push(route);
+      else next.push(route);
+    }
+    routed.splice(0, routed.length, ...next, ...deferred);
   }
 
   const refused: CandidateEvaluation[] = [];
@@ -525,6 +586,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     capacity,
     routes: routed,
     evaluations: [...refused, ...report.evaluations],
+    ...(attachSurplus ? { surplus: surplusByProfile } : {}),
     ...(reservation ? { reservation } : {}),
     ...(gateSummary ? { dailyCeiling: gateSummary } : {}),
   };
@@ -590,6 +652,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
     ...(selectedRoute.declaredEffort && selectedRoute.declaredEffort !== report.selected.effort
       ? { effortCappedFrom: selectedRoute.declaredEffort }
       : {}),
+    ...surplusField(matchedSurplus(surplusByProfile.get(report.selected))),
     reason: selectedEval?.detail ?? "eligible",
     fallbacks: [],
     capacity: {
@@ -607,14 +670,17 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   // fallback candidates, even when siblings are eligible.
   if (!selectedNoFallback) {
     const selectedIdentity = profileIdentity(report.selected);
+    const seenIdentities = new Set<string>([selectedIdentity]);
     for (let index = 0; index < routed.length; index++) {
       if (index === selectedIndex) continue;
       const route = routed[index];
       if (!route) continue;
-      if (profileIdentity(route.profile) === selectedIdentity) continue;
+      const identity = profileIdentity(route.profile);
+      if (seenIdentities.has(identity)) continue;
       const evaluation = byProfile.get(route.profile);
       if (!evaluation?.eligible) continue;
       if (!params.allowAdvanced && providerDisallowedInFallback(policy, route.profile.provider)) continue;
+      seenIdentities.add(identity);
       decision.fallbacks.push(describe(route));
       if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
     }
@@ -643,6 +709,14 @@ function decisionCandidate(
     ...(candidate.approvalPolicy !== undefined ? { approvalPolicy: candidate.approvalPolicy } : {}),
     ...(unknownQuota ? { unknownQuota } : {}),
   };
+}
+
+function matchedSurplus(surplus: ExpiringSurplus | undefined): ExpiringSurplus | undefined {
+  return surplus?.matched ? surplus : undefined;
+}
+
+function surplusField(surplus: ExpiringSurplus | undefined): { expiringSurplus: ExpiringSurplus } | Record<string, never> {
+  return surplus ? { expiringSurplus: surplus } : {};
 }
 
 /** A candidate the router itself drops before the selector prices it. */

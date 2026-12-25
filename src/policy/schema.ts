@@ -208,7 +208,40 @@ export const POLICY_SCHEMA = {
         tieBreaker: { enum: ["least-recent-use", "declared-order"] },
         preferExpiring: {
           type: "boolean",
-          description: "For route and explain, prefer candidates whose quota windows reset sooner.",
+          description: "For route and explain, prefer candidates whose quota windows reset sooner. When the closing-reset knobs match, a closing high-remaining subscription ranks ahead of a merely sooner reset.",
+        },
+        closingResetHours: {
+          type: "number",
+          exclusiveMinimum: 0,
+          maximum: 744,
+          description:
+            "Hours until reset at or below which a cycle window is closing (default 36). Read only when preferExpiring is on.",
+        },
+        closingWindowRemainingRatio: {
+          type: "number",
+          exclusiveMinimum: 0,
+          maximum: 1,
+          description:
+            "A cycle window is also closing when the fraction of the window still left is at most this ratio (default 0.25).",
+        },
+        minRemainingPercent: {
+          type: "number",
+          minimum: 0,
+          maximum: 100,
+          description:
+            "Minimum effective percent remaining for a closing window to count as surplus (default 40). A closing window below this is never promoted.",
+        },
+        minCycleWindowSeconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 3_200_000,
+          description:
+            "Shortest window, in seconds, treated as a subscription cycle (default 86400). A shorter session window never triggers surplus.",
+        },
+        promoteAheadOfLocal: {
+          type: "boolean",
+          description:
+            "When true, a closing-reset surplus subscription ranks ahead of an unmetered local lane. Default false: local stays ahead and surplus only reorders metered lanes.",
         },
         preferKnown: {
           type: "boolean",
@@ -762,6 +795,22 @@ export const POLICY_SCHEMA = {
         preferExpiring: {
           type: "boolean",
           description: "Override spendPriority.preferExpiring for this project.",
+        },
+        closingResetHours: {
+          type: "number",
+          exclusiveMinimum: 0,
+          maximum: 744,
+          description: "Override spendPriority.closingResetHours for this project.",
+        },
+        minRemainingPercent: {
+          type: "number",
+          minimum: 0,
+          maximum: 100,
+          description: "Override spendPriority.minRemainingPercent for this project.",
+        },
+        promoteAheadOfLocal: {
+          type: "boolean",
+          description: "Override spendPriority.promoteAheadOfLocal for this project.",
         },
         excludeHarnesses: {
           type: "array",

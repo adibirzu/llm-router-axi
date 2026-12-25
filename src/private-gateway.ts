@@ -801,6 +801,22 @@ export function releasePrivateGatewaySlot(leaseId: string, opts?: SlotsOpts): bo
 }
 
 /**
+ * Live lease count without pruning or writing the slot file. A read-only
+ * report uses this so a dead lease stays for the route that owns it.
+ */
+export function readPrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts): number {
+  const path = slotsFilePath(opts);
+  const backendKey = resolveBackendKey(gatewayName, opts?.config, opts);
+  const resolveLegacy = createLegacyBackendResolver(opts);
+  const urlCtx = createUrlResolutionContext(gatewayName, backendKey, opts?.config, opts, resolveLegacy);
+  if (!existsSync(path)) return 0;
+  const leases = readSlots(path).filter((lease) => isPidAlive(lease.pid));
+  return leases.filter((lease) =>
+    leaseMatchesTarget(lease, gatewayName, backendKey, resolveLegacy, urlCtx),
+  ).length;
+}
+
+/**
  * Check every referenced private gateway with one fetch pass and record the
  * verdict per gateway: `null` means ready, a string is a redacted refusal.
  * Returns an empty map immediately when no candidate references one.
@@ -808,7 +824,7 @@ export function releasePrivateGatewaySlot(leaseId: string, opts?: SlotsOpts): bo
 export async function preparePrivateGateways(
   policy: Policy,
   candidates: Array<string | Candidate>,
-  opts?: { fetchImpl?: typeof fetch },
+  opts?: { fetchImpl?: typeof fetch; readOnly?: boolean },
 ): Promise<Map<string, string | null>> {
   const verdicts = new Map<string, string | null>();
   const keys: string[] = [];
@@ -845,7 +861,8 @@ export async function preparePrivateGateways(
       verdicts.set(key, result.code);
       continue;
     }
-    const active = activePrivateGatewaySlots(key, {
+    const count = opts?.readOnly ? readPrivateGatewaySlots : activePrivateGatewaySlots;
+    const active = count(key, {
       config,
       baseUrl: creds.baseUrl,
       policy,

@@ -54,6 +54,8 @@ export interface EngineSettings {
 
 export interface QuotaWindow {
   id?: string;
+  /** usage-axi window class: session, weekly, monthly, credits, model, unknown. */
+  kind?: string;
   percentRemaining?: number;
   resetsAt?: string | null;
   /**
@@ -63,7 +65,7 @@ export interface QuotaWindow {
    * rolling one (<= 21600).
    */
   percentUsed?: number;
-  windowSeconds?: number;
+  windowSeconds?: number | null;
 }
 
 interface EffectiveAvailability {

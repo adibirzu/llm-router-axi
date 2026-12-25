@@ -39,7 +39,12 @@
     "weight": 1,
     "tieBreaker": "least-recent-use",
     "preferKnown": true,
-    "preferExpiring": true
+    "preferExpiring": true,
+    "closingResetHours": 36,
+    "closingWindowRemainingRatio": 0.25,
+    "minRemainingPercent": 40,
+    "minCycleWindowSeconds": 86400,
+    "promoteAheadOfLocal": false
   },
   "jev": {
     "shadow": {

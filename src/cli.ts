@@ -22,6 +22,7 @@ import { routeCommand } from "./commands/route.js";
 import { selectCommand, SELECT_HELP } from "./commands/select.js";
 import { shadowCommand, SHADOW_HELP } from "./commands/shadow.js";
 import { taskClassifyCommand, TASK_CLASSIFY_HELP } from "./commands/task-classify.js";
+import { tokenStatusCommand, TOKEN_STATUS_HELP } from "./commands/token-status.js";
 import { triageCommand, TRIAGE_HELP } from "./commands/triage.js";
 import { DESCRIPTION } from "./description.js";
 import { loadEffectivePolicy } from "./policy/index.js";
@@ -32,9 +33,9 @@ export { DESCRIPTION };
 
 const LANE_COUNT = 15;
 
-export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch|reserve|reconcile|daily-status> [flags]
-commands[16]:
-  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status
+export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch|reserve|reconcile|daily-status|token-status> [flags]
+commands[17]:
+  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status, token-status
   route chain=<harness step-down walk>
   shadow report=<read-only shadow ledger summary>
 flags[2]:
@@ -56,6 +57,7 @@ examples:
   llm-router-axi doctor
   llm-router-axi shadow report
   llm-router-axi launch --harness codex --model gpt-5.6 -- probe-arg
+  llm-router-axi token-status --json
 `;
 
 export type MainOptions = {
@@ -85,6 +87,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
       reserve: (args) => reserveCommand(args),
       reconcile: (args) => reconcileCommand(args),
       "daily-status": (args) => dailyStatusCommand(args),
+      "token-status": (args) => tokenStatusCommand(args),
       policy: (args) => policyCommand(args),
       shadow: (args) => shadowCommand(args),
       launch: (args) => launchCommand(args),
@@ -122,6 +125,8 @@ export async function main(options: MainOptions = {}): Promise<void> {
           return RECONCILE_HELP;
         case "daily-status":
           return DAILY_STATUS_HELP;
+        case "token-status":
+          return TOKEN_STATUS_HELP;
         case "shadow":
           return SHADOW_HELP;
         case "launch":

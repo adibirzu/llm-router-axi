@@ -147,6 +147,12 @@ export type ProjectRouting = {
   effort?: Effort;
   reservePercent?: number;
   preferExpiring?: boolean;
+  /** Override spendPriority.closingResetHours for this project. */
+  closingResetHours?: number;
+  /** Override spendPriority.minRemainingPercent for this project. */
+  minRemainingPercent?: number;
+  /** Override spendPriority.promoteAheadOfLocal for this project. */
+  promoteAheadOfLocal?: boolean;
   /**
    * Harnesses this project never routes to. The fence drops them from
    * whichever chain the route uses (a kind lane, a seat, or the project's
@@ -265,6 +271,35 @@ export interface SpendPrioritySettings {
   tieBreaker: "least-recent-use" | "declared-order";
   preferKnown: boolean;
   preferExpiring?: boolean;
+  /**
+   * A cycle window whose reset is at most this many hours away is closing.
+   * Optional; the router default is 36. Only read when preferExpiring is on.
+   */
+  closingResetHours?: number;
+  /**
+   * A cycle window is also closing when the fraction of the window still
+   * left is at most this ratio. Optional; the router default is 0.25.
+   */
+  closingWindowRemainingRatio?: number;
+  /**
+   * Minimum effective percent remaining for a closing window to count as
+   * surplus. Optional; the router default is 40. A closing window below this
+   * is never promoted.
+   */
+  minRemainingPercent?: number;
+  /**
+   * Shortest window, in seconds, that can be a subscription cycle. Shorter
+   * windows (a 5h session) never trigger surplus. Optional; the router
+   * default is 86400.
+   */
+  minCycleWindowSeconds?: number;
+  /**
+   * When true, a closing-reset surplus subscription ranks ahead of an
+   * unmetered local lane. When false or omitted, local stays ahead and
+   * surplus only reorders metered lanes. Optional; the router default is
+   * false.
+   */
+  promoteAheadOfLocal?: boolean;
 }
 
 export interface JevShadowSettings {
