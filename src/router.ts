@@ -350,14 +350,7 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       route.profile,
       blocked(route) ? Infinity : nextQuotaReset(route.profile, quota, now, surplusSettings.minCycleWindowSeconds),
     ]));
-    const localPinned = (route: RoutedCandidate): boolean =>
-      !surplusSettings.promoteAheadOfLocal && route.profile.provider === LOCAL_PROVIDER && !blocked(route);
-    routed.sort((a, b) => {
-      // An unmetered local lane stays ahead of surplus unless the operator
-      // opted in. Among everyone else, a matched surplus outranks a merely
-      // sooner reset, ordered by required burn rate.
-      const localDelta = Number(localPinned(b)) - Number(localPinned(a));
-      if (localDelta !== 0) return localDelta;
+    const byRank = (a: RoutedCandidate, b: RoutedCandidate): number => {
       const leftSurplus = surplusByProfile.get(a.profile);
       const rightSurplus = surplusByProfile.get(b.profile);
       const leftUrgency = leftSurplus?.matched ? leftSurplus.urgency ?? 0 : -1;
@@ -366,16 +359,48 @@ export function routeLane(params: RouteLaneParams): RouterResult {
       const left = resets.get(a.profile) ?? Infinity;
       const right = resets.get(b.profile) ?? Infinity;
       return left === right ? 0 : left - right;
-    });
+    };
+    if (surplusSettings.promoteAheadOfLocal) {
+      routed.sort(byRank);
+    } else {
+      // Local lanes stay where they were declared. Metered lanes reorder
+      // only inside the gaps between those local barriers, so a tail local
+      // never jumps ahead and a leading local, worktree-only or not, is not
+      // overtaken.
+      const next: RoutedCandidate[] = [];
+      let segment: RoutedCandidate[] = [];
+      const flush = (): void => {
+        segment.sort(byRank);
+        next.push(...segment);
+        segment = [];
+      };
+      for (const route of routed) {
+        if (route.profile.provider === LOCAL_PROVIDER && route.fenced === undefined) {
+          flush();
+          next.push(route);
+        } else {
+          segment.push(route);
+        }
+      }
+      flush();
+      routed.splice(0, routed.length, ...next);
+    }
   }
   // An unknown-quota candidate is always last in order: it ranks after every
   // candidate with a real quota percentage and never wins through
   // preferExpiring, so the partition is applied even when that sort is off.
   {
-    const withQuota = routed.filter((route) => !unknownQuotaAllow(route.candidate));
-    const withoutQuota = routed.filter((route) => unknownQuotaAllow(route.candidate));
-    routed.length = 0;
-    routed.push(...withQuota, ...withoutQuota);
+    // Unknown-quota lanes go last, but a local barrier the operator did not
+    // opt to promote past stays where the surplus sort put it.
+    const holdLocal = attachSurplus && !surplusSettings.promoteAheadOfLocal;
+    const next: RoutedCandidate[] = [];
+    const deferred: RoutedCandidate[] = [];
+    for (const route of routed) {
+      const pinned = holdLocal && route.profile.provider === LOCAL_PROVIDER && route.fenced === undefined;
+      if (!pinned && unknownQuotaAllow(route.candidate)) deferred.push(route);
+      else next.push(route);
+    }
+    routed.splice(0, routed.length, ...next, ...deferred);
   }
 
   const refused: CandidateEvaluation[] = [];
@@ -645,14 +670,17 @@ export function routeLane(params: RouteLaneParams): RouterResult {
   // fallback candidates, even when siblings are eligible.
   if (!selectedNoFallback) {
     const selectedIdentity = profileIdentity(report.selected);
+    const seenIdentities = new Set<string>([selectedIdentity]);
     for (let index = 0; index < routed.length; index++) {
       if (index === selectedIndex) continue;
       const route = routed[index];
       if (!route) continue;
-      if (profileIdentity(route.profile) === selectedIdentity) continue;
+      const identity = profileIdentity(route.profile);
+      if (seenIdentities.has(identity)) continue;
       const evaluation = byProfile.get(route.profile);
       if (!evaluation?.eligible) continue;
       if (!params.allowAdvanced && providerDisallowedInFallback(policy, route.profile.provider)) continue;
+      seenIdentities.add(identity);
       decision.fallbacks.push(describe(route));
       if (decision.fallbacks.length >= policy.routing.maxFallbacks) break;
     }

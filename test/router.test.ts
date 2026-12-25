@@ -221,7 +221,7 @@ describe("route", () => {
             { id: "weekly", percentRemaining: 90, resetsAt: "2026-01-04T00:00:00Z" },
           ] },
           { provider: "opencode-go", state: { status: "fresh" }, windows: [
-            { id: "rolling", percentRemaining, resetsAt },
+            { id: "rolling", kind: "weekly", percentRemaining, resetsAt },
             { id: "weekly", percentRemaining: 85 },
             { id: "unrelated", percentRemaining: 100, resetsAt: "2026-01-01T00:01:00Z" },
           ] },

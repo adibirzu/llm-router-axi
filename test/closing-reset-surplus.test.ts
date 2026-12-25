@@ -65,8 +65,9 @@ function window(
   id: string,
   percentRemaining: number,
   hoursToReset: number | undefined,
-  extras: { kind?: string; windowSeconds?: number } = {},
+  extras: { kind?: string; windowSeconds?: number | null } = {},
 ): unknown {
+  const length = "windowSeconds" in extras ? extras.windowSeconds : 604_800;
   return {
     id,
     kind: extras.kind ?? "weekly",
@@ -74,7 +75,7 @@ function window(
     ...(hoursToReset === undefined
       ? {}
       : { resetsAt: new Date((NOW + hoursToReset * HOUR) * 1000).toISOString() }),
-    windowSeconds: extras.windowSeconds ?? 604_800,
+    ...(length === undefined ? {} : { windowSeconds: length }),
   };
 }
 
@@ -88,7 +89,7 @@ const METERED_CHAIN = [
 function surplusPolicy(overrides: Record<string, unknown> = {}, withLocal = false): Policy {
   const policy = cloneDefault();
   policy.kinds.ship.medium.candidates = withLocal
-    ? [...METERED_CHAIN, { harness: "opencode", provider: "local", model: "gemma4" }]
+    ? [{ harness: "opencode", provider: "local", model: "gemma4" }, ...METERED_CHAIN]
     : [...METERED_CHAIN];
   policy.spendPriority = {
     ...policy.spendPriority,

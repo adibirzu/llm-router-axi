@@ -26,6 +26,8 @@ inputs:
   --json                   emit the same table as JSON
 outputs:
   TOON candidates[]: rank (1-based chain position), harness, provider, pool, model, decision (eligible|refused), reason
+    when any candidate matched a closing-reset surplus, every row also carries
+    expiringSurplus, surplusWindow, surplusRemaining, surplusHours, surplusReason
     a lane skipped by a 429-derived cooldown also carries cooldown: "429 at <iso>"
     a seat or --exclude-family explain adds effort and families to every row
   rejection reasons reuse the frozen selector strings, e.g.

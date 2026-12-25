@@ -73,6 +73,8 @@ inputs:
                                in --mcp-mode none the harness's zero-MCP launch flags follow on the same line
 outputs:
   TOON decision: ${DECISION_FIELDS.join(", ")}
+    a pick that matched a closing-reset surplus also carries expiringSurplus
+    {matched, windowId, remainingPercent, hoursToReset, resetsAt, urgency}
     a seat or --exclude-family route adds seat, families, excludedFamilies, effortCappedFrom
     a candidate declaring worktreeOnly/approvalPolicy adds those two fields, so launchers
     can enforce the worktree-only restriction and the approval mode; a pick admitted on
@@ -358,16 +360,16 @@ function toShadowDecision(
  * table into one block per row, which existing explain assertions depend on
  * staying a single table.
  */
-function surplusColumns(surplus: ExpiringSurplus | undefined): Record<string, unknown> {
-  // Only a matched surplus adds columns. An unmatched row would change the
-  // TOON table header for every explain, including lanes with no surplus.
-  if (!surplus?.matched) return {};
+function surplusColumns(surplus: ExpiringSurplus | undefined, anySurplus: boolean): Record<string, unknown> {
+  // A mixed lane needs the same keys on every row, or TOON splits the table
+  // into one block per row. A lane with no match keeps the old header.
+  if (!anySurplus) return {};
   return {
-    expiringSurplus: surplus.matched,
-    surplusWindow: surplus.windowId,
-    surplusRemaining: surplus.remainingPercent,
-    surplusHours: surplus.hoursToReset,
-    surplusReason: surplus.reason,
+    expiringSurplus: surplus?.matched ?? false,
+    surplusWindow: surplus?.windowId ?? null,
+    surplusRemaining: surplus?.remainingPercent ?? null,
+    surplusHours: surplus?.hoursToReset ?? null,
+    surplusReason: surplus?.reason ?? null,
   };
 }
 
@@ -377,6 +379,7 @@ export function candidateRows(result: RouterResult): Array<Record<string, unknow
   // A seat or filtered route also shows what the new gates judged; a plain
   // kind route keeps its original columns.
   const extended = result.seat !== undefined || result.excludedFamilies.length > 0;
+  const anySurplus = result.routes.some((route) => result.surplus?.get(route.profile)?.matched === true);
   return result.routes.map((route, index) => {
     const evaluation = byProfile.get(route.profile);
     const pool = route.candidate.pool ?? route.profile.poolLabel ?? null;
@@ -392,7 +395,7 @@ export function candidateRows(result: RouterResult): Array<Record<string, unknow
       decision: evaluation?.eligible ? "eligible" : "refused",
       reason: evaluation?.reason ?? "not evaluated",
       ...(evaluation?.cooldown ? { cooldown: evaluation.cooldown } : {}),
-      ...surplusColumns(result.surplus?.get(route.profile)),
+      ...surplusColumns(result.surplus?.get(route.profile), anySurplus),
     };
   });
 }

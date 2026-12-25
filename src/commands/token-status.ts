@@ -1,26 +1,31 @@
 import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
+import { mergeGauges } from "../capacity.js";
 import { applyAfterExpiry, ceilingActive, collectAccountTelemetry, dayKeyFor, measureAccountDaily, loadLedger, dayStartUtc } from "../daily-ceiling.js";
-import { loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
+import { collectVerifiedLocalModels } from "../local-discovery.js";
+import { prepareMeteredOpencode } from "../metered-opencode.js";
+import { checkCandidateIdentities, loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
 import type { Policy } from "../policy/types.js";
+import { preparePrivateGateways } from "../private-gateway.js";
 import { helpBlock, toon } from "../render.js";
-import { cooldownActive, type QuotaProvider, type QuotaRead, type QuotaWindow } from "../selector.js";
-import { loadState } from "../state.js";
+import { routeLane } from "../router.js";
+import { cooldownActive, type EngineProfile, type QuotaProvider, type QuotaRead, type QuotaWindow } from "../selector.js";
+import { homeDir, loadState } from "../state.js";
+import { effectiveProviderReserve } from "../provider-guards.js";
 import {
   closingResetSettings,
   effectiveRemaining,
   expiringSurplusFor,
+  loadUsage,
   type ClosingResetSettings,
   type ExpiringSurplus,
 } from "../usage.js";
-import { loadUsage } from "../usage.js";
-import { evaluateDescriptor } from "./evaluate.js";
 
 const TOKEN_STATUS_FLAGS: FlagSpec[] = [
   { name: "--usage-json", value: "path", description: "Usage telemetry fixture instead of usage-axi" },
   { name: "--now", value: "epoch", description: "Fix the current epoch second (test seam)" },
-  { name: "--project", value: "slug", description: "Apply this project's preferExpiring override to the report" },
+  { name: "--project", value: "slug", description: "Apply this project's spendPriority overrides to the report" },
   { name: "--json", description: "Emit JSON instead of TOON" },
 ];
 
@@ -113,25 +118,45 @@ function ceilingRefusals(policy: Policy, quota: QuotaRead, now: number): Map<str
   return reasons;
 }
 
+function windowProfile(provider: QuotaProvider, window: QuotaWindow): EngineProfile {
+  const name = provider.provider ?? "";
+  const pools = provider.pools ?? [];
+  const owning = pools.find((pool) => pool.windowIds.includes(window.id ?? ""));
+  if (owning) {
+    return { harness: name, provider: name, poolWindows: owning.windowIds, poolLabel: owning.id };
+  }
+  const scoped = (provider.quotaSemantics?.effectiveAvailability ?? []).some((item) =>
+    item?.scope === window.id
+    || item?.limitingWindowIds?.includes(window.id ?? "")
+    || item?.boundedBy?.includes(window.id ?? ""),
+  );
+  return scoped
+    ? { harness: name, provider: name, quotaWindow: window.id }
+    : { harness: name, provider: name };
+}
+
 function subscriptionRows(
   quota: QuotaRead,
   now: number,
   policy: Policy,
   settings: ClosingResetSettings,
+  projectReserve: number | undefined,
   ceilingReasons: Map<string, string> = new Map(),
 ): SubscriptionRow[] {
   if (!quota.available) return [];
-  const reserve = policy.routing.reservePercent;
+  const state = loadState();
   const rows: SubscriptionRow[] = [];
   for (const provider of quota.data.providers) {
     const name = provider.provider;
     if (!name || name === "local") continue;
-    const cooldown = cooldownActive(loadState(), name, now);
+    const reserve = effectiveProviderReserve(policy, name, projectReserve);
+    const cooldown = cooldownActive(state, name, now);
     for (const window of provider.windows ?? []) {
       if (!window?.id) continue;
       const resetEpoch = typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) / 1000 : Number.NaN;
       const hoursToReset = Number.isFinite(resetEpoch) ? (resetEpoch - now) / 3600 : null;
-      const profile = { harness: name, provider: name };
+      const futureHours = hoursToReset !== null && hoursToReset > 0 ? hoursToReset : null;
+      const profile = windowProfile(provider, window);
       const surplus = expiringSurplusFor(profile, quota, now, settings, reserve);
       const windowSurplus = surplus.windowId === window.id
         ? surplus
@@ -139,7 +164,7 @@ function subscriptionRows(
             matched: false as const,
             windowId: window.id,
             remainingPercent: usable(window.percentRemaining) ? window.percentRemaining : null,
-            hoursToReset,
+            hoursToReset: futureHours,
             resetsAt: window.resetsAt ?? null,
             urgency: null,
             reason: surplus.matched ? "not the binding surplus window" : surplus.reason,
@@ -156,7 +181,7 @@ function subscriptionRows(
         windowSeconds: typeof window.windowSeconds === "number" ? window.windowSeconds : null,
         remainingPercent: usable(window.percentRemaining) ? window.percentRemaining : null,
         resetsAt: typeof window.resetsAt === "string" ? window.resetsAt : null,
-        hoursToReset: hoursToReset !== null && hoursToReset > 0 ? hoursToReset : null,
+        hoursToReset: futureHours,
         expiringSurplus: windowSurplus,
         refusal: refusal.length > 0 ? refusal.join(",") : null,
       });
@@ -186,9 +211,9 @@ function subscriptionRows(
   return rows;
 }
 
-function recommendations(policy: Policy, rows: SubscriptionRow[], preferExpiring: boolean): string[] {
+function recommendations(rows: SubscriptionRow[], preferExpiring: boolean, settings: ClosingResetSettings): string[] {
   const notes: string[] = [];
-  const matched = rows.filter((row) => row.expiringSurplus.matched);
+  const matched = rows.filter((row) => row.expiringSurplus.matched && row.refusal === null);
   if (matched.length > 0 && !preferExpiring) {
     const names = [...new Set(matched.map((row) => row.provider))].join(", ");
     notes.push(`preferExpiring is off while ${names} has a closing-reset surplus; enable it to prioritize that subscription`);
@@ -199,10 +224,64 @@ function recommendations(policy: Policy, rows: SubscriptionRow[], preferExpiring
       notes.push(`closing-reset surplus on ${top.provider}/${top.windowId} (${top.expiringSurplus.reason})`);
     }
   }
-  if (!policy.spendPriority.promoteAheadOfLocal && matched.length > 0) {
+  if (!settings.promoteAheadOfLocal && matched.length > 0) {
     notes.push("promoteAheadOfLocal is false, so an unmetered local lane stays ahead of the surplus");
   }
   return notes;
+}
+
+async function laneDecisions(
+  policy: Policy,
+  quota: QuotaRead,
+  now: number,
+  project: string | undefined,
+): Promise<Array<Record<string, unknown>>> {
+  const present = STATUS_LANES.filter((lane) =>
+    resolveLaneCandidates(policy, policy.kinds[lane.kind][lane.difficulty]).length > 0,
+  );
+  const union = present.flatMap((lane) => resolveLaneCandidates(policy, policy.kinds[lane.kind][lane.difficulty]));
+  // Pin the state files the probes read. A missing default makes a lock
+  // helper create the state directory, which a read-only report must not do.
+  const previousSlots = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+  if (!previousSlots) process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = "/dev/null";
+  const gauges = await mergeGauges(quota);
+  // No gateway probe. A live local-gateway check spawns a helper that creates
+  // state directories, and a status report must not. An unprobed local lane
+  // is reported as unverified rather than refused.
+  const [privateGatewayRefusals, meteredOpencodeRefusalFor] = await Promise.all([
+    preparePrivateGateways(policy, union, { readOnly: true }),
+    prepareMeteredOpencode(policy, union, gauges, project),
+  ]);
+  const localGateway = { gatewayRefusal: null, modelRefusal: () => null, servingRefusal: () => null };
+  const state = loadState();
+  if (previousSlots === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+  else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = previousSlots;
+  return present.map((lane) => {
+    const result = routeLane({
+      gauges,
+      policy,
+      kind: lane.kind,
+      difficulty: lane.difficulty,
+      ...(project !== undefined ? { project } : {}),
+      quota,
+      state,
+      now,
+      home: homeDir(),
+      localGateway,
+      privateGatewayRefusals,
+      meteredOpencodeRefusalFor,
+    });
+    const decision = result.decision;
+    return {
+      kind: lane.kind,
+      difficulty: lane.difficulty,
+      harness: decision?.harness ?? null,
+      provider: decision?.provider ?? null,
+      model: decision?.model ?? null,
+      reason: decision?.reason ?? result.report.reason ?? "no eligible candidate",
+      ...(decision?.expiringSurplus ? { expiringSurplus: decision.expiringSurplus } : {}),
+    };
+  });
 }
 
 export async function tokenStatusCommand(args: string[]): Promise<string> {
@@ -211,7 +290,7 @@ export async function tokenStatusCommand(args: string[]): Promise<string> {
   const now = requireInteger(values.get("--now"), "--now") ?? Math.floor(Date.now() / 1000);
   const project = values.get("--project");
 
-  const read = loadEffectivePolicy();
+  const read = loadEffectivePolicy(process.env, { deferLocalPrefixCheck: true });
   if (!read.ok) {
     throw new AxiError(read.message, "VALIDATION_ERROR", [
       ...read.issues.map((issue) => `${issue.path}: ${issue.message}`),
@@ -231,40 +310,27 @@ export async function tokenStatusCommand(args: string[]): Promise<string> {
     ...(values.get("--usage-json") !== undefined ? { usageJson: values.get("--usage-json") } : {}),
     maxAgeSeconds: policy.routing.telemetryMaxAgeSeconds,
     now,
+    readOnly: true,
   });
-  const subscriptions = subscriptionRows(quota, now, policy, settings, ceilingRefusals(policy, quota, now));
-
-  const lanes: Array<Record<string, unknown>> = [];
-  for (const lane of STATUS_LANES) {
-    const candidates = resolveLaneCandidates(policy, policy.kinds[lane.kind][lane.difficulty]);
-    if (candidates.length === 0) continue;
-    try {
-      const evaluation = await evaluateDescriptor({
-        kind: lane.kind,
-        difficulty: lane.difficulty,
-        ...(project ? { project } : {}),
-        ...(values.get("--usage-json") !== undefined ? { usageJson: values.get("--usage-json") } : {}),
-        now,
-      });
-      const decision = evaluation.result.decision;
-      lanes.push({
-        kind: lane.kind,
-        difficulty: lane.difficulty,
-        harness: decision?.harness ?? null,
-        provider: decision?.provider ?? null,
-        model: decision?.model ?? null,
-        reason: decision?.reason ?? evaluation.result.report.reason ?? "no eligible candidate",
-        ...(decision?.expiringSurplus ? { expiringSurplus: decision.expiringSurplus } : {}),
-      });
-    } catch (err) {
-      lanes.push({
-        kind: lane.kind,
-        difficulty: lane.difficulty,
-        harness: null,
-        reason: err instanceof Error ? err.message : "lane evaluation failed",
-      });
-    }
+  const identityIssues = checkCandidateIdentities(read.policy, {
+    verifiedLocalModels: collectVerifiedLocalModels(quota),
+  });
+  if (identityIssues.length > 0) {
+    throw new AxiError(`policy file failed validation: ${read.path}`, "VALIDATION_ERROR", [
+      ...identityIssues.map((issue) => `${issue.path}: ${issue.message}`),
+      "Run `llm-router-axi policy validate` for the full issue list",
+    ]);
   }
+  const subscriptions = subscriptionRows(
+    quota,
+    now,
+    policy,
+    settings,
+    rule?.reservePercent,
+    ceilingRefusals(policy, quota, now),
+  );
+
+  const lanes = await laneDecisions(policy, quota, now, project);
 
   const report = {
     now,
@@ -272,7 +338,7 @@ export async function tokenStatusCommand(args: string[]): Promise<string> {
     settings,
     subscriptions,
     lanes,
-    recommendations: recommendations(policy, subscriptions, preferExpiring),
+    recommendations: recommendations(subscriptions, preferExpiring, settings),
   };
   if (booleans.has("--json")) return JSON.stringify(report, null, 2);
   return toon(report, helpBlock([

@@ -120,8 +120,10 @@ reset. A surplus needs both halves, read from `windows[]` (so a provider whose
 Qualifying candidates rank by required burn rate
 (`remainingPercent / max(hoursToReset, 1)`, higher first), then by the existing
 reset order. `promoteAheadOfLocal` (default false) is the only switch that
-lets a surplus rank ahead of an unmetered local lane; otherwise local stays
-first and surplus only reorders metered lanes. A project may override
+lets a surplus rank ahead of an unmetered local lane. With it off, every
+local lane stays at its declared position, including a worktree-only local
+lane, and metered lanes reorder only in the gaps between those local lanes. A
+local lane declared last stays last. A project may override
 `closingResetHours`, `minRemainingPercent`, and `promoteAheadOfLocal`. The
 fence, `--exclude-family`, `advancedOnly`, reserve, the daily ceiling,
 cooldown, `unknownQuota`, and capacity gates still refuse before any of this

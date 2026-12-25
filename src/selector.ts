@@ -65,7 +65,7 @@ export interface QuotaWindow {
    * rolling one (<= 21600).
    */
   percentUsed?: number;
-  windowSeconds?: number;
+  windowSeconds?: number | null;
 }
 
 interface EffectiveAvailability {
