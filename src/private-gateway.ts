@@ -801,11 +801,6 @@ export function releasePrivateGatewaySlot(leaseId: string, opts?: SlotsOpts): bo
 }
 
 /**
- * Check every referenced private gateway with one fetch pass and record the
- * verdict per gateway: `null` means ready, a string is a redacted refusal.
- * Returns an empty map immediately when no candidate references one.
- */
-/**
  * Live lease count without pruning or writing the slot file. A read-only
  * report uses this so a dead lease stays for the route that owns it.
  */
@@ -821,6 +816,11 @@ export function readPrivateGatewaySlots(gatewayName: string, opts?: SlotsOpts): 
   ).length;
 }
 
+/**
+ * Check every referenced private gateway with one fetch pass and record the
+ * verdict per gateway: `null` means ready, a string is a redacted refusal.
+ * Returns an empty map immediately when no candidate references one.
+ */
 export async function preparePrivateGateways(
   policy: Policy,
   candidates: Array<string | Candidate>,

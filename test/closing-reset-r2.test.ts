@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { main } from "../src/cli.js";
+import { acquirePrivateGatewaySlot } from "../src/private-gateway.js";
 import { configDir, readDefaultPolicy, stateDir } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 
@@ -443,5 +445,147 @@ describe("P3 status edges", () => {
     expect(route.output).toContain("expiringSurplus");
     expect(explain.output).toContain("expiringSurplus");
     expect(status.output).toContain("spendPriority overrides");
+  });
+});
+
+describe("R3 token-status regressions", () => {
+  async function listen(handler: (req: { url?: string }, res: { writeHead: (code: number, headers: Record<string, string>) => void; end: (body: string) => void }) => void): Promise<{ url: string; close: () => Promise<void> }> {
+    const server: Server = createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    return {
+      url: `http://127.0.0.1:${address.port}`,
+      close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  it("does not crash on a healthy private gateway when no slots file exists", async () => {
+    const models = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }));
+    });
+    const creds = join(dir, "gw.env");
+    writeFileSync(creds, `BASE=${models.url}/v1\nKEY=test-key\n`, { mode: 0o600 });
+    chmodSync(creds, 0o600);
+    const policy = basePolicy();
+    policy.privateGateways = {
+      inkling: { alias: "orca-inkling-2-mini", envFile: creds, baseUrlVar: "BASE", apiKeyVar: "KEY", maxConcurrent: 1, noFallback: false },
+    };
+    policy.kinds.ship.medium.candidates = [
+      { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "inkling" },
+    ];
+    writePolicy(policy);
+    const absent = join(dir, "no-state");
+    process.env.XDG_STATE_HOME = absent;
+    delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+    const result = await run(["token-status", "--usage-json", usage([]), "--now", String(NOW), "--json"]);
+    await models.close();
+    expect(result.exitCode, result.output).toBe(0);
+    expect(existsSync(join(absent, "llm-router-axi"))).toBe(false);
+  });
+
+  it("reports a full private gateway from the real slots file without rewriting it", async () => {
+    const models = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }));
+    });
+    const creds = join(dir, "gw.env");
+    writeFileSync(creds, `BASE=${models.url}/v1\nKEY=test-key\n`, { mode: 0o600 });
+    chmodSync(creds, 0o600);
+    const policy = basePolicy();
+    policy.privateGateways = {
+      inkling: { alias: "orca-inkling-2-mini", envFile: creds, baseUrlVar: "BASE", apiKeyVar: "KEY", maxConcurrent: 1, noFallback: false },
+    };
+    policy.kinds.ship.medium.candidates = [
+      { harness: "opencode", provider: "local", model: "orca-inkling-2-mini", privateGateway: "inkling" },
+      { harness: "claude", provider: "claude" },
+    ];
+    writePolicy(policy);
+    process.env.LLM_ROUTER_MACHINE_JSON = writeJson("machine.json", {
+      agents: 1, agentCeiling: 50, loadPerCore: 0.1, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 5, swapouts: 0, suiteSlotFree: true, suiteCount: 0, llamaParallel: null, llamaSlotsTotal: null, llamaSlotsBusy: null, llamaSlotFree: null,
+    });
+    const slots = join(dir, "state", "llm-router-axi", "private-gateway-slots.json");
+    mkdirSync(join(dir, "state", "llm-router-axi"), { recursive: true });
+    delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
+    const acquired = acquirePrivateGatewaySlot("inkling", policy.privateGateways.inkling, { policy });
+    expect(acquired.ok).toBe(true);
+    const body = readFileSync(slots, "utf8");
+    const usageFile = usage([{ provider: "claude", state: { status: "fresh" }, windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }] }]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const explained = await run(["explain", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    await models.close();
+    expect(result.exitCode, result.output).toBe(0);
+    const lane = (JSON.parse(result.output) as { lanes: Array<{ kind: string; difficulty: string; harness: string | null }> }).lanes
+      .find((row) => row.kind === "ship" && row.difficulty === "medium");
+    expect(lane?.harness).not.toBe("opencode");
+    const refused = (JSON.parse(explained.output) as { candidates: Array<{ harness: string; reason: string }> }).candidates
+      .find((row) => row.harness === "opencode");
+    expect(refused?.reason).toContain("private_gateway_concurrency_full");
+    expect(readFileSync(slots, "utf8")).toBe(body);
+  });
+
+  it("refuses an unreachable local gateway the same way route does", async () => {
+    const policy = basePolicy();
+    policy.localGateway = { healthUrl: "http://127.0.0.1:1/health", timeoutMs: 200 };
+    policy.kinds.ship.medium.candidates = [
+      { harness: "opencode", provider: "local", model: "gemma4" },
+      { harness: "claude", provider: "claude" },
+    ];
+    writePolicy(policy);
+    const usageFile = usage([{ provider: "claude", state: { status: "fresh" }, windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }] }]);
+    const status = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const lane = (JSON.parse(status.output) as { lanes: Array<{ kind: string; difficulty: string; harness: string | null }> }).lanes
+      .find((row) => row.kind === "ship" && row.difficulty === "medium");
+    expect(lane?.harness).toBe("claude");
+  });
+
+  it("probes a cloud gateway that exists only on the project chain", async () => {
+    let probed = false;
+    const gateway = await listen((req, res) => {
+      probed = true;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(req.url?.includes("models") ? JSON.stringify({ data: [{ id: "oci-grok/xai.grok-4.7" }] }) : "ok");
+    });
+    const policy = basePolicy();
+    policy.cloudGateways = { "proj-gw": { baseUrl: gateway.url, timeoutMs: 500, allowedModels: ["oci-grok/xai.grok-4.7"] } };
+    policy.projects = {
+      "cloud-proj": {
+        preferExpiring: true,
+        candidates: [{ harness: "opencode", provider: "litellm-cloud", model: "oci-grok/xai.grok-4.7", cloudGateway: "proj-gw" }],
+      },
+    };
+    writePolicy(policy);
+    process.env.LLM_ROUTER_MACHINE_JSON = writeJson("machine.json", {
+      agents: 0, roots: [], agentCeiling: 50, loadPerCore: 0.1, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 5, swapouts: 0, suiteSlotFree: true, suiteCount: 0, llamaParallel: null, llamaSlotsTotal: null, llamaSlotsBusy: null, llamaSlotFree: null,
+    });
+    const result = await run(["token-status", "--project", "cloud-proj", "--usage-json", usage([{ provider: "opencode", state: { status: "fresh" }, windows: [{ id: "weekly", kind: "weekly", percentRemaining: 80, resetsAt: at(40), windowSeconds: 604_800 }] }]), "--now", String(NOW), "--json"]);
+    await gateway.close();
+    expect(result.exitCode, result.output).toBe(0);
+    expect(probed).toBe(true);
+    const lane = (JSON.parse(result.output) as { lanes: Array<{ kind: string; difficulty: string; reason: string }> }).lanes
+      .find((row) => row.kind === "ship" && row.difficulty === "medium");
+    expect(lane?.reason).not.toContain("unverified");
+  });
+
+  it("evaluates a quota-axi row against itself when an openusage account row is also present", async () => {
+    const policy = basePolicy();
+    writePolicy(policy);
+    const usageFile = usage([
+      { provider: "claude@591f2bf1", source: "openusage", state: { status: "fresh" }, windows: [{ id: "weekly", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }] },
+      {
+        provider: "claude",
+        state: { status: "fresh" },
+        windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }],
+        quotaSemantics: { effectiveAvailability: [{ scope: "all_models", status: "known", effectivePercentRemaining: 80, boundedBy: ["seven_day"] }] },
+      },
+    ]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const rows = (JSON.parse(result.output) as { subscriptions: Array<{ provider: string; windowId: string; expiringSurplus: { matched: boolean; reason: string } }> }).subscriptions;
+    const account = rows.find((row) => row.provider === "claude@591f2bf1" && row.windowId === "weekly");
+    const plain = rows.find((row) => row.provider === "claude" && row.windowId === "seven_day");
+    expect(account?.expiringSurplus.matched).toBe(true);
+    expect(plain?.expiringSurplus.matched).toBe(true);
+    expect(plain?.expiringSurplus.reason).not.toContain("no future subscription-cycle window");
   });
 });

@@ -6,8 +6,9 @@ import { applyAfterExpiry, ceilingActive, collectAccountTelemetry, dayKeyFor, me
 import { collectVerifiedLocalModels } from "../local-discovery.js";
 import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { checkCandidateIdentities, loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
-import type { Policy } from "../policy/types.js";
+import type { Candidate, Policy, ProjectRouting } from "../policy/types.js";
 import { preparePrivateGateways } from "../private-gateway.js";
+import { prepareLocalGateway } from "../local-gateway.js";
 import { helpBlock, toon } from "../render.js";
 import { routeLane } from "../router.js";
 import { cooldownActive, type EngineProfile, type QuotaProvider, type QuotaRead, type QuotaWindow } from "../selector.js";
@@ -157,7 +158,11 @@ function subscriptionRows(
       const hoursToReset = Number.isFinite(resetEpoch) ? (resetEpoch - now) / 3600 : null;
       const futureHours = hoursToReset !== null && hoursToReset > 0 ? hoursToReset : null;
       const profile = windowProfile(provider, window);
-      const surplus = expiringSurplusFor(profile, quota, now, settings, reserve);
+      // Evaluate the row against its own provider row only. With the full
+      // document, resolveProviderRow can jump from a quota-axi row to an
+      // openusage @account row whose window ids differ.
+      const ownQuota: QuotaRead = { available: true, data: { ...quota.data, providers: [provider] } };
+      const surplus = expiringSurplusFor(profile, ownQuota, now, settings, reserve);
       const windowSurplus = surplus.windowId === window.id
         ? surplus
         : {
@@ -235,27 +240,30 @@ async function laneDecisions(
   quota: QuotaRead,
   now: number,
   project: string | undefined,
+  projectRule: ProjectRouting | undefined,
 ): Promise<Array<Record<string, unknown>>> {
-  const present = STATUS_LANES.filter((lane) =>
-    resolveLaneCandidates(policy, policy.kinds[lane.kind][lane.difficulty]).length > 0,
-  );
-  const union = present.flatMap((lane) => resolveLaneCandidates(policy, policy.kinds[lane.kind][lane.difficulty]));
-  // Pin the state files the probes read. A missing default makes a lock
-  // helper create the state directory, which a read-only report must not do.
-  const previousSlots = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
-  if (!previousSlots) process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = "/dev/null";
+  const laneCandidates = (lane: (typeof STATUS_LANES)[number]): Candidate[] => {
+    const laneDef = policy.kinds[lane.kind][lane.difficulty];
+    const candidates = resolveLaneCandidates(policy, {
+      effort: projectRule?.effort ?? laneDef.effort,
+      candidates: projectRule?.candidateGroup
+        ? [projectRule.candidateGroup]
+        : projectRule?.candidates ?? laneDef.candidates,
+    });
+    const fence = projectRule?.excludeHarnesses ?? [];
+    return fence.length === 0 ? candidates : candidates.filter((c) => !fence.includes(c.harness));
+  };
+  const present = STATUS_LANES.filter((lane) => laneCandidates(lane).length > 0);
+  const union = present.flatMap((lane) => laneCandidates(lane));
   const gauges = await mergeGauges(quota);
-  // No gateway probe. A live local-gateway check spawns a helper that creates
-  // state directories, and a status report must not. An unprobed local lane
-  // is reported as unverified rather than refused.
-  const [privateGatewayRefusals, meteredOpencodeRefusalFor] = await Promise.all([
+  // Restore this only if it is absent: the private-gateway probe reads it,
+  // and readPrivateGatewaySlots creates nothing when the file is missing.
+  const [privateGatewayRefusals, localGateway, meteredOpencodeRefusalFor] = await Promise.all([
     preparePrivateGateways(policy, union, { readOnly: true }),
+    prepareLocalGateway(policy),
     prepareMeteredOpencode(policy, union, gauges, project),
   ]);
-  const localGateway = { gatewayRefusal: null, modelRefusal: () => null, servingRefusal: () => null };
   const state = loadState();
-  if (previousSlots === undefined) delete process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
-  else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = previousSlots;
   return present.map((lane) => {
     const result = routeLane({
       gauges,
@@ -330,7 +338,7 @@ export async function tokenStatusCommand(args: string[]): Promise<string> {
     ceilingRefusals(policy, quota, now),
   );
 
-  const lanes = await laneDecisions(policy, quota, now, project);
+  const lanes = await laneDecisions(policy, quota, now, project, rule);
 
   const report = {
     now,
