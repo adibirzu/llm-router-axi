@@ -111,6 +111,8 @@ beforeEach(() => {
     LLM_ROUTER_STATE_FILE: process.env.LLM_ROUTER_STATE_FILE,
     LLM_ROUTER_USAGE_AXI: process.env.LLM_ROUTER_USAGE_AXI,
     LLM_ROUTER_LLAMA_SLOTS_URL: process.env.LLM_ROUTER_LLAMA_SLOTS_URL,
+    LLM_ROUTER_MACHINE_JSON: process.env.LLM_ROUTER_MACHINE_JSON,
+    LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE: process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE,
   };
   process.exitCode = 0;
   dir = mkdtempSync(join(tmpdir(), "llm-router-axi-closing-"));
@@ -197,6 +199,45 @@ describe("closing-reset surplus routing", () => {
       windowId: "seven_day",
     });
     expect(decision.expiringSurplus?.remainingPercent).toBeGreaterThanOrEqual(40);
+  });
+
+  it("prices a single-window pool by its scope availability, not the window percent", async () => {
+    const policy = surplusPolicy();
+    policy.kinds.ship.medium.candidates = [
+      { harness: "codex", provider: "codex" },
+      { harness: "agy", provider: "agy", model: "gemini-2.5-pro", pool: "gemini" },
+    ];
+    writePolicy(policy);
+    const usageFile = usage([
+      provider("codex", [window("weekly", 30, 12)]),
+      {
+        ...provider("agy", [window("gemini_weekly", 90, 24, { kind: "weekly", windowSeconds: 604_800 })]),
+        pools: [{ id: "gemini", windowIds: ["gemini_weekly"] }],
+        quotaSemantics: {
+          effectiveAvailability: [{ scope: "gemini", status: "known", effectivePercentRemaining: 10 }],
+        },
+      },
+    ]);
+    const result = await run(["route", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(JSON.parse(result.output).harness, result.output).toBe("codex");
+  });
+
+  it("does not treat a session window as a cycle when the minimum cycle length is below it", async () => {
+    const policy = surplusPolicy();
+    policy.spendPriority = { ...policy.spendPriority, minCycleWindowSeconds: 60 };
+    policy.kinds.ship.medium.candidates = [
+      { harness: "codex", provider: "codex" },
+      { harness: "claude", provider: "claude" },
+    ];
+    writePolicy(policy);
+    const usageFile = usage([
+      provider("codex", [window("weekly", 80, 80)]),
+      provider("claude", [window("session", 80, 2, { kind: "session", windowSeconds: 18_000 })]),
+    ]);
+    const result = await run(["route", "--kind", "ship", "--difficulty", "medium", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(JSON.parse(result.output).harness).toBe("codex");
   });
 
   it("does not promote a closing window that is below minRemainingPercent", async () => {

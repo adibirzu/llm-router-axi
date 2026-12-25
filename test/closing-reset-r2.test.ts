@@ -76,6 +76,8 @@ beforeEach(() => {
     LLM_ROUTER_USAGE_AXI: process.env.LLM_ROUTER_USAGE_AXI,
     LLM_ROUTER_USAGE_CACHE: process.env.LLM_ROUTER_USAGE_CACHE,
     LLM_ROUTER_LLAMA_SLOTS_URL: process.env.LLM_ROUTER_LLAMA_SLOTS_URL,
+    LLM_ROUTER_MACHINE_JSON: process.env.LLM_ROUTER_MACHINE_JSON,
+    LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE: process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE,
   };
   process.exitCode = 0;
   dir = mkdtempSync(join(tmpdir(), "llm-router-axi-r2-"));
@@ -233,11 +235,8 @@ describe("P1-2 cycle inference", () => {
     const policy = basePolicy();
     policy.kinds.ship.medium.candidates = [{ harness: "claude", provider: "claude" }];
     writePolicy(policy);
-    const usageFile = usage([{
-      provider: "claude",
-      state: { status: "fresh" },
-      windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 90, resetsAt: at(8760), windowSeconds: Number.POSITIVE_INFINITY }],
-    }]);
+    const usageFile = join(dir, "usage-raw.json");
+    writeFileSync(usageFile, `{"schemaVersion":5,"generatedAt":"2026-01-01T00:00:00Z","providers":[{"provider":"claude","state":{"status":"fresh"},"windows":[{"id":"seven_day","kind":"weekly","percentRemaining":90,"resetsAt":"${at(8760)}","windowSeconds":1e309}]}]}`);
     const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
     const row = (JSON.parse(result.output) as { subscriptions: Array<{ expiringSurplus: { matched: boolean } }> }).subscriptions[0];
     expect(row?.expiringSurplus.matched).toBe(false);
@@ -587,5 +586,112 @@ describe("R3 token-status regressions", () => {
     expect(account?.expiringSurplus.matched).toBe(true);
     expect(plain?.expiringSurplus.matched).toBe(true);
     expect(plain?.expiringSurplus.reason).not.toContain("no future subscription-cycle window");
+  });
+});
+
+describe("CodeRabbit token-status regressions", () => {
+  function ceilingPolicy(): Policy {
+    const policy = basePolicy();
+    policy.dailyQuotaCeiling = {
+      enabled: true,
+      timezone: "UTC",
+      effectiveThrough: "2026-12-31",
+      maxDailyPercent: 15,
+      reservationDefaults: { default: 5 },
+      reservationTtlSeconds: 7200,
+      accounts: { "claude-primary": { provider: "claude" } },
+    };
+    return policy;
+  }
+
+  it("records a ceiling refusal when today's burn plus the reservation exceeds the cap", async () => {
+    const policy = ceilingPolicy();
+    policy.kinds.ship.medium.candidates = [{ harness: "claude", provider: "claude" }];
+    writePolicy(policy);
+    const usageFile = usage([{
+      provider: "claude",
+      state: { status: "fresh" },
+      windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 84, resetsAt: at(168), windowSeconds: 604_800 }],
+    }]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const row = (JSON.parse(result.output) as { subscriptions: Array<{ refusal: string | null }>; recommendations: string[] }).subscriptions[0];
+    expect(row?.refusal).toContain("daily_ceiling_exceeded");
+    expect(JSON.parse(result.output).recommendations.join(" ")).not.toContain("claude");
+  });
+
+  it("applies a routing-provider cooldown and reserve to an account-scoped row", async () => {
+    const policy = basePolicy();
+    policy.providers = { ...policy.providers, claude: { reservePercent: 85 } };
+    writePolicy(policy);
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(join(stateDir(), "dispatch-routing.json"), JSON.stringify({
+      version: 1,
+      sequence: 1,
+      lastSelected: {},
+      profileLastSelected: {},
+      cooldowns: { claude: { until: NOW + 3600, reason: "rate_limit", recordedAt: NOW } },
+    }));
+    const usageFile = usage([{
+      provider: "claude@591f2bf1",
+      state: { status: "fresh" },
+      windows: [{ id: "weekly", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }],
+    }]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const row = (JSON.parse(result.output) as { subscriptions: Array<{ provider: string; refusal: string | null }> }).subscriptions[0];
+    expect(row?.provider).toBe("claude@591f2bf1");
+    expect(row?.refusal).toContain("cooldown");
+    expect(row?.refusal).toContain("reserve");
+  });
+
+  it("keeps cooldown and stale refusals on a provider that has no windows", async () => {
+    const policy = basePolicy();
+    writePolicy(policy);
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(join(stateDir(), "dispatch-routing.json"), JSON.stringify({
+      version: 1,
+      sequence: 1,
+      lastSelected: {},
+      profileLastSelected: {},
+      cooldowns: { grok: { until: NOW + 3600, reason: "rate_limit", recordedAt: NOW } },
+    }));
+    const usageFile = usage([
+      { provider: "grok", state: { status: "fresh" }, windows: [] },
+      { provider: "cursor", state: { status: "fresh", stale: true }, windows: [] },
+    ]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const rows = (JSON.parse(result.output) as { subscriptions: Array<{ provider: string; refusal: string | null }> }).subscriptions;
+    expect(rows.find((row) => row.provider === "grok")?.refusal).toContain("cooldown");
+    expect(rows.find((row) => row.provider === "cursor")?.refusal).toContain("stale");
+  });
+
+  it("keeps a lane whose every declared candidate is fenced out", async () => {
+    const policy = basePolicy();
+    policy.kinds.ship.medium.candidates = [{ harness: "codex", provider: "codex" }];
+    policy.projects = { fenced: { excludeHarnesses: ["codex"] } };
+    writePolicy(policy);
+    const usageFile = usage([{ provider: "codex", state: { status: "fresh" }, windows: [{ id: "weekly", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }] }]);
+    const result = await run(["token-status", "--project", "fenced", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const lanes = (JSON.parse(result.output) as { lanes: Array<{ kind: string; difficulty: string; harness: string | null; reason: string }> }).lanes;
+    const ship = lanes.find((lane) => lane.kind === "ship" && lane.difficulty === "medium");
+    expect(ship).toBeDefined();
+    expect(ship?.harness).toBeNull();
+    expect(ship?.reason).toMatch(/excluded|refused/);
+  });
+
+  it("marks a selected lane as capacity-refused when the agent ceiling is full", async () => {
+    const policy = basePolicy();
+    policy.capacity = { ...policy.capacity, agentCeiling: 1 };
+    policy.kinds.ship.medium.candidates = [{ harness: "claude", provider: "claude" }];
+    writePolicy(policy);
+    process.env.LLM_ROUTER_MACHINE_JSON = writeJson("machine.json", {
+      agents: 1, roots: [{ match: "claude", state: "running" }], agentCeiling: 1, loadPerCore: 0.1, memoryFreePct: 60, memoryPressure: "normal", swapUsedPct: 5, swapouts: 0, suiteSlotFree: true, suiteCount: 0, llamaParallel: null, llamaSlotsTotal: null, llamaSlotsBusy: null, llamaSlotFree: null,
+    });
+    const usageFile = usage([{ provider: "claude", state: { status: "fresh" }, windows: [{ id: "seven_day", kind: "weekly", percentRemaining: 80, resetsAt: at(12), windowSeconds: 604_800 }] }]);
+    const result = await run(["token-status", "--usage-json", usageFile, "--now", String(NOW), "--json"]);
+    const lane = (JSON.parse(result.output) as { lanes: Array<{ kind: string; difficulty: string; harness: string | null; capacity?: { ok: boolean; reasons: string[] } }> }).lanes
+      .find((row) => row.kind === "ship" && row.difficulty === "medium");
+    expect(lane?.harness).toBe("claude");
+    expect(lane?.capacity?.ok).toBe(false);
+    expect(lane?.capacity?.reasons.join(" ")).toMatch(/agent|ceiling|capacity/i);
   });
 });

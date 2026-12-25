@@ -344,8 +344,11 @@ OpenCode Go model beats a subscription with more headroom; a candidate is skippe
 only for reserve, cooldown, stale telemetry, or machine capacity. `spendPriority`
 (and then least-recent use) breaks a tie only among candidates sharing a chain
 rank. With `spendPriority.preferExpiring` on, a closing-reset surplus (cycle
-window resetting within `closingResetHours`, default 36, still holding at least
-`minRemainingPercent`, default 40) ranks ahead of a merely sooner reset.
+window resetting within `closingResetHours`, default 36, or with at most
+`closingWindowRemainingRatio` of the cycle left, default 0.25 — either
+condition qualifies, so a weekly window with 40 hours left still matches —
+and still holding at least `minRemainingPercent`, default 40) ranks ahead of
+a merely sooner reset.
 `promoteAheadOfLocal` (default false) is required before that surplus outranks
 an unmetered local lane.
 

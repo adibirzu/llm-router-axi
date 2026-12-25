@@ -2,8 +2,8 @@ import { AxiError } from "axi-sdk-js";
 
 import { parseArgs, requireInteger, type FlagSpec } from "../args.js";
 import { mergeGauges } from "../capacity.js";
-import { applyAfterExpiry, ceilingActive, collectAccountTelemetry, dayKeyFor, measureAccountDaily, loadLedger, dayStartUtc } from "../daily-ceiling.js";
-import { collectVerifiedLocalModels } from "../local-discovery.js";
+import { applyAfterExpiry, ceilingActive, collectAccountTelemetry, dayKeyFor, gateDailyAdmission, measureAccountDaily, loadLedger, dayStartUtc } from "../daily-ceiling.js";
+import { collectVerifiedLocalModels, discoverLaneCandidates } from "../local-discovery.js";
 import { prepareMeteredOpencode } from "../metered-opencode.js";
 import { checkCandidateIdentities, loadEffectivePolicy, resolveLaneCandidates } from "../policy/index.js";
 import type { Candidate, Policy, ProjectRouting } from "../policy/types.js";
@@ -114,9 +114,28 @@ function ceilingRefusals(policy: Policy, quota: QuotaRead, now: number): Map<str
     });
     if (measurement.refusal) {
       reasons.set(settings.provider, `dailyQuotaCeiling:${measurement.refusal.code}`);
+      continue;
+    }
+    // measureAccountDaily can return a valid reading above the daily cap
+    // without a refusal. The read-only gate applies the reconciled floor,
+    // outstanding reservations, and the reservation that a route would hold.
+    const gate = gateDailyAdmission({
+      policy,
+      quota,
+      profile: { harness: settings.provider, provider: settings.provider },
+      now,
+    });
+    if (!gate.ok && gate.code) {
+      reasons.set(settings.provider, `dailyQuotaCeiling:${gate.code}`);
     }
   }
   return reasons;
+}
+
+/** Routing controls are keyed by the provider, not an account-scoped telemetry row. */
+function routingProvider(name: string): string {
+  const at = name.indexOf("@");
+  return at > 0 ? name.slice(0, at) : name;
 }
 
 function windowProfile(provider: QuotaProvider, window: QuotaWindow): EngineProfile {
@@ -150,8 +169,9 @@ function subscriptionRows(
   for (const provider of quota.data.providers) {
     const name = provider.provider;
     if (!name || name === "local") continue;
-    const reserve = effectiveProviderReserve(policy, name, projectReserve);
-    const cooldown = cooldownActive(state, name, now);
+    const routing = routingProvider(name);
+    const reserve = effectiveProviderReserve(policy, routing, projectReserve);
+    const cooldown = cooldownActive(state, routing, now);
     for (const window of provider.windows ?? []) {
       if (!window?.id) continue;
       const resetEpoch = typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) / 1000 : Number.NaN;
@@ -176,7 +196,7 @@ function subscriptionRows(
           };
       const refusal = [
         cooldown ? "cooldown" : null,
-        ceilingReasons.get(name) ?? null,
+        ceilingReasons.get(routing) ?? null,
         windowRefusal(provider, window, now, reserve, policy.routing.telemetryMaxAgeSeconds, quota.data.generatedAt),
       ].filter((item): item is string => item !== null);
       rows.push({
@@ -209,7 +229,11 @@ function subscriptionRows(
           urgency: null,
           reason: provider.state?.status === "fresh" ? "no windows" : `provider ${provider.state?.status ?? "unavailable"}`,
         },
-        refusal: provider.state?.status === "fresh" ? null : "stale",
+        refusal: [
+        cooldown ? "cooldown" : null,
+        ceilingReasons.get(routing) ?? null,
+        provider.state?.status !== "fresh" || provider.state?.stale === true || provider.state?.cacheStale === true ? "stale" : null,
+      ].filter(Boolean).join(",") || null,
       });
     }
   }
@@ -244,16 +268,21 @@ async function laneDecisions(
 ): Promise<Array<Record<string, unknown>>> {
   const laneCandidates = (lane: (typeof STATUS_LANES)[number]): Candidate[] => {
     const laneDef = policy.kinds[lane.kind][lane.difficulty];
-    const candidates = resolveLaneCandidates(policy, {
+    const declared = resolveLaneCandidates(policy, {
       effort: projectRule?.effort ?? laneDef.effort,
       candidates: projectRule?.candidateGroup
         ? [projectRule.candidateGroup]
         : projectRule?.candidates ?? laneDef.candidates,
     });
+    const discovered = discoverLaneCandidates(policy, quota, { kind: lane.kind });
     const fence = projectRule?.excludeHarnesses ?? [];
-    return fence.length === 0 ? candidates : candidates.filter((c) => !fence.includes(c.harness));
+    const combined = [...declared, ...discovered];
+    return fence.length === 0 ? combined : combined.filter((c) => !fence.includes(c.harness));
   };
-  const present = STATUS_LANES.filter((lane) => laneCandidates(lane).length > 0);
+  // Evaluate every advertised lane even when the filtered declared candidates are
+  // empty (a project fence may remove every declared harness). Discovered
+  // candidates still receive their required probes.
+  const present = STATUS_LANES;
   const union = present.flatMap((lane) => laneCandidates(lane));
   const gauges = await mergeGauges(quota);
   // Restore this only if it is absent: the private-gateway probe reads it,
@@ -288,6 +317,7 @@ async function laneDecisions(
       model: decision?.model ?? null,
       reason: decision?.reason ?? result.report.reason ?? "no eligible candidate",
       ...(decision?.expiringSurplus ? { expiringSurplus: decision.expiringSurplus } : {}),
+      capacity: result.capacity,
     };
   });
 }

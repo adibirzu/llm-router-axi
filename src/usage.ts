@@ -169,8 +169,9 @@ function resolvePool(
     // telemetry pool that happens to share its name.
     const pool = agyPool(policy, declared);
     if (pool) {
-      const live = liveById(pool) ?? (pool === "nonGemini" ? liveById("claude_gpt") : undefined);
-      return poolFromWindows(live ?? policy.pools.agy[pool], pool);
+      const liveId = liveById(pool) ? pool : pool === "nonGemini" && liveById("claude_gpt") ? "claude_gpt" : undefined;
+      const live = liveId ? liveById(liveId) : undefined;
+      return poolFromWindows(live ?? policy.pools.agy[pool], liveId ?? pool);
     }
   }
 
@@ -260,8 +261,11 @@ function opencodeTelemetryProvider(
 }
 
 function poolFromWindows(windowIds: string[], label: string): PoolDeclaration {
+  // A single-window pool still keeps its label. effectiveRemaining matches
+  // scopeAliases(poolLabel) before window overlap, so dropping the label prices
+  // the window percent instead of the pool's own availability scope.
   if (windowIds.length === 1) {
-    return { quotaWindow: windowIds[0], poolWindows: windowIds };
+    return { quotaWindow: windowIds[0], poolWindows: windowIds, poolLabel: label };
   }
   return { poolWindows: windowIds, poolLabel: label };
 }
@@ -447,6 +451,10 @@ function isShortSession(window: SurplusWindow, minCycleWindowSeconds: number): b
 }
 
 function knownCycleWindow(window: SurplusWindow, minCycleWindowSeconds: number): boolean {
+  // A session is never a subscription cycle, even when its numeric length is
+  // above a lowered minCycleWindowSeconds. inferredCycleSeconds returns that
+  // length before it looks at the kind.
+  if (window.kind === "session") return false;
   const seconds = inferredCycleSeconds(window);
   return seconds !== null && seconds >= minCycleWindowSeconds;
 }

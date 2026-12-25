@@ -17,8 +17,11 @@ Status: **P2 implementation.** `route`, `select`, `check`, `explain`, `capacity`
 policy chain order. `select` keeps the fork's spendPriority rotation.
 The policy can set `spendPriority.preferExpiring` to rank candidates by their
 next quota reset. With it on, a closing-reset surplus (a cycle window resetting
-within `closingResetHours`, default 36, that still holds at least
-`minRemainingPercent`, default 40) ranks ahead of a merely sooner reset.
+within `closingResetHours`, default 36, or with at most
+`closingWindowRemainingRatio` of the cycle left, default 0.25 — either
+condition qualifies, so a weekly window with 40 hours left still matches —
+that still holds at least `minRemainingPercent`, default 40) ranks ahead of
+a merely sooner reset.
 `promoteAheadOfLocal` (default false) is required before that surplus outranks
 an unmetered local lane. `token-status` reports the same signal read-only.
 
