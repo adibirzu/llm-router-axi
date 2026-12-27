@@ -924,14 +924,10 @@ export function foldLlamaSlots(
     };
   }
 
-  const rawMetrics = typeof payload === "string" ? payload : metricsText;
-  const metrics = parseTensorFoldMetrics(rawMetrics ?? null);
-  if (rawMetrics !== undefined && rawMetrics !== null && metrics === null) {
-    return { ...NULL_LLAMA_SLOTS };
-  }
-  const health = typeof payload === "string" ? null : parseTensorFoldHealth(payload);
-  if (health?.kind === "unhealthy") return { ...NULL_LLAMA_SLOTS };
-  if (payload !== null && payload !== undefined && typeof payload !== "string" && health === null) {
+  const health = parseTensorFoldHealth(payload);
+  if (health?.kind !== "ok") return { ...NULL_LLAMA_SLOTS };
+  const metrics = parseTensorFoldMetrics(metricsText ?? null);
+  if (metricsText !== undefined && metricsText !== null && metrics === null) {
     return { ...NULL_LLAMA_SLOTS };
   }
 
@@ -940,12 +936,12 @@ export function foldLlamaSlots(
     busy = 0;
   } else if (metrics && metrics.requestsRunning !== null && metrics.requestsWaiting !== null) {
     busy = metrics.requestsRunning + metrics.requestsWaiting;
-  } else if (health?.kind === "ok" && health.busy !== null) {
+  } else if (health.busy !== null) {
     busy = health.busy;
   }
   if (busy === null) return { ...NULL_LLAMA_SLOTS };
 
-  const total = (health?.kind === "ok" ? health.maxBatchSize : null) ?? metrics?.lanes ?? parallel;
+  const total = health.maxBatchSize ?? metrics?.lanes ?? parallel;
   if (!Number.isSafeInteger(total) || total <= 0) return { ...NULL_LLAMA_SLOTS };
 
   return {
@@ -1099,7 +1095,7 @@ async function probeLlamaSlots(): Promise<{
     try {
       folded = foldLlamaSlots(parallel, JSON.parse(primaryBody), companionBody);
     } catch {
-      folded = foldLlamaSlots(parallel, primaryBody);
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     }
   }
 

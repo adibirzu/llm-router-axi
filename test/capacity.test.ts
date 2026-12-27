@@ -617,6 +617,19 @@ describe("llama slots gauge", () => {
     });
   });
 
+  it("requires recognized health even with readable or parked metrics", () => {
+    const active = "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n";
+    for (const payload of [null, undefined, active, "not JSON", {}, false, { status: "error" }]) {
+      for (const metrics of [active, "tensorfold:engine_parked 1\n"]) {
+        expect(foldLlamaSlots(2, payload, metrics)).toEqual({
+          llamaSlotsTotal: null,
+          llamaSlotsBusy: null,
+          llamaSlotFree: null,
+        });
+      }
+    }
+  });
+
   it("keeps corrupt metrics unreadable despite occupied health", () => {
     const health = { status: "ok", max_batch_size: 4, live: { connections: 4, waiting: 2 } };
     for (const metrics of ["", "tensorfold:requests_running 1\n", "not metrics"]) {
@@ -887,6 +900,15 @@ describe("llama slots gauge", () => {
         routes["/metrics"] = { body: "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n" };
         for (const endpoint of ["/health", "/metrics", ""]) {
           process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
+          for (const body of ["null", "false", "{}", "not JSON", routes["/metrics"].body, JSON.stringify(routes["/metrics"].body)]) {
+            routes["/health"] = { body };
+            expect(await measureLlamaSlots(null)).toEqual({
+              llamaParallel: 2,
+              llamaSlotsTotal: null,
+              llamaSlotsBusy: null,
+              llamaSlotFree: null,
+            });
+          }
           for (const status of [404, 403, 500]) {
             routes["/health"] = { status, body: "unavailable" };
             expect(await measureLlamaSlots(null)).toEqual({
