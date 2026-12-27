@@ -507,6 +507,24 @@ describe("llama slots gauge", () => {
     expect(parseTensorFoldMetrics("<html>404 Not Found</html>")).toBeNull();
   });
 
+  it("rejects malformed recognized gauge records instead of discarding them", () => {
+    const valid = "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n";
+    for (const name of ["requests_running", "requests_waiting", "lanes", "engine_parked"]) {
+      for (const suffix of ["", " 1 extra", " 1 123 extra", '{unexpected="yes"} 1', "{ 1", "=1"]) {
+        const metrics = `${valid}tensorfold:${name}${suffix}\n`;
+        expect(parseTensorFoldMetrics(metrics)).toBeNull();
+        expect(foldLlamaSlots(2, { status: "ok", max_batch_size: 4, live: { connections: 4 } }, metrics)).toEqual({
+          llamaSlotsTotal: null,
+          llamaSlotsBusy: null,
+          llamaSlotFree: null,
+        });
+      }
+    }
+    expect(parseTensorFoldMetrics(`${valid}tensorfold:requests_waiting_by_reason{reason="engine_busy"} 3\n`)).toEqual({
+      requestsRunning: 1, requestsWaiting: 3, lanes: 4, engineParked: false,
+    });
+  });
+
   it("folds TensorFold /health + /metrics across idle, prefill-queued, saturated, and over-queued states", () => {
     const health = (connections: number, waiting: number, extra: Record<string, unknown> = {}) => ({
       status: "ok",
@@ -824,6 +842,7 @@ describe("llama slots gauge", () => {
 
         for (const endpoint of ["/health", "/metrics", ""]) {
           process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
+          routes["/metrics"] = { body: "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n" };
           expect(await measureLlamaSlots(null)).toEqual({
             llamaParallel: 4,
             llamaSlotsTotal: 4,
@@ -832,6 +851,11 @@ describe("llama slots gauge", () => {
           });
           for (const failedMetrics of [
             { body: "tensorfold:requests_running 1\n" },
+            ...["requests_running", "requests_waiting", "lanes", "engine_parked"].flatMap((name) =>
+              ["", " 1 extra", '{unexpected="yes"} 1', "{ 1"].map((suffix) => ({
+                body: `tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:${name}${suffix}\n`,
+              })),
+            ),
             { body: "not metrics" },
             { body: "" },
             { body: "x".repeat(256 * 1024 + 1) },
@@ -860,6 +884,20 @@ describe("llama slots gauge", () => {
           }
           delete routes["/metrics"];
         }
+        routes["/metrics"] = { body: "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n" };
+        for (const endpoint of ["/health", "/metrics", ""]) {
+          process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
+          for (const status of [404, 403, 500]) {
+            routes["/health"] = { status, body: "unavailable" };
+            expect(await measureLlamaSlots(null)).toEqual({
+              llamaParallel: 2,
+              llamaSlotsTotal: null,
+              llamaSlotsBusy: null,
+              llamaSlotFree: null,
+            });
+          }
+        }
+        delete routes["/metrics"];
         routes["/health"] = {
           body: JSON.stringify({ status: "ok", max_batch_size: 4, requests_running: 4, requests_waiting: 2 }),
         };

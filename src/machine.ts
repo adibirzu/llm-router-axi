@@ -807,10 +807,13 @@ export function parseTensorFoldMetrics(text: string | null): TensorFoldMetricsRe
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const match =
-      /^tensorfold:(requests_running|requests_waiting|lanes|engine_parked)(?:\{\})?\s+(\S+)(?:\s+\S+)?$/.exec(
+      /^tensorfold:(requests_running|requests_waiting|lanes|engine_parked)(?:\{\})?\s+(\S+)(?:\s+[+-]?\d+)?$/.exec(
         line,
       );
-    if (!match) continue;
+    if (!match) {
+      if (/^tensorfold:(requests_running|requests_waiting|lanes|engine_parked)(?![a-zA-Z0-9_:])/.test(line)) return null;
+      continue;
+    }
     const [, metric, rawVal] = match;
     const parsed = Number(rawVal);
     if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || !Number.isSafeInteger(parsed)) {
@@ -1000,9 +1003,9 @@ function resolveLlamaProbeTargets(rawUrl: string): LlamaProbeTargets | null {
   return { primaryUrl: parsed.toString() };
 }
 
-async function fetchBoundedProbeText(url: string, timeoutMs = LLAMA_PROBE_TIMEOUT_MS): Promise<string | null | undefined> {
+async function fetchBoundedProbeText(url: string, allowMissing = false): Promise<string | null | undefined> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), LLAMA_PROBE_TIMEOUT_MS);
   timer.unref?.();
   try {
     const response = await fetch(url, {
@@ -1011,7 +1014,7 @@ async function fetchBoundedProbeText(url: string, timeoutMs = LLAMA_PROBE_TIMEOU
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      return response.status === 404 ? undefined : null;
+      return allowMissing && response.status === 404 ? undefined : null;
     }
     if (!response.body) return "";
     const reader = response.body.getReader();
@@ -1075,7 +1078,7 @@ async function probeLlamaSlots(): Promise<{
   }
   const [primaryBody, companionBody] = await Promise.all([
     fetchBoundedProbeText(targets.primaryUrl),
-    targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl) : Promise.resolve(undefined),
+    targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl, targets.companionKind === "metrics") : Promise.resolve(undefined),
   ]);
   if (primaryBody === null || companionBody === null) {
     return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
@@ -1083,13 +1086,12 @@ async function probeLlamaSlots(): Promise<{
 
   let folded: FoldedLlamaSlots;
   if (targets.companionKind === "health") {
-    let healthPayload: unknown = null;
-    if (companionBody !== undefined) {
-      try {
-        healthPayload = JSON.parse(companionBody);
-      } catch {
-        return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
-      }
+    if (companionBody === undefined) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    let healthPayload: unknown;
+    try {
+      healthPayload = JSON.parse(companionBody);
+    } catch {
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     }
     folded = foldLlamaSlots(parallel, healthPayload, primaryBody);
   } else {
