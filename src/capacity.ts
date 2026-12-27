@@ -88,11 +88,26 @@ export async function mergeGauges(
 }
 
 function mergeLlamaSlots(machine: MachineTelemetry | undefined, probe: LlamaGauges): LlamaGauges {
+  const hasMachineSlots =
+    machine?.llamaSlotsTotal != null ||
+    machine?.llamaSlotsBusy != null ||
+    machine?.llamaSlotFree != null;
+  if (hasMachineSlots) {
+    return {
+      llamaParallel: machine?.llamaParallel ?? probe.llamaParallel,
+      llamaSlotsTotal: machine?.llamaSlotsTotal ?? null,
+      llamaSlotsBusy: machine?.llamaSlotsBusy ?? null,
+      llamaSlotFree: machine?.llamaSlotFree ?? null,
+    };
+  }
   return {
-    llamaParallel: machine?.llamaParallel ?? probe.llamaParallel,
-    llamaSlotsTotal: machine?.llamaSlotsTotal ?? probe.llamaSlotsTotal,
-    llamaSlotsBusy: machine?.llamaSlotsBusy ?? probe.llamaSlotsBusy,
-    llamaSlotFree: machine?.llamaSlotFree ?? probe.llamaSlotFree,
+    llamaParallel:
+      probe.llamaSlotsTotal != null
+        ? probe.llamaParallel
+        : (machine?.llamaParallel ?? probe.llamaParallel),
+    llamaSlotsTotal: probe.llamaSlotsTotal,
+    llamaSlotsBusy: probe.llamaSlotsBusy,
+    llamaSlotFree: probe.llamaSlotFree,
   };
 }
 

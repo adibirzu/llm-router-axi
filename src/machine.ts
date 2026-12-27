@@ -789,11 +789,13 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+const PROMETHEUS_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 /**
  * Parse TensorFold Prometheus `/metrics` gauges (`tensorfold:requests_running`,
  * `tensorfold:requests_waiting`, `tensorfold:lanes`, `tensorfold:engine_parked`).
- * Rejects truncated or corrupt scrapes where only one of running/waiting appears
- * while the engine is active. Pure.
+ * Rejects truncated, duplicated, or corrupt scrapes where only one of
+ * running/waiting appears while the engine is active. Pure.
  */
 export function parseTensorFoldMetrics(text: string | null): TensorFoldMetricsReading | null {
   if (!text || typeof text !== "string") return null;
@@ -815,21 +817,24 @@ export function parseTensorFoldMetrics(text: string | null): TensorFoldMetricsRe
       continue;
     }
     const [, metric, rawVal] = match;
+    if (!rawVal || !PROMETHEUS_DECIMAL_RE.test(rawVal)) {
+      return null;
+    }
     const parsed = Number(rawVal);
     if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || !Number.isSafeInteger(parsed)) {
       return null;
     }
     if (metric === "lanes") {
-      if (parsed <= 0) return null;
+      if (lanes !== null || parsed <= 0) return null;
       lanes = parsed;
     } else if (metric === "requests_running") {
-      if (parsed < 0) return null;
+      if (requestsRunning !== null || parsed < 0) return null;
       requestsRunning = parsed;
     } else if (metric === "requests_waiting") {
-      if (parsed < 0) return null;
+      if (requestsWaiting !== null || parsed < 0) return null;
       requestsWaiting = parsed;
     } else if (metric === "engine_parked") {
-      if (parsed !== 0 && parsed !== 1) return null;
+      if (sawEngineParked || (parsed !== 0 && parsed !== 1)) return null;
       engineParked = parsed === 1;
       sawEngineParked = true;
     }
@@ -910,7 +915,7 @@ export function foldLlamaSlots(
   metricsText?: string | null,
 ): FoldedLlamaSlots {
   if (Array.isArray(payload)) {
-    if (payload.length === 0) return { ...NULL_LLAMA_SLOTS };
+    if (metricsText !== undefined || payload.length === 0) return { ...NULL_LLAMA_SLOTS };
     let busy = 0;
     for (const slot of payload) {
       if (!slot || typeof slot !== "object") continue;
@@ -1089,14 +1094,20 @@ async function probeLlamaSlots(): Promise<{
     } catch {
       return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     }
+    if (Array.isArray(healthPayload)) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     folded = foldLlamaSlots(parallel, healthPayload, primaryBody);
   } else {
     if (!primaryBody) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    let parsedPrimary: unknown;
     try {
-      folded = foldLlamaSlots(parallel, JSON.parse(primaryBody), companionBody);
+      parsedPrimary = JSON.parse(primaryBody);
     } catch {
       return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     }
+    if (targets.companionUrl && Array.isArray(parsedPrimary)) {
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    }
+    folded = foldLlamaSlots(parallel, parsedPrimary, companionBody);
   }
 
   return {

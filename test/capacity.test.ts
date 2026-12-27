@@ -333,6 +333,55 @@ describe("capacity doctrine", () => {
     expect(merged.agents).toBe(2);
     expect(merged.memoryFreePct).toBe(70);
   });
+
+  it("keeps llama slot readings coherent across usage-axi machine{} and the local probe", async () => {
+    // When usage-axi supplies busy/total counts at saturation without llamaSlotFree,
+    // a free local probe must not leak llamaSlotFree=true onto those full counts.
+    const partialFullQuota: QuotaRead = {
+      available: true,
+      data: {
+        providers: [],
+        machine: { llamaSlotsBusy: 2, llamaSlotsTotal: 2 },
+      },
+    };
+    const freeProbe = gauges({
+      llamaParallel: 4,
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+    const mergedPartial = await mergeGauges(partialFullQuota, freeProbe);
+    expect(mergedPartial).toMatchObject({
+      llamaSlotsTotal: 2,
+      llamaSlotsBusy: 2,
+      llamaSlotFree: null,
+    });
+    expect(evaluateGauges(cloneDefault(), mergedPartial, "local-llm").ok).toBe(false);
+
+    // When usage-axi reports all three slot fields null (retired/unconfigured probe),
+    // the router adopts the live TensorFold probe reading coherently.
+    const nullSlotsQuota: QuotaRead = {
+      available: true,
+      data: {
+        providers: [],
+        machine: { llamaParallel: 4, llamaSlotsTotal: null, llamaSlotsBusy: null, llamaSlotFree: null },
+      },
+    };
+    const saturatedProbe = gauges({
+      llamaParallel: 4,
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 4,
+      llamaSlotFree: false,
+    });
+    const mergedNull = await mergeGauges(nullSlotsQuota, saturatedProbe);
+    expect(mergedNull).toMatchObject({
+      llamaParallel: 4,
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 4,
+      llamaSlotFree: false,
+    });
+    expect(evaluateGauges(cloneDefault(), mergedNull, "local-llm").ok).toBe(false);
+  });
 });
 
 describe("machine probes (Linux correctness)", () => {
@@ -523,6 +572,31 @@ describe("llama slots gauge", () => {
     expect(parseTensorFoldMetrics(`${valid}tensorfold:requests_waiting_by_reason{reason="engine_busy"} 3\n`)).toEqual({
       requestsRunning: 1, requestsWaiting: 3, lanes: 4, engineParked: false,
     });
+
+    // Reject non-Prometheus JS numeric literal syntax (0b, 0x, 0o) and duplicate recognized gauge samples.
+    for (const nonPromToken of ["0b100", "0x4", "0o4"]) {
+      const badTokenMetrics = `tensorfold:requests_running ${nonPromToken}\ntensorfold:requests_waiting 0\ntensorfold:lanes 4\n`;
+      expect(parseTensorFoldMetrics(badTokenMetrics)).toBeNull();
+      expect(foldLlamaSlots(2, { status: "ok", max_batch_size: 4, live: { connections: 0 } }, badTokenMetrics)).toEqual({
+        llamaSlotsTotal: null,
+        llamaSlotsBusy: null,
+        llamaSlotFree: null,
+      });
+    }
+    for (const dupLine of [
+      "tensorfold:requests_running 4",
+      "tensorfold:requests_waiting 1",
+      "tensorfold:lanes 2",
+    ]) {
+      const dupMetrics = `${valid}${dupLine}\n`;
+      expect(parseTensorFoldMetrics(dupMetrics)).toBeNull();
+      expect(foldLlamaSlots(2, { status: "ok", max_batch_size: 4, live: { connections: 0 } }, dupMetrics)).toEqual({
+        llamaSlotsTotal: null,
+        llamaSlotsBusy: null,
+        llamaSlotFree: null,
+      });
+    }
+    expect(parseTensorFoldMetrics("tensorfold:engine_parked 0\ntensorfold:engine_parked 1\n")).toBeNull();
   });
 
   it("folds TensorFold /health + /metrics across idle, prefill-queued, saturated, and over-queued states", () => {
@@ -900,7 +974,7 @@ describe("llama slots gauge", () => {
         routes["/metrics"] = { body: "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n" };
         for (const endpoint of ["/health", "/metrics", ""]) {
           process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
-          for (const body of ["null", "false", "{}", "not JSON", routes["/metrics"].body, JSON.stringify(routes["/metrics"].body)]) {
+          for (const body of ["null", "false", "{}", "[0,1,2,3]", "not JSON", routes["/metrics"].body, JSON.stringify(routes["/metrics"].body)]) {
             routes["/health"] = { body };
             expect(await measureLlamaSlots(null)).toEqual({
               llamaParallel: 2,
