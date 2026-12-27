@@ -351,6 +351,11 @@ zero.
   `llamaSlotsBusy` has reached the pool size. The size is `llamaSlotsTotal`
   when measured, else policy `capacity.llamaParallel`, else the probe's own
   ceiling. With no slot gauge readable the candidate is admitted.
+  Slot gauges are adopted as one reading: if usage-axi `machine{}` supplies
+  any non-null `llamaSlotsTotal`, `llamaSlotsBusy`, or `llamaSlotFree`, all
+  three fields come from that source, leaving missing fields null. Otherwise
+  all three come from the local probe. Partial telemetry must not acquire a
+  conflicting free/busy flag from another source.
 - A full pool refuses the local candidate only. The route moves to the next
   candidate, and the spawn verdict in `capacity` is unchanged (§3.2).
   `capacity --for local-llm` applies the same pool rule as its own purpose.

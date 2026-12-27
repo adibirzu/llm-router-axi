@@ -221,9 +221,8 @@ export interface CapacitySettings {
    */
   maxSwapUsedPercent?: number | null;
   /**
-   * Configured llama.cpp --parallel ceiling for the local qwen fleet.
-   * Reported in capacity measured{}; enforced only for purpose `local-llm`.
-   * Optional for older policy files; code default is 2.
+   * Local slot admission fallback; see docs/design.md §2.6 for measured-total
+   * precedence and its use by local candidates and purpose `local-llm`.
    */
   llamaParallel?: number;
 }

@@ -22,8 +22,8 @@ export interface CapacityVerdict {
  * suite cap admits suite *starts*, not agent spawns. A `suite` start gates on
  * the configured suite limit, so `fm-test-run.sh` can call
  * `capacity --for suite` before it takes the flock. `local-llm` gates a
- * local-Qwen agent launch on the
- * llama.cpp `--parallel` slot pool instead of the fleet-wide agent ceiling.
+ * local-LLM agent launch on the local inference slot pool instead of the
+ * fleet-wide agent ceiling.
  */
 export type CapacityPurpose = "spawn" | "suite" | "local-llm";
 
@@ -54,7 +54,10 @@ export async function capacityVerdict(
   return evaluateGauges(policy, await mergeGauges(quota), purpose);
 }
 
-/** Merge telemetry machine fields over the local/fixture measurement. */
+/**
+ * Merge telemetry over local/fixture measurements, keeping worker and slot
+ * readings coherent rather than filling their missing fields across sources.
+ */
 export async function mergeGauges(
   quota: QuotaRead,
   local?: MachineGauges,
@@ -160,7 +163,7 @@ export function runningSuites(gauges: MachineGauges): number | null {
 }
 
 /**
- * Why the local llama.cpp slot pool cannot take another agent, or null when
+ * Why the local inference slot pool cannot take another agent, or null when
  * it can. The pool is full when the gauge says so, or, with no free/busy
  * flag, when the busy count has reached the pool size: the measured total,
  * else the policy's `capacity.llamaParallel`, else the probe's own ceiling.
