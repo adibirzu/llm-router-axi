@@ -599,6 +599,41 @@ describe("llama slots gauge", () => {
     });
   });
 
+  it("keeps corrupt metrics unreadable despite occupied health", () => {
+    const health = { status: "ok", max_batch_size: 4, live: { connections: 4, waiting: 2 } };
+    for (const metrics of ["", "tensorfold:requests_running 1\n", "not metrics"]) {
+      expect(foldLlamaSlots(2, health, metrics)).toEqual({
+        llamaSlotsTotal: null,
+        llamaSlotsBusy: null,
+        llamaSlotFree: null,
+      });
+    }
+  });
+
+  it("gives parked metrics precedence over concurrent occupied readings", () => {
+    const health = { status: "ok", max_batch_size: 4, live: { connections: 4, waiting: 2 } };
+    for (const metrics of [
+      "tensorfold:engine_parked 1\n",
+      "tensorfold:engine_parked 1\ntensorfold:requests_running 4\ntensorfold:requests_waiting 2\n",
+    ]) {
+      expect(foldLlamaSlots(2, health, metrics)).toEqual({
+        llamaSlotsTotal: 4,
+        llamaSlotsBusy: 0,
+        llamaSlotFree: true,
+      });
+    }
+  });
+
+  it("does not accept status plus request counts as a health occupancy dialect", () => {
+    for (const extra of [{}, { max_batch_size: 4 }]) {
+      expect(foldLlamaSlots(2, { status: "ok", requests_running: 4, requests_waiting: 2, ...extra })).toEqual({
+        llamaSlotsTotal: null,
+        llamaSlotsBusy: null,
+        llamaSlotFree: null,
+      });
+    }
+  });
+
   it("defaults the --parallel ceiling to 2 and honors LLM_ROUTER_LLAMA_PARALLEL", () => {
     const saved = process.env.LLM_ROUTER_LLAMA_PARALLEL;
     try {
@@ -785,6 +820,55 @@ describe("llama slots gauge", () => {
           llamaSlotsTotal: 4,
           llamaSlotsBusy: 4,
           llamaSlotFree: false,
+        });
+
+        for (const endpoint of ["/health", "/metrics", ""]) {
+          process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
+          expect(await measureLlamaSlots(null)).toEqual({
+            llamaParallel: 4,
+            llamaSlotsTotal: 4,
+            llamaSlotsBusy: 4,
+            llamaSlotFree: false,
+          });
+          for (const failedMetrics of [
+            { body: "tensorfold:requests_running 1\n" },
+            { body: "not metrics" },
+            { body: "" },
+            { body: "x".repeat(256 * 1024 + 1) },
+            { status: 500, body: "unavailable" },
+            { status: 403, body: "forbidden" },
+          ]) {
+            routes["/metrics"] = failedMetrics;
+            expect(await measureLlamaSlots(null)).toEqual({
+              llamaParallel: 2,
+              llamaSlotsTotal: null,
+              llamaSlotsBusy: null,
+              llamaSlotFree: null,
+            });
+          }
+          for (const body of [
+            "tensorfold:engine_parked 1\n",
+            "tensorfold:engine_parked 1\ntensorfold:requests_running 4\ntensorfold:requests_waiting 2\n",
+          ]) {
+            routes["/metrics"] = { body };
+            expect(await measureLlamaSlots(null)).toEqual({
+              llamaParallel: 4,
+              llamaSlotsTotal: 4,
+              llamaSlotsBusy: 0,
+              llamaSlotFree: true,
+            });
+          }
+          delete routes["/metrics"];
+        }
+        routes["/health"] = {
+          body: JSON.stringify({ status: "ok", max_batch_size: 4, requests_running: 4, requests_waiting: 2 }),
+        };
+        process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}/health`;
+        expect(await measureLlamaSlots(null)).toEqual({
+          llamaParallel: 2,
+          llamaSlotsTotal: null,
+          llamaSlotsBusy: null,
+          llamaSlotFree: null,
         });
 
         // 4. Legacy llama.cpp /slots endpoint -> single request to /slots only.

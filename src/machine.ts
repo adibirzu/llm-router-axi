@@ -879,17 +879,6 @@ function parseTensorFoldHealth(payload: unknown): ParsedTensorFoldHealth | null 
       // so `waiting` is a subset rather than an additive term.
       return { kind: "ok", maxBatchSize, busy: Math.max(connections, waiting) };
     }
-    if ("requests_running" in record) {
-      const running = nonNegativeInt(record["requests_running"]);
-      if (running === null) return { kind: "unhealthy" };
-      let waiting = 0;
-      if ("requests_waiting" in record && record["requests_waiting"] !== undefined && record["requests_waiting"] !== null) {
-        const parsedWaiting = nonNegativeInt(record["requests_waiting"]);
-        if (parsedWaiting === null) return { kind: "unhealthy" };
-        waiting = parsedWaiting;
-      }
-      return { kind: "ok", maxBatchSize, busy: running + waiting };
-    }
     return maxBatchSize !== null ? { kind: "ok", maxBatchSize, busy: null } : null;
   }
 
@@ -932,9 +921,11 @@ export function foldLlamaSlots(
     };
   }
 
-  const metrics = parseTensorFoldMetrics(
-    typeof payload === "string" ? payload : (metricsText ?? null),
-  );
+  const rawMetrics = typeof payload === "string" ? payload : metricsText;
+  const metrics = parseTensorFoldMetrics(rawMetrics ?? null);
+  if (rawMetrics !== undefined && rawMetrics !== null && metrics === null) {
+    return { ...NULL_LLAMA_SLOTS };
+  }
   const health = typeof payload === "string" ? null : parseTensorFoldHealth(payload);
   if (health?.kind === "unhealthy") return { ...NULL_LLAMA_SLOTS };
   if (payload !== null && payload !== undefined && typeof payload !== "string" && health === null) {
@@ -942,12 +933,12 @@ export function foldLlamaSlots(
   }
 
   let busy: number | null = null;
-  if (metrics && metrics.requestsRunning !== null && metrics.requestsWaiting !== null) {
+  if (metrics?.engineParked) {
+    busy = 0;
+  } else if (metrics && metrics.requestsRunning !== null && metrics.requestsWaiting !== null) {
     busy = metrics.requestsRunning + metrics.requestsWaiting;
   } else if (health?.kind === "ok" && health.busy !== null) {
     busy = health.busy;
-  } else if (metrics?.engineParked) {
-    busy = 0;
   }
   if (busy === null) return { ...NULL_LLAMA_SLOTS };
 
@@ -1009,7 +1000,7 @@ function resolveLlamaProbeTargets(rawUrl: string): LlamaProbeTargets | null {
   return { primaryUrl: parsed.toString() };
 }
 
-async function fetchBoundedProbeText(url: string, timeoutMs = LLAMA_PROBE_TIMEOUT_MS): Promise<string | null> {
+async function fetchBoundedProbeText(url: string, timeoutMs = LLAMA_PROBE_TIMEOUT_MS): Promise<string | null | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
@@ -1020,7 +1011,7 @@ async function fetchBoundedProbeText(url: string, timeoutMs = LLAMA_PROBE_TIMEOU
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      return null;
+      return response.status === 404 ? undefined : null;
     }
     if (!response.body) return "";
     const reader = response.body.getReader();
@@ -1084,24 +1075,25 @@ async function probeLlamaSlots(): Promise<{
   }
   const [primaryBody, companionBody] = await Promise.all([
     fetchBoundedProbeText(targets.primaryUrl),
-    targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl) : Promise.resolve(null),
+    targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl) : Promise.resolve(undefined),
   ]);
-  if (!primaryBody) {
+  if (primaryBody === null || companionBody === null) {
     return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
   }
 
   let folded: FoldedLlamaSlots;
   if (targets.companionKind === "health") {
     let healthPayload: unknown = null;
-    if (companionBody) {
+    if (companionBody !== undefined) {
       try {
         healthPayload = JSON.parse(companionBody);
       } catch {
-        healthPayload = null;
+        return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
       }
     }
     folded = foldLlamaSlots(parallel, healthPayload, primaryBody);
   } else {
+    if (!primaryBody) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     try {
       folded = foldLlamaSlots(parallel, JSON.parse(primaryBody), companionBody);
     } catch {
