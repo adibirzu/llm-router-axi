@@ -1,4 +1,6 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -6,11 +8,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { evaluateGauges, mergeGauges, runningSuites, suiteLimit } from "../src/capacity.js";
 import {
+  DEFAULT_LLAMA_SLOTS_URL,
   countSuiteRoots,
   countWorkerRoots,
   foldLlamaSlots,
   llamaParallelCeiling,
+  llamaSlotsUrl,
+  measureLlamaSlots,
   measureMachine,
+  parseTensorFoldMetrics,
   pressureFromLevel,
   pressureFromPsiAvg10,
   pressureFromText,
@@ -454,6 +460,145 @@ describe("llama slots gauge", () => {
     });
   });
 
+  it("targets TensorFold :8888/health by default and disables probing on off/0", () => {
+    expect(DEFAULT_LLAMA_SLOTS_URL).toBe("http://100.85.233.75:8888/health");
+    expect(llamaSlotsUrl({})).toBe("http://100.85.233.75:8888/health");
+    expect(llamaSlotsUrl({ LLM_ROUTER_LLAMA_SLOTS_URL: "" })).toBe("http://100.85.233.75:8888/health");
+    expect(llamaSlotsUrl({ LLM_ROUTER_LLAMA_SLOTS_URL: "off" })).toBeNull();
+    expect(llamaSlotsUrl({ LLM_ROUTER_LLAMA_SLOTS_URL: "0" })).toBeNull();
+    expect(llamaSlotsUrl({ LLM_ROUTER_LLAMA_SLOTS_URL: "http://127.0.0.1:30000/slots" })).toBe(
+      "http://127.0.0.1:30000/slots",
+    );
+  });
+
+  it("parses TensorFold Prometheus /metrics gauges and rejects truncated or corrupt scrapes", () => {
+    const sample = [
+      "# HELP tensorfold:requests_running Requests in prefill or decode.",
+      "# TYPE tensorfold:requests_running gauge",
+      "tensorfold:requests_running 1",
+      "# HELP tensorfold:requests_waiting Requests queued or held until a lane is free.",
+      "# TYPE tensorfold:requests_waiting gauge",
+      "tensorfold:requests_waiting 2",
+      "tensorfold:requests_waiting_by_reason{reason=\"engine_busy\"} 2",
+      "# TYPE tensorfold:engine_parked gauge",
+      "tensorfold:engine_parked 0",
+      "# TYPE tensorfold:lanes gauge",
+      "tensorfold:lanes 4",
+    ].join("\n");
+    expect(parseTensorFoldMetrics(sample)).toEqual({
+      lanes: 4,
+      requestsRunning: 1,
+      requestsWaiting: 2,
+      engineParked: false,
+    });
+
+    //Parked idle-unloaded engine omits engine gauges when engine_parked is 1.
+    expect(parseTensorFoldMetrics("tensorfold:engine_parked 1\n")).toEqual({
+      lanes: null,
+      requestsRunning: null,
+      requestsWaiting: null,
+      engineParked: true,
+    });
+
+    // Truncated scrape (running without waiting while not parked) fails closed to null.
+    expect(parseTensorFoldMetrics("tensorfold:requests_running 1\ntensorfold:lanes 4\n")).toBeNull();
+    expect(parseTensorFoldMetrics("tensorfold:requests_running -1\ntensorfold:requests_waiting 0\n")).toBeNull();
+    expect(parseTensorFoldMetrics("tensorfold:requests_running 1.5\ntensorfold:requests_waiting 0\n")).toBeNull();
+    expect(parseTensorFoldMetrics("<html>404 Not Found</html>")).toBeNull();
+  });
+
+  it("folds TensorFold /health + /metrics across idle, prefill-queued, saturated, and over-queued states", () => {
+    const health = (connections: number, waiting: number, extra: Record<string, unknown> = {}) => ({
+      status: "ok",
+      model: "DeepSeek-V4.1-Flash-1214",
+      max_batch_size: 4,
+      warming: false,
+      live: {
+        connections,
+        waiting,
+        decode_tokens_per_second: 73.5,
+        prefill_tokens_per_second: 0,
+      },
+      version: "1.4.2",
+      backend: "cuda",
+      ...extra,
+    });
+    const metrics = (running: number, waiting: number, lanes = 4) =>
+      [
+        `tensorfold:requests_running ${running}`,
+        `tensorfold:requests_waiting ${waiting}`,
+        "tensorfold:engine_parked 0",
+        `tensorfold:lanes ${lanes}`,
+      ].join("\n");
+
+    // Idle: 0 running, 0 waiting -> 0/4 free.
+    expect(foldLlamaSlots(2, health(0, 0), metrics(0, 0))).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+
+    // 1 running in prefill + 1 waiting on prefill lock (live.connections=2 includes waiting=1): 2/4 free.
+    expect(foldLlamaSlots(2, health(2, 1), metrics(1, 1))).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 2,
+      llamaSlotFree: true,
+    });
+    // /health alone without /metrics must not double-count live.connections + live.waiting.
+    expect(foldLlamaSlots(2, health(2, 1))).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 2,
+      llamaSlotFree: true,
+    });
+
+    // Queue saturation even when only 1 request is running and 3 are queued: 4/4 full.
+    expect(foldLlamaSlots(2, health(4, 3), metrics(1, 3))).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 4,
+      llamaSlotFree: false,
+    });
+
+    // Over-queued pileup: 4 running + 2 waiting -> 6/4 full.
+    expect(foldLlamaSlots(2, health(6, 2), metrics(4, 2))).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 6,
+      llamaSlotFree: false,
+    });
+
+    // Parked engine with valid /health max_batch_size -> 0/4 free.
+    expect(
+      foldLlamaSlots(2, { status: "ok", max_batch_size: 4, live: null }, "tensorfold:engine_parked 1\n"),
+    ).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 0,
+      llamaSlotFree: true,
+    });
+
+    // Legacy TensorFold wrapper shape compatibility ({ ok: true, backend: "tensorfold", requests_running }).
+    expect(foldLlamaSlots(4, { ok: true, backend: "tensorfold", busy: true, requests_running: 3 })).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 3,
+      llamaSlotFree: true,
+    });
+    expect(foldLlamaSlots(4, { ok: true, backend: "tensorfold", busy: true, requests_running: 4 })).toEqual({
+      llamaSlotsTotal: 4,
+      llamaSlotsBusy: 4,
+      llamaSlotFree: false,
+    });
+
+    // Unhealthy status or bare generic { status: "ok" } fails open as unreadable (nulls).
+    expect(foldLlamaSlots(4, health(0, 0, { status: "error" }), metrics(0, 0))).toEqual({
+      llamaSlotsTotal: null,
+      llamaSlotsBusy: null,
+      llamaSlotFree: null,
+    });
+    expect(foldLlamaSlots(4, { status: "ok" })).toEqual({
+      llamaSlotsTotal: null,
+      llamaSlotsBusy: null,
+      llamaSlotFree: null,
+    });
+  });
+
   it("defaults the --parallel ceiling to 2 and honors LLM_ROUTER_LLAMA_PARALLEL", () => {
     const saved = process.env.LLM_ROUTER_LLAMA_PARALLEL;
     try {
@@ -551,6 +696,136 @@ describe("llama slots gauge", () => {
       expect(gaugesRead.llamaSlotsTotal).toBeNull();
       expect(gaugesRead.llamaSlotsBusy).toBeNull();
       expect(gaugesRead.llamaSlotFree).toBeNull();
+    });
+
+    it("probes live HTTP TensorFold /health + /metrics, /health-only, legacy /slots, and unreachable endpoints", async () => {
+      const requests: string[] = [];
+      let routes: Record<string, { status?: number; body: string }> = {};
+      const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const path = req.url ?? "/";
+        requests.push(path);
+        const hit = routes[path];
+        if (!hit) {
+          res.writeHead(404, { "content-type": "text/plain" });
+          res.end("not found");
+          return;
+        }
+        res.writeHead(hit.status ?? 200, { "content-type": "text/plain; charset=utf-8" });
+        res.end(hit.body);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+
+      try {
+        delete process.env.LLM_ROUTER_LLAMA_SLOTS_BUSY;
+        delete process.env.LLM_ROUTER_LLAMA_PARALLEL;
+
+        // 1. TensorFold /health + /metrics idle -> free (0/4), llamaParallel inferred as 4.
+        routes = {
+          "/health": {
+            body: JSON.stringify({
+              status: "ok",
+              model: "DeepSeek-V4.1-Flash-1214",
+              max_batch_size: 4,
+              warming: false,
+              live: { connections: 0, waiting: 0 },
+              backend: "cuda",
+            }),
+          },
+          "/metrics": {
+            body: [
+              "tensorfold:requests_running 0",
+              "tensorfold:requests_waiting 0",
+              "tensorfold:lanes 4",
+            ].join("\n"),
+          },
+        };
+        process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}/health`;
+        expect(await measureLlamaSlots(null)).toEqual({
+          llamaParallel: 4,
+          llamaSlotsTotal: 4,
+          llamaSlotsBusy: 0,
+          llamaSlotFree: true,
+        });
+        expect(requests).toContain("/health");
+        expect(requests).toContain("/metrics");
+
+        // 2. TensorFold saturated via queue (2 running + 2 waiting = 4/4) -> llamaSlotFree: false.
+        routes["/health"] = {
+          body: JSON.stringify({
+            status: "ok",
+            max_batch_size: 4,
+            live: { connections: 4, waiting: 2 },
+          }),
+        };
+        routes["/metrics"] = {
+          body: [
+            "tensorfold:requests_running 2",
+            "tensorfold:requests_waiting 2",
+            "tensorfold:lanes 4",
+          ].join("\n"),
+        };
+        const saturated = await measureLlamaSlots(null);
+        expect(saturated).toEqual({
+          llamaParallel: 4,
+          llamaSlotsTotal: 4,
+          llamaSlotsBusy: 4,
+          llamaSlotFree: false,
+        });
+        const localVerdict = evaluateGauges(cloneDefault(), gauges(saturated), "local-llm");
+        expect(localVerdict.ok).toBe(false);
+        expect(localVerdict.reasons.join(" ")).toContain("local llama slots are full (4/4)");
+
+        // 3. TensorFold /health-only (when /metrics returns 404) + bare origin URL.
+        delete routes["/metrics"];
+        process.env.LLM_ROUTER_LLAMA_SLOTS_URL = base;
+        expect(await measureLlamaSlots(null)).toEqual({
+          llamaParallel: 4,
+          llamaSlotsTotal: 4,
+          llamaSlotsBusy: 4,
+          llamaSlotFree: false,
+        });
+
+        // 4. Legacy llama.cpp /slots endpoint -> single request to /slots only.
+        requests.length = 0;
+        routes = {
+          "/slots": {
+            body: JSON.stringify([
+              { id: 0, is_processing: true },
+              { id: 1, is_processing: false },
+            ]),
+          },
+        };
+        process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}/slots`;
+        expect(await measureLlamaSlots(null)).toEqual({
+          llamaParallel: 2,
+          llamaSlotsTotal: 2,
+          llamaSlotsBusy: 1,
+          llamaSlotFree: true,
+        });
+        expect(requests).toEqual(["/slots"]);
+
+        // 5. Retired :30000/slots 404 or closed port -> nulls (fail-open gauge reading).
+        routes = {};
+        expect(await measureLlamaSlots(null)).toEqual({
+          llamaParallel: 2,
+          llamaSlotsTotal: null,
+          llamaSlotsBusy: null,
+          llamaSlotFree: null,
+        });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+
+      // Closed port (connection refused) -> nulls.
+      process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}/health`;
+      expect(await measureLlamaSlots(null)).toEqual({
+        llamaParallel: 2,
+        llamaSlotsTotal: null,
+        llamaSlotsBusy: null,
+        llamaSlotFree: null,
+      });
     });
   });
 });

@@ -322,7 +322,17 @@ zero.
   stale, or undated usage telemetry does not hold it back, and it has no quota
   window to expire. Its reason reads `unmetered local provider`.
 - A cooldown still parks it: `record --provider local --outcome rate_limit`.
-- It is skipped when the llama.cpp slot pool is full. The pool is full when
+- It is skipped when the local inference slot pool is full. By default the
+  router probes TensorFold on `http://100.85.233.75:8888/health` alongside its
+  sibling `/metrics` endpoint (`LLM_ROUTER_LLAMA_SLOTS_URL` overrides the target
+  URL; `"off"` or `"0"` disables probing; legacy llama.cpp `/slots` JSON arrays
+  and TensorFold wrapper `/health` payloads remain supported). On TensorFold,
+  `llamaSlotsTotal` comes from `max_batch_size` (or `tensorfold:lanes`),
+  `llamaSlotsBusy` counts active plus queued requests
+  (`tensorfold:requests_running + tensorfold:requests_waiting` when `/metrics`
+  is readable, falling back to `max(live.connections, live.waiting)` from
+  `/health`, or `0` when `tensorfold:engine_parked` is `1`), and
+  `llamaSlotFree` is `llamaSlotsBusy < llamaSlotsTotal`. The pool is full when
   `llamaSlotFree` is `false`, or, when `llamaSlotFree` is unreadable, when
   `llamaSlotsBusy` has reached the pool size. The size is `llamaSlotsTotal`
   when measured, else policy `capacity.llamaParallel`, else the probe's own
@@ -846,8 +856,9 @@ come from the policy `routing` block, overridable by flag.
 `capacity [check] [--for <spawn|suite|local-llm>] [--json]` reports the machine gauges and
 the policy verdict. The default `spawn` purpose (what an agent spawn asks) never
 refuses on running suites; `--for suite` refuses when the running suite count
-reaches `maxConcurrentSuites`; `--for local-llm` refuses when every llama.cpp
-parallel slot is busy; `check`, `--for suite`, and `--for local-llm` exit `1` on
+reaches `maxConcurrentSuites`; `--for local-llm` refuses when every local
+TensorFold / llama.cpp parallel slot is busy; `check`, `--for suite`, and
+`--for local-llm` exit `1` on
 a refusal. This is the surface `bin/fm-capacity.sh` and `fm-test-run.sh` shim
 onto in P3.
 

@@ -303,8 +303,8 @@ llm-router-axi shadow report
   next fresh non-429 read for the same window agrees, which clears the suspect
   flag and restores the normal reserve.
 - `capacity [check] [--for <spawn|suite|local-llm>]` reports the machine gauges
-  (including llama.cpp parallel slots busy/total for the adi1 local-Qwen
-  fleet) and policy verdict. Spawn admission (the default, and all `route`
+  (including TensorFold / llama.cpp parallel slots busy/total for the adi1
+  local-LLM fleet) and policy verdict. Spawn admission (the default, and all `route`
   uses) never refuses because a suite is running or a llama slot is busy;
   `--for suite` is the suite-start gate that refuses when the number of running
   test suites reaches `capacity.maxConcurrentSuites` (integer 1-32, default 1;
@@ -335,8 +335,11 @@ llm-router-axi shadow report
   `maxLoadPerCoreSuite` 0-128, and `llamaParallel` 1-64.
   The shipped default policy keeps conservative values; raise them only in a
   user policy on a host that has the headroom. For `--for local-llm`, the slot
-  total comes from the live llama.cpp `/slots` probe when it reports one, and
-  `llamaParallel` is used only as the fallback total when the probe does not.
+  total and active+queued demand come from the live TensorFold `/health` +
+  `/metrics` probe on `http://100.85.233.75:8888/health` (or a configured
+  `LLM_ROUTER_LLAMA_SLOTS_URL`, including legacy llama.cpp `/slots`), and
+  `llamaParallel` is used only as the fallback total when the probe does not
+  report one.
 
 **Chain rank beats raw headroom.** The lane's declared candidate order is the
 primary rank (1-based). The lowest-ranked *eligible* candidate wins, so an
