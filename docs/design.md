@@ -322,11 +322,40 @@ zero.
   stale, or undated usage telemetry does not hold it back, and it has no quota
   window to expire. Its reason reads `unmetered local provider`.
 - A cooldown still parks it: `record --provider local --outcome rate_limit`.
-- It is skipped when the llama.cpp slot pool is full. The pool is full when
+- It is skipped when the local inference slot pool is full. By default the
+  router probes TensorFold on `http://100.85.233.75:8888/health` alongside its
+  sibling `/metrics` endpoint. `LLM_ROUTER_LLAMA_SLOTS_URL` overrides the target:
+  a bare origin probes `/health` and `/metrics`; either endpoint URL probes its
+  sibling in parallel; `"off"` or `"0"` disables probing. Legacy llama.cpp
+  `/slots` JSON arrays use a single request without a sibling probe. The probes
+  use in-process fetch with redirects rejected, a 2-second timeout and a
+  256 KiB response limit per request.
+  On TensorFold, recognized healthy JSON is required even with readable metrics.
+  `llamaSlotsTotal` uses `max_batch_size`, then `tensorfold:lanes`, then
+  `LLM_ROUTER_LLAMA_PARALLEL` (default 2). `llamaSlotsBusy` is `0` when valid
+  metrics report `tensorfold:engine_parked 1`, taking precedence over concurrent
+  occupancy readings. Otherwise it is
+  `tensorfold:requests_running + tensorfold:requests_waiting`. Only a
+  `/metrics` 404 permits health-only fallback, whether configured via `/health`,
+  a bare origin, or `/metrics`, to
+  `max(live.connections, live.waiting)`; connections already includes waiting,
+  so these values must not be summed. Legacy health wrappers with
+  `ok: true`, `backend: "tensorfold"`, and `requests_running` remain supported;
+  their busy count adds optional `requests_waiting` (default 0).
+  Unreachable endpoints, other non-2xx responses (including `/health` 404),
+  redirects, oversized responses, unrecognized or unhealthy health JSON, and
+  truncated or corrupt metrics return null slot gauges rather than falling
+  back to health occupancy. For readable gauges,
+  `llamaSlotFree` is `llamaSlotsBusy < llamaSlotsTotal`. The pool is full when
   `llamaSlotFree` is `false`, or, when `llamaSlotFree` is unreadable, when
   `llamaSlotsBusy` has reached the pool size. The size is `llamaSlotsTotal`
   when measured, else policy `capacity.llamaParallel`, else the probe's own
   ceiling. With no slot gauge readable the candidate is admitted.
+  Slot gauges are adopted as one reading: if usage-axi `machine{}` supplies
+  any non-null `llamaSlotsTotal`, `llamaSlotsBusy`, or `llamaSlotFree`, all
+  three fields come from that source, leaving missing fields null. Otherwise
+  all three come from the local probe. Partial telemetry must not acquire a
+  conflicting free/busy flag from another source.
 - A full pool refuses the local candidate only. The route moves to the next
   candidate, and the spawn verdict in `capacity` is unchanged (§3.2).
   `capacity --for local-llm` applies the same pool rule as its own purpose.
@@ -846,8 +875,9 @@ come from the policy `routing` block, overridable by flag.
 `capacity [check] [--for <spawn|suite|local-llm>] [--json]` reports the machine gauges and
 the policy verdict. The default `spawn` purpose (what an agent spawn asks) never
 refuses on running suites; `--for suite` refuses when the running suite count
-reaches `maxConcurrentSuites`; `--for local-llm` refuses when every llama.cpp
-parallel slot is busy; `check`, `--for suite`, and `--for local-llm` exit `1` on
+reaches `maxConcurrentSuites`; `--for local-llm` refuses when every local
+TensorFold / llama.cpp parallel slot is busy; `check`, `--for suite`, and
+`--for local-llm` exit `1` on
 a refusal. This is the surface `bin/fm-capacity.sh` and `fm-test-run.sh` shim
 onto in P3.
 

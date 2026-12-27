@@ -1,4 +1,6 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -240,6 +242,97 @@ describe("local llama slot admission", () => {
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain("code: NO_ELIGIBLE_CANDIDATE");
     expect(result.output).not.toContain("CAPACITY_REFUSED");
+  });
+
+  it("spills route and explain over to opencode-go when live TensorFold /health + /metrics queue is saturated", async () => {
+    let running = 1;
+    let waiting = 3;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            model: "DeepSeek-V4.1-Flash-1214",
+            max_batch_size: 4,
+            warming: false,
+            live: { connections: running + waiting, waiting },
+            backend: "cuda",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/metrics") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end(
+          [
+            `tensorfold:requests_running ${running}`,
+            `tensorfold:requests_waiting ${waiting}`,
+            "tensorfold:lanes 4",
+          ].join("\n"),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const savedUrl = process.env.LLM_ROUTER_LLAMA_SLOTS_URL;
+    try {
+      sandbox.writePolicy(localPolicy());
+      // Leave machine fixture's llama fields null (matching live usage-axi cache when :30000/slots fails)
+      // so the live TensorFold probe decides local admission.
+      useMachine({ free: null, busy: null, total: null });
+      process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `http://127.0.0.1:${port}/health`;
+      const usageWithNullLlama = goUsage({
+        machine: { llamaParallel: 4, llamaSlotFree: null, llamaSlotsBusy: null, llamaSlotsTotal: null },
+      });
+
+      const saturatedExplain = await run(["explain", ...SHIP, "--usage-json", usageWithNullLlama, "--json"]);
+      expect(saturatedExplain.exitCode).toBe(0);
+      expect(JSON.parse(saturatedExplain.output)).toMatchObject({
+        selected: { provider: "opencode-go" },
+        capacity: {
+          ok: true,
+          measured: {
+            llamaParallel: 4,
+            llamaSlotsTotal: 4,
+            llamaSlotsBusy: 4,
+            llamaSlotFree: false,
+          },
+        },
+        candidates: [
+          {
+            provider: "local",
+            decision: "refused",
+            reason: expect.stringContaining("local llama slots are full (4/4)"),
+          },
+          { provider: "opencode-go", decision: "eligible" },
+        ],
+      });
+
+      // Once queue drains to 2/4 (1 running + 1 waiting), local is admitted again.
+      running = 1;
+      waiting = 1;
+      const freedRoute = await run(["route", ...SHIP, "--usage-json", usageWithNullLlama, "--json"]);
+      expect(freedRoute.exitCode).toBe(0);
+      expect(JSON.parse(freedRoute.output)).toMatchObject({
+        provider: "local",
+        capacity: {
+          ok: true,
+          measured: {
+            llamaSlotsTotal: 4,
+            llamaSlotsBusy: 2,
+            llamaSlotFree: true,
+          },
+        },
+      });
+    } finally {
+      if (savedUrl === undefined) delete process.env.LLM_ROUTER_LLAMA_SLOTS_URL;
+      else process.env.LLM_ROUTER_LLAMA_SLOTS_URL = savedUrl;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

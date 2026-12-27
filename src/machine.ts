@@ -50,11 +50,11 @@ export interface MachineGauges extends WorkerGauges {
   suiteSlotFree: boolean | null;
   /** Running test-suite roots (one per run, not per child process). */
   suiteCount?: number | null;
-  /** Configured llama.cpp --parallel ceiling (adi1 qwen38fn). Default 2. */
+  /** Explicit probe ceiling, else the measured slot total, else the default ceiling. */
   llamaParallel: number | null;
   llamaSlotsTotal: number | null;
   llamaSlotsBusy: number | null;
-  /** True when at least one llama slot is free; null when unreadable. */
+  /** True when at least one local inference slot is free; null when unreadable. */
   llamaSlotFree: boolean | null;
 }
 
@@ -742,39 +742,306 @@ export function readMachineFixture(): Partial<MachineGauges> | null {
   };
 }
 
-/** Configured --parallel ceiling for the local llama.cpp fleet. */
+export const DEFAULT_LLAMA_SLOTS_URL = "http://100.85.233.75:8888/health";
+const LLAMA_PROBE_TIMEOUT_MS = 2000;
+const MAX_LLAMA_PROBE_BYTES = 256 * 1024;
+
+type FoldedLlamaSlots = {
+  llamaSlotsTotal: number | null;
+  llamaSlotsBusy: number | null;
+  llamaSlotFree: boolean | null;
+};
+
+const NULL_LLAMA_SLOTS: FoldedLlamaSlots = {
+  llamaSlotsTotal: null,
+  llamaSlotsBusy: null,
+  llamaSlotFree: null,
+};
+
+export interface TensorFoldMetricsReading {
+  lanes: number | null;
+  requestsRunning: number | null;
+  requestsWaiting: number | null;
+  engineParked: boolean;
+}
+
+/** Configured --parallel fallback ceiling when the live slot probe reports no total. */
 export function llamaParallelCeiling(): number {
   const override = envNumber("LLM_ROUTER_LLAMA_PARALLEL");
   if (override !== undefined && override !== null && override > 0) return override;
   return 2;
 }
 
-function llamaSlotsUrl(): string | null {
-  const raw = process.env["LLM_ROUTER_LLAMA_SLOTS_URL"];
+export function llamaSlotsUrl(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
+  const raw = env["LLM_ROUTER_LLAMA_SLOTS_URL"];
   if (raw === "off" || raw === "0") return null;
   if (raw && raw.length > 0) return raw;
-  return "http://100.85.233.75:30000/slots";
+  return DEFAULT_LLAMA_SLOTS_URL;
 }
 
-/** Fold a llama.cpp /slots JSON array into busy/free gauges. Pure. */
+function nonNegativeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+const PROMETHEUS_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Parse TensorFold Prometheus `/metrics` gauges (`tensorfold:requests_running`,
+ * `tensorfold:requests_waiting`, `tensorfold:lanes`, `tensorfold:engine_parked`).
+ * Rejects truncated, duplicated, or corrupt scrapes where only one of
+ * running/waiting appears while the engine is active. Pure.
+ */
+export function parseTensorFoldMetrics(text: string | null): TensorFoldMetricsReading | null {
+  if (!text || typeof text !== "string") return null;
+  let lanes: number | null = null;
+  let requestsRunning: number | null = null;
+  let requestsWaiting: number | null = null;
+  let engineParked = false;
+  let sawEngineParked = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match =
+      /^tensorfold:(requests_running|requests_waiting|lanes|engine_parked)(?:\{\})?\s+(\S+)(?:\s+[+-]?\d+)?$/.exec(
+        line,
+      );
+    if (!match) {
+      if (/^tensorfold:(requests_running|requests_waiting|lanes|engine_parked)(?![a-zA-Z0-9_:])/.test(line)) return null;
+      continue;
+    }
+    const [, metric, rawVal] = match;
+    if (!rawVal || !PROMETHEUS_DECIMAL_RE.test(rawVal)) {
+      return null;
+    }
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || !Number.isSafeInteger(parsed)) {
+      return null;
+    }
+    if (metric === "lanes") {
+      if (lanes !== null || parsed <= 0) return null;
+      lanes = parsed;
+    } else if (metric === "requests_running") {
+      if (requestsRunning !== null || parsed < 0) return null;
+      requestsRunning = parsed;
+    } else if (metric === "requests_waiting") {
+      if (requestsWaiting !== null || parsed < 0) return null;
+      requestsWaiting = parsed;
+    } else if (metric === "engine_parked") {
+      if (sawEngineParked || (parsed !== 0 && parsed !== 1)) return null;
+      engineParked = parsed === 1;
+      sawEngineParked = true;
+    }
+  }
+
+  if (requestsRunning !== null && requestsWaiting !== null) {
+    return { lanes, requestsRunning, requestsWaiting, engineParked };
+  }
+  if (sawEngineParked && engineParked && requestsRunning === null && requestsWaiting === null) {
+    return { lanes, requestsRunning: null, requestsWaiting: null, engineParked: true };
+  }
+  return null;
+}
+
+type ParsedTensorFoldHealth =
+  | { kind: "unhealthy" }
+  | { kind: "ok"; maxBatchSize: number | null; busy: number | null };
+
+function parseTensorFoldHealth(payload: unknown): ParsedTensorFoldHealth | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  if ("status" in record && record["status"] !== "ok") return { kind: "unhealthy" };
+  if ("ok" in record && record["ok"] !== true) return { kind: "unhealthy" };
+
+  let maxBatchSize: number | null = null;
+  if ("max_batch_size" in record && record["max_batch_size"] !== undefined && record["max_batch_size"] !== null) {
+    maxBatchSize = positiveInt(record["max_batch_size"]);
+    if (maxBatchSize === null) return { kind: "unhealthy" };
+  }
+
+  if (record["status"] === "ok") {
+    if ("live" in record) {
+      const rawLive = record["live"];
+      if (rawLive === null) {
+        return maxBatchSize !== null ? { kind: "ok", maxBatchSize, busy: null } : null;
+      }
+      if (!rawLive || typeof rawLive !== "object" || Array.isArray(rawLive)) {
+        return { kind: "unhealthy" };
+      }
+      const live = rawLive as Record<string, unknown>;
+      const connections = nonNegativeInt(live["connections"]);
+      if (connections === null) return { kind: "unhealthy" };
+      let waiting = 0;
+      if ("waiting" in live && live["waiting"] !== undefined && live["waiting"] !== null) {
+        const parsedWaiting = nonNegativeInt(live["waiting"]);
+        if (parsedWaiting === null) return { kind: "unhealthy" };
+        waiting = parsedWaiting;
+      }
+      // TensorFold `live.connections` reports active model HTTP requests (running + waiting),
+      // so `waiting` is a subset rather than an additive term.
+      return { kind: "ok", maxBatchSize, busy: Math.max(connections, waiting) };
+    }
+    return maxBatchSize !== null ? { kind: "ok", maxBatchSize, busy: null } : null;
+  }
+
+  if (record["ok"] === true && record["backend"] === "tensorfold") {
+    const running = nonNegativeInt(record["requests_running"]);
+    if (running === null) return { kind: "unhealthy" };
+    let waiting = 0;
+    if ("requests_waiting" in record && record["requests_waiting"] !== undefined && record["requests_waiting"] !== null) {
+      const parsedWaiting = nonNegativeInt(record["requests_waiting"]);
+      if (parsedWaiting === null) return { kind: "unhealthy" };
+      waiting = parsedWaiting;
+    }
+    return { kind: "ok", maxBatchSize, busy: running + waiting };
+  }
+
+  return null;
+}
+
+/**
+ * Fold a TensorFold `/health` (+ optional `/metrics`) reading or legacy
+ * llama.cpp `/slots` JSON array into busy/total/free slot gauges. Pure.
+ */
 export function foldLlamaSlots(
   parallel: number,
   payload: unknown,
-): { llamaSlotsTotal: number | null; llamaSlotsBusy: number | null; llamaSlotFree: boolean | null } {
-  if (!Array.isArray(payload) || payload.length === 0) {
-    return { llamaSlotsTotal: null, llamaSlotsBusy: null, llamaSlotFree: null };
+  metricsText?: string | null,
+): FoldedLlamaSlots {
+  if (Array.isArray(payload)) {
+    if (metricsText !== undefined || payload.length === 0) return { ...NULL_LLAMA_SLOTS };
+    let busy = 0;
+    for (const slot of payload) {
+      if (!slot || typeof slot !== "object") continue;
+      if ((slot as { is_processing?: unknown }).is_processing === true) busy += 1;
+    }
+    const total = payload.length;
+    return {
+      llamaSlotsTotal: total,
+      llamaSlotsBusy: busy,
+      llamaSlotFree: busy < total,
+    };
   }
-  let busy = 0;
-  for (const slot of payload) {
-    if (!slot || typeof slot !== "object") continue;
-    if ((slot as { is_processing?: unknown }).is_processing === true) busy += 1;
+
+  const health = parseTensorFoldHealth(payload);
+  if (health?.kind !== "ok") return { ...NULL_LLAMA_SLOTS };
+  const metrics = parseTensorFoldMetrics(metricsText ?? null);
+  if (metricsText !== undefined && metricsText !== null && metrics === null) {
+    return { ...NULL_LLAMA_SLOTS };
   }
-  const total = payload.length;
+
+  let busy: number | null = null;
+  if (metrics?.engineParked) {
+    busy = 0;
+  } else if (metrics && metrics.requestsRunning !== null && metrics.requestsWaiting !== null) {
+    busy = metrics.requestsRunning + metrics.requestsWaiting;
+  } else if (health.busy !== null) {
+    busy = health.busy;
+  }
+  if (busy === null) return { ...NULL_LLAMA_SLOTS };
+
+  const total = health.maxBatchSize ?? metrics?.lanes ?? parallel;
+  if (!Number.isSafeInteger(total) || total <= 0) return { ...NULL_LLAMA_SLOTS };
+
   return {
     llamaSlotsTotal: total,
     llamaSlotsBusy: busy,
     llamaSlotFree: busy < total,
   };
+}
+
+interface LlamaProbeTargets {
+  primaryUrl: string;
+  companionKind?: "metrics" | "health";
+  companionUrl?: string;
+}
+
+function resolveLlamaProbeTargets(rawUrl: string): LlamaProbeTargets | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+
+  if (parsed.pathname === "" || parsed.pathname === "/") {
+    const health = new URL(parsed.toString());
+    health.pathname = "/health";
+    const metrics = new URL(parsed.toString());
+    metrics.pathname = "/metrics";
+    return {
+      primaryUrl: health.toString(),
+      companionKind: "metrics",
+      companionUrl: metrics.toString(),
+    };
+  }
+  if (parsed.pathname.endsWith("/health")) {
+    const metrics = new URL(parsed.toString());
+    metrics.pathname = `${parsed.pathname.slice(0, -"/health".length)}/metrics`;
+    return {
+      primaryUrl: parsed.toString(),
+      companionKind: "metrics",
+      companionUrl: metrics.toString(),
+    };
+  }
+  if (parsed.pathname.endsWith("/metrics")) {
+    const health = new URL(parsed.toString());
+    health.pathname = `${parsed.pathname.slice(0, -"/metrics".length)}/health`;
+    return {
+      primaryUrl: parsed.toString(),
+      companionKind: "health",
+      companionUrl: health.toString(),
+    };
+  }
+  return { primaryUrl: parsed.toString() };
+}
+
+async function fetchBoundedProbeText(url: string, allowMissing = false): Promise<string | null | undefined> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LLAMA_PROBE_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      redirect: "error",
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return allowMissing && response.status === 404 ? undefined : null;
+    }
+    if (!response.body) return "";
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_LLAMA_PROBE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function probeLlamaSlots(): Promise<{
@@ -783,16 +1050,14 @@ async function probeLlamaSlots(): Promise<{
   llamaSlotsBusy: number | null;
   llamaSlotFree: boolean | null;
 }> {
-  const parallel = llamaParallelCeiling();
+  const parallelOverride = envNumber("LLM_ROUTER_LLAMA_PARALLEL");
+  const hasExplicitParallel =
+    parallelOverride !== undefined && parallelOverride !== null && parallelOverride > 0;
+  const parallel = hasExplicitParallel ? parallelOverride : 2;
   const override = process.env["LLM_ROUTER_LLAMA_SLOTS_BUSY"];
   if (override !== undefined) {
     if (override === "unknown") {
-      return {
-        llamaParallel: parallel,
-        llamaSlotsTotal: null,
-        llamaSlotsBusy: null,
-        llamaSlotFree: null,
-      };
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
     }
     if (/^\d+$/.test(override)) {
       const busy = Number(override);
@@ -806,32 +1071,49 @@ async function probeLlamaSlots(): Promise<{
   }
   const url = llamaSlotsUrl();
   if (!url) {
-    return {
-      llamaParallel: parallel,
-      llamaSlotsTotal: null,
-      llamaSlotsBusy: null,
-      llamaSlotFree: null,
-    };
+    return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
   }
-  const body = await runText("curl", ["-sf", "--connect-timeout", "1", "--max-time", "2", url], 2500);
-  if (!body) {
-    return {
-      llamaParallel: parallel,
-      llamaSlotsTotal: null,
-      llamaSlotsBusy: null,
-      llamaSlotFree: null,
-    };
+  const targets = resolveLlamaProbeTargets(url);
+  if (!targets) {
+    return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
   }
-  try {
-    return { llamaParallel: parallel, ...foldLlamaSlots(parallel, JSON.parse(body)) };
-  } catch {
-    return {
-      llamaParallel: parallel,
-      llamaSlotsTotal: null,
-      llamaSlotsBusy: null,
-      llamaSlotFree: null,
-    };
+  const [primaryBody, companionBody] = await Promise.all([
+    fetchBoundedProbeText(targets.primaryUrl, targets.companionKind === "health"),
+    targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl, targets.companionKind === "metrics") : Promise.resolve(undefined),
+  ]);
+  if (primaryBody === null || companionBody === null) {
+    return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
   }
+
+  let folded: FoldedLlamaSlots;
+  if (targets.companionKind === "health") {
+    if (companionBody === undefined) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    let healthPayload: unknown;
+    try {
+      healthPayload = JSON.parse(companionBody);
+    } catch {
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    }
+    if (Array.isArray(healthPayload)) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    folded = foldLlamaSlots(parallel, healthPayload, primaryBody);
+  } else {
+    if (!primaryBody) return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    let parsedPrimary: unknown;
+    try {
+      parsedPrimary = JSON.parse(primaryBody);
+    } catch {
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    }
+    if (targets.companionUrl && Array.isArray(parsedPrimary)) {
+      return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
+    }
+    folded = foldLlamaSlots(parallel, parsedPrimary, companionBody);
+  }
+
+  return {
+    llamaParallel: hasExplicitParallel ? parallel : (folded.llamaSlotsTotal ?? parallel),
+    ...folded,
+  };
 }
 
 const PS_FIELDS = ["-A", "-o", "pid=,ppid=,rss=,stat=,time=,comm="];

@@ -66,7 +66,7 @@ effort, an optional `effortCap`, a candidate chain, and optional per-difficulty
 `tiers`. A policy without `seats` routes by kind only. A candidate with
 `provider: "local"` (harness `opencode`, `cline`, or `local`) is the
 unmetered local gateway: it needs no quota telemetry and is held back by a
-cooldown or a full llama.cpp slot pool. It must name a model that is plainly
+cooldown or a full local inference slot pool. It must name a model that is plainly
 local: no prefix, a local-gateway prefix (`local/`, `litellm/`, `vllm/`,
 `ollama/`, `lmstudio/`), or a non-reserved prefix (such as `deepseek/`)
 explicitly backed by a loopback/Tailscale `localEndpoint`, OpenCode JSONC
@@ -236,7 +236,7 @@ otherwise have been refused, appends a credential-free audit record under
 `~/.local/state/llm-router-axi/override-audit.jsonl`. `route chain` walks the policy `modelFallback` /
 `fallbackLanes` step-down, so `fm-model-fallback.sh` can read it. `capacity`
 reports the machine gauges (memory free percent, memory pressure, swap, agent
-count, load, running test suites, llama.cpp parallel slots busy/total) against the
+count, load, running test suites, local TensorFold / llama.cpp parallel slots busy/total) against the
 policy thresholds. Only active workers count toward `agentCeiling`.
 Use `capacity check --json` to see `totalAgents`, `idleAgents`, `idleByAdapter`,
 `excludedHelpers`, each root's `state` and `stateReason`, plus host
@@ -249,9 +249,11 @@ running suite count (one per run, not per child process) reaches
 `maxConcurrentSuites` (default 1; the legacy `oneSuiteAtATime` true means 1,
 false means no cap, and `maxConcurrentSuites` wins when both are set; the schema bounds are `agentCeiling` 1-256, `maxConcurrentSuites` 1-32, `maxLoadPerCore` 0-128, `maxLoadPerCoreSuite` 0-128, `llamaParallel` 1-64);
 `capacity --for local-llm`
-is the gate a local-Qwen agent launch on adi1 calls, and it refuses when every
-configured `llamaParallel` slot is busy (probed from
-`LLM_ROUTER_LLAMA_SLOTS_URL`, default the adi1 llama.cpp `/slots` endpoint).
+is the gate a local-LLM agent launch on adi1 calls, and it refuses when every
+parallel slot is busy (probed from `LLM_ROUTER_LLAMA_SLOTS_URL`, default the
+adi1 TensorFold `http://100.85.233.75:8888/health` + `/metrics` endpoints,
+counting active plus queued requests; legacy llama.cpp `/slots` arrays remain
+supported).
 
 Rejection reasons in `explain` and `select` reuse the frozen firstmate selector
 strings, so the router and `fm-dispatch-select.mjs` stay at parity.

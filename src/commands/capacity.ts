@@ -20,7 +20,7 @@ const CAPACITY_FLAGS: FlagSpec[] = [
     name: "--for",
     value: "spawn|suite|local-llm",
     description:
-      "Admission purpose: spawn (default) never refuses on running suites; suite refuses when maxConcurrentSuites suites are already running; local-llm refuses when every llama.cpp parallel slot is busy",
+      "Admission purpose: spawn (default) never refuses on running suites; suite refuses when maxConcurrentSuites suites are already running; local-llm refuses when every local TensorFold / llama.cpp parallel slot is busy",
   },
 ];
 
@@ -35,14 +35,14 @@ description:
                      count reaches maxConcurrentSuites (legacy oneSuiteAtATime
                      true is a limit of 1, false is no limit). This is what
                      fm-test-run.sh calls before starting a suite.
-    local-llm        gate a local-Qwen agent launch on adi1; refuses when every
-                     llama.cpp --parallel slot (LLM_ROUTER_LLAMA_SLOTS_URL,
-                     default the adi1 /slots endpoint) is busy.
+    local-llm        gate a local-LLM agent launch on adi1; refuses when every
+                     TensorFold / llama.cpp parallel slot (LLM_ROUTER_LLAMA_SLOTS_URL,
+                     default http://100.85.233.75:8888/health + /metrics) is busy.
   check exits 1 when the selected purpose has no headroom; a bare spawn report
   exits 0.
 gauges: free memory percent, memory pressure level, swap in use, active worker
         count, load per core, running test suites against
-        maxConcurrentSuites, llama.cpp parallel slots busy/total. The report lists
+        maxConcurrentSuites, local TensorFold / llama.cpp parallel slots busy/total. The report lists
         active and idle roots with state and stateReason, plus excluded helpers.
 inputs:
   check                         verify only; exit 1 when the selected purpose
@@ -50,7 +50,7 @@ inputs:
   --for <spawn|suite|local-llm>  admission purpose; spawn (default) ignores
                                 running suites and llama slots for refusal;
                                 suite enforces maxConcurrentSuites; local-llm
-                                refuses when every llama.cpp parallel slot
+                                refuses when every local parallel slot
                                 is busy
   --json                        emit {ok, measured, reasons, signals[], roots[], hardware, calibration}
                                 as JSON
@@ -224,7 +224,7 @@ function signalRows(
         gauges.llamaSlotsBusy === null || gauges.llamaSlotsTotal === null
           ? "unknown"
           : `${gauges.llamaSlotsBusy}/${gauges.llamaSlotsTotal} busy`,
-      wanted: `under ${settings.llamaParallel ?? gauges.llamaParallel ?? 2} (local-llm)`,
+      wanted: `under ${gauges.llamaSlotsTotal ?? settings.llamaParallel ?? gauges.llamaParallel ?? 2} (local-llm)`,
       verdict: purpose === "local-llm" ? status("llama slots are full") : "context",
     },
   ];
