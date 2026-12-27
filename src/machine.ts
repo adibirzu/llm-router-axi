@@ -1078,7 +1078,7 @@ async function probeLlamaSlots(): Promise<{
     return { llamaParallel: parallel, ...NULL_LLAMA_SLOTS };
   }
   const [primaryBody, companionBody] = await Promise.all([
-    fetchBoundedProbeText(targets.primaryUrl),
+    fetchBoundedProbeText(targets.primaryUrl, targets.companionKind === "health"),
     targets.companionUrl ? fetchBoundedProbeText(targets.companionUrl, targets.companionKind === "metrics") : Promise.resolve(undefined),
   ]);
   if (primaryBody === null || companionBody === null) {

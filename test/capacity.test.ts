@@ -929,6 +929,12 @@ describe("llama slots gauge", () => {
 
         for (const endpoint of ["/health", "/metrics", ""]) {
           process.env.LLM_ROUTER_LLAMA_SLOTS_URL = `${base}${endpoint}`;
+          expect(await measureLlamaSlots(null)).toEqual({
+            llamaParallel: 4,
+            llamaSlotsTotal: 4,
+            llamaSlotsBusy: 4,
+            llamaSlotFree: false,
+          });
           routes["/metrics"] = { body: "tensorfold:requests_running 1\ntensorfold:requests_waiting 3\ntensorfold:lanes 4\n" };
           expect(await measureLlamaSlots(null)).toEqual({
             llamaParallel: 4,

@@ -335,8 +335,9 @@ zero.
   `LLM_ROUTER_LLAMA_PARALLEL` (default 2). `llamaSlotsBusy` is `0` when valid
   metrics report `tensorfold:engine_parked 1`, taking precedence over concurrent
   occupancy readings. Otherwise it is
-  `tensorfold:requests_running + tensorfold:requests_waiting`. Only a sibling
-  `/metrics` 404 permits health-only fallback to
+  `tensorfold:requests_running + tensorfold:requests_waiting`. Only a
+  `/metrics` 404 permits health-only fallback, whether configured via `/health`,
+  a bare origin, or `/metrics`, to
   `max(live.connections, live.waiting)`; connections already includes waiting,
   so these values must not be summed. Legacy health wrappers with
   `ok: true`, `backend: "tensorfold"`, and `requests_running` remain supported;
