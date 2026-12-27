@@ -324,14 +324,27 @@ zero.
 - A cooldown still parks it: `record --provider local --outcome rate_limit`.
 - It is skipped when the local inference slot pool is full. By default the
   router probes TensorFold on `http://100.85.233.75:8888/health` alongside its
-  sibling `/metrics` endpoint (`LLM_ROUTER_LLAMA_SLOTS_URL` overrides the target
-  URL; `"off"` or `"0"` disables probing; legacy llama.cpp `/slots` JSON arrays
-  and TensorFold wrapper `/health` payloads remain supported). On TensorFold,
-  `llamaSlotsTotal` comes from `max_batch_size` (or `tensorfold:lanes`),
-  `llamaSlotsBusy` counts active plus queued requests
-  (`tensorfold:requests_running + tensorfold:requests_waiting` when `/metrics`
-  is readable, falling back to `max(live.connections, live.waiting)` from
-  `/health`, or `0` when `tensorfold:engine_parked` is `1`), and
+  sibling `/metrics` endpoint. `LLM_ROUTER_LLAMA_SLOTS_URL` overrides the target:
+  a bare origin probes `/health` and `/metrics`; either endpoint URL probes its
+  sibling in parallel; `"off"` or `"0"` disables probing. Legacy llama.cpp
+  `/slots` JSON arrays use a single request without a sibling probe. The probes
+  use in-process fetch with redirects rejected, a 2-second timeout and a
+  256 KiB response limit per request.
+  On TensorFold, recognized healthy JSON is required even with readable metrics.
+  `llamaSlotsTotal` uses `max_batch_size`, then `tensorfold:lanes`, then
+  `LLM_ROUTER_LLAMA_PARALLEL` (default 2). `llamaSlotsBusy` is `0` when valid
+  metrics report `tensorfold:engine_parked 1`, taking precedence over concurrent
+  occupancy readings. Otherwise it is
+  `tensorfold:requests_running + tensorfold:requests_waiting`. Only a sibling
+  `/metrics` 404 permits health-only fallback to
+  `max(live.connections, live.waiting)`; connections already includes waiting,
+  so these values must not be summed. Legacy health wrappers with
+  `ok: true`, `backend: "tensorfold"`, and `requests_running` remain supported;
+  their busy count adds optional `requests_waiting` (default 0).
+  Unreachable endpoints, other non-2xx responses (including `/health` 404),
+  redirects, oversized responses, unrecognized or unhealthy health JSON, and
+  truncated or corrupt metrics return null slot gauges rather than falling
+  back to health occupancy. For readable gauges,
   `llamaSlotFree` is `llamaSlotsBusy < llamaSlotsTotal`. The pool is full when
   `llamaSlotFree` is `false`, or, when `llamaSlotFree` is unreadable, when
   `llamaSlotsBusy` has reached the pool size. The size is `llamaSlotsTotal`

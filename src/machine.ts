@@ -50,7 +50,7 @@ export interface MachineGauges extends WorkerGauges {
   suiteSlotFree: boolean | null;
   /** Running test-suite roots (one per run, not per child process). */
   suiteCount?: number | null;
-  /** Configured local inference parallel-slot ceiling (TensorFold max_batch_size / llama.cpp --parallel). */
+  /** Explicit probe ceiling, else the measured slot total, else the default ceiling. */
   llamaParallel: number | null;
   llamaSlotsTotal: number | null;
   llamaSlotsBusy: number | null;

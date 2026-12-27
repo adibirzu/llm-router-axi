@@ -66,7 +66,7 @@ effort, an optional `effortCap`, a candidate chain, and optional per-difficulty
 `tiers`. A policy without `seats` routes by kind only. A candidate with
 `provider: "local"` (harness `opencode`, `cline`, or `local`) is the
 unmetered local gateway: it needs no quota telemetry and is held back by a
-cooldown or a full llama.cpp slot pool. It must name a model that is plainly
+cooldown or a full local inference slot pool. It must name a model that is plainly
 local: no prefix, a local-gateway prefix (`local/`, `litellm/`, `vllm/`,
 `ollama/`, `lmstudio/`), or a non-reserved prefix (such as `deepseek/`)
 explicitly backed by a loopback/Tailscale `localEndpoint`, OpenCode JSONC

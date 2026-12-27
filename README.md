@@ -92,7 +92,7 @@ llm-router-axi explain --seat critic --exclude-family claude
   `NO_ELIGIBLE_CANDIDATE`.
 - **Unmetered local.** A candidate with `provider: "local"` (harness
   `opencode`, `cline`, or `local`) needs no quota telemetry and has no quota
-  window to expire. It is skipped only by a cooldown or a full llama.cpp slot
+  window to expire. It is skipped only by a cooldown or a full local inference slot
   pool. It must name its model, with no prefix, a built-in local-gateway prefix
   (`local/`, `litellm/`, `vllm/`, `ollama/`, `lmstudio/`), or a non-reserved
   single-segment prefix (such as `deepseek/`) backed by a credential-free
@@ -314,9 +314,9 @@ llm-router-axi shadow report
   this is a best-effort admission check that measures running suites without
   reserving a slot, so simultaneous starts can temporarily exceed the cap by
   the number of simultaneous starters;
-  `--for local-llm` is the gate a local-Qwen
-  agent launch calls, and refuses when every configured `capacity.llamaParallel`
-  slot is busy. `check`, `--for suite`, and `--for local-llm` exit `1` when the
+  `--for local-llm` is the gate a local-LLM
+  agent launch calls, and refuses when the live local slot pool is full.
+  `check`, `--for suite`, and `--for local-llm` exit `1` when the
   selected purpose would refuse.
 
   Capacity is hardware-aware: `policy init` calibrates thresholds to the
@@ -334,12 +334,9 @@ llm-router-axi shadow report
   `maxConcurrentSuites` 1-32, `maxLoadPerCore` 0-128,
   `maxLoadPerCoreSuite` 0-128, and `llamaParallel` 1-64.
   The shipped default policy keeps conservative values; raise them only in a
-  user policy on a host that has the headroom. For `--for local-llm`, the slot
-  total and active+queued demand come from the live TensorFold `/health` +
-  `/metrics` probe on `http://100.85.233.75:8888/health` (or a configured
-  `LLM_ROUTER_LLAMA_SLOTS_URL`, including legacy llama.cpp `/slots`), and
-  `llamaParallel` is used only as the fallback total when the probe does not
-  report one.
+  user policy on a host that has the headroom. See
+  [local slot admission](docs/design.md#26-the-local-provider) for probe configuration,
+  demand counting, and fallback totals.
 
 **Chain rank beats raw headroom.** The lane's declared candidate order is the
 primary rank (1-based). The lowest-ranked *eligible* candidate wins, so an
