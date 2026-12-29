@@ -2494,9 +2494,114 @@ describe("launch CLI", () => {
     },
   );
 
-  it.runIf(canApplySeatbelt())(
-    "admits Darwin empty PATH and non-empty -P segments as cwd in original search order",
-    async () => {
+  describe.skipIf(!canApplySeatbelt())("Darwin empty PATH and non-empty -P segments", () => {
+    // These scripts and expected outcomes preserve the PR #33 Darwin search-order regressions.
+    function pathFixtures() {
+      const root = realpathSync(dir);
+      const cwd = join(root, "cwd");
+      const emptyCwd = join(root, "empty-cwd");
+      const alt = join(cwd, "alt-bin");
+      for (const directory of [cwd, emptyCwd, alt, join(cwd, "bad-bin"), join(cwd, "bad-bin-2")]) {
+        mkdirSync(directory, { recursive: true });
+      }
+
+      const write = (name: string, lines: string) => {
+        const path = join(cwd, name);
+        writeFileSync(path, `${lines}\n`, { mode: 0o700 });
+        chmodSync(path, 0o700);
+        return path;
+      };
+      write("fixture-interpreter", "#!/bin/sh\nexit 0");
+      write("order-interpreter", "#!/bin/sh\necho FROM_CWD");
+      write("alt-bin/order-interpreter", "#!/bin/sh\necho FROM_ALT");
+      write("order-broken-cwd", "#!/nonexistent/missing-interpreter");
+      write("bad-bin/order-broken-cwd", "#!/nonexistent/missing-interpreter");
+      write("bad-bin-2/order-broken-cwd", "#!/nonexistent/missing-interpreter-2");
+      write("alt-bin/order-broken-cwd", "#!/bin/sh\necho FROM_ALT");
+      write("nested-env-broken", "#!/usr/bin/env nonexistent-missing-interp");
+      write("alt-bin/nested-env-broken", "#!/bin/sh\necho FROM_ALT");
+
+      const scripts = {
+        emptyPath: write("env-path-empty.sh", "#!/usr/bin/env -S PATH= fixture-interpreter"),
+        leadingPath: write("env-path-leading-empty.sh", "#!/usr/bin/env -S PATH=:/usr/bin:/bin fixture-interpreter"),
+        leadingAlt: write("env-altpath-leading-empty.sh", "#!/usr/bin/env -S -P :/usr/bin:/bin fixture-interpreter"),
+        dotPath: write("env-path-dot.sh", "#!/usr/bin/env -S PATH=.:/usr/bin:/bin fixture-interpreter"),
+        trailingPath: write("env-path-trailing-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin: fixture-interpreter"),
+        middlePath: write("env-path-middle-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin::/bin fixture-interpreter"),
+        trailingAlt: write("env-altpath-trailing-empty.sh", "#!/usr/bin/env -S -P /usr/bin: fixture-interpreter"),
+        middleAlt: write("env-altpath-middle-empty.sh", "#!/usr/bin/env -S -P /usr/bin::/bin fixture-interpreter"),
+        cwdFirst: write("env-order-path-leading.sh", `#!/usr/bin/env -S PATH=:${alt} order-interpreter`),
+        altFirst: write("env-order-path-trailing.sh", `#!/usr/bin/env -S PATH=${alt}: order-interpreter`),
+        altStops: write("env-order-alt-leading-broken.sh", `#!/usr/bin/env -S -P :${alt} order-broken-cwd`),
+        altBeforeBroken: write("env-order-alt-trailing-broken.sh", `#!/usr/bin/env -S -P ${alt}: order-broken-cwd`),
+        cwdFallback: write("env-order-path-leading-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin order-broken-cwd"),
+        badDirFallback: write("env-order-path-bad-alt-broken.sh", "#!/usr/bin/env -S PATH=bad-bin:alt-bin order-broken-cwd"),
+        pathBeforeBroken: write("env-order-path-trailing-broken.sh", "#!/usr/bin/env -S PATH=alt-bin: order-broken-cwd"),
+        allBroken: write("env-order-path-all-broken.sh", "#!/usr/bin/env -S PATH=:bad-bin-2 order-broken-cwd"),
+        nestedEnv: write("env-order-path-nested-env-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin nested-env-broken"),
+      };
+      return { cwd, emptyCwd, scripts };
+    }
+
+    const launched = { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 };
+    const fromCwd = { ...launched, stdout: "FROM_CWD\n" };
+    const fromAlt = { ...launched, stdout: "FROM_ALT\n" };
+    const refused = { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 };
+
+    async function expectLaunch(
+      bin: string,
+      opencodeBin: string,
+      cwd: string,
+      pathEnv: string,
+      expected: typeof launched,
+    ) {
+      const seatbeltProfile = buildSeatbeltProfile({ proxyPort: 49152, tmpDir: cwd, cwd, opencodeBin });
+      const spawnedPids: number[] = [];
+      const result = await defaultLaunchRunner(
+        { bin, args: [], cwd, env: { PATH: pathEnv }, seatbeltProfile },
+        (pid) => { spawnedPids.push(pid); },
+      );
+      expect({ ...result, spawnedCount: spawnedPids.length }).toEqual(expected);
+    }
+
+    // Give each real Seatbelt launch its own deadline without running shared CLI state concurrently.
+    it.each([
+      ["PATH= resolves in cwd", "emptyPath", launched],
+      ["leading empty PATH segment resolves in cwd", "leadingPath", launched],
+      ["leading empty -P segment resolves in cwd", "leadingAlt", launched],
+      ["PATH=. resolves in cwd", "dotPath", launched],
+      ["trailing empty PATH segment resolves in cwd", "trailingPath", launched],
+      ["middle empty PATH segment resolves in cwd", "middlePath", launched],
+      ["trailing empty -P segment resolves in cwd", "trailingAlt", launched],
+      ["middle empty -P segment resolves in cwd", "middleAlt", launched],
+      ["PATH=:alt prefers cwd", "cwdFirst", fromCwd],
+      ["PATH=alt: prefers alt", "altFirst", fromAlt],
+      ["-P :alt stops on the broken cwd hit", "altStops", refused],
+      ["-P alt: resolves alt before the broken cwd hit", "altBeforeBroken", fromAlt],
+      ["PATH=:alt-bin falls back past the broken cwd hit", "cwdFallback", fromAlt],
+      ["PATH=bad-bin:alt-bin falls back past the broken directory hit", "badDirFallback", fromAlt],
+      ["PATH=alt-bin: resolves alt before the broken cwd hit", "pathBeforeBroken", fromAlt],
+      ["PATH=:bad-bin-2 refuses when every candidate has a missing interpreter", "allBroken", refused],
+      ["PATH=:alt-bin stops on a broken nested env shebang", "nestedEnv", refused],
+    ] as const)("env shebang: %s", async (_label, script, expected) => {
+      const { cwd, scripts } = pathFixtures();
+      const bin = scripts[script];
+      await expectLaunch(bin, bin, cwd, "/usr/bin:/bin", expected);
+    });
+
+    it.each([
+      ["PATH=:alt-bin falls back past the broken cwd hit", "order-broken-cwd", "alt-bin/order-broken-cwd", ":alt-bin", false, fromAlt],
+      ["PATH=bad-bin:alt-bin falls back past the broken directory hit", "order-broken-cwd", "alt-bin/order-broken-cwd", "bad-bin:alt-bin", false, fromAlt],
+      ["PATH=:bad-bin-2 refuses when every candidate has a missing interpreter", "order-broken-cwd", "order-broken-cwd", ":bad-bin-2", false, refused],
+      ["PATH=:alt-bin stops on a broken nested env shebang", "nested-env-broken", "nested-env-broken", ":alt-bin", false, refused],
+      ["empty PATH resolves the interpreter in cwd", "fixture-interpreter", "fixture-interpreter", "", false, launched],
+      ["empty PATH refuses in a different cwd", "fixture-interpreter", "fixture-interpreter", "", true, refused],
+    ] as const)("bare bin: %s", async (_label, bin, profileBin, pathEnv, useEmptyCwd, expected) => {
+      const { cwd, emptyCwd } = pathFixtures();
+      await expectLaunch(bin, join(cwd, profileBin), useEmptyCwd ? emptyCwd : cwd, pathEnv, expected);
+    });
+
+    it("keeps admitted CLI reservations, cancels refused reservations, and releases slots", async () => {
       const decNow = String(Math.floor(Date.parse("2026-12-15T10:00:00Z") / 1000));
       const policy = JSON.parse(readFileSync(policyPath(), "utf8")) as Policy;
       policy.dailyQuotaCeiling = {
@@ -2529,80 +2634,12 @@ describe("launch CLI", () => {
         ],
       }));
 
-      const allowedCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-cwd-")));
-      const emptyCwd = realpathSync(mkdtempSync(join(tmpdir(), "llm-router-empty-path-other-")));
-      const otherBinDir = join(allowedCwd, "alt-bin");
-      const badBinDir = join(allowedCwd, "bad-bin");
-      const badBinDir2 = join(allowedCwd, "bad-bin-2");
-      mkdirSync(otherBinDir, { recursive: true });
-      mkdirSync(badBinDir, { recursive: true });
-      mkdirSync(badBinDir2, { recursive: true });
+      const { cwd: allowedCwd, scripts } = pathFixtures();
       const slotsPath = join(allowedCwd, "slots.json");
-
-      const cwdOnlyInterpreter = join(allowedCwd, "fixture-interpreter");
-      writeFileSync(cwdOnlyInterpreter, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-      chmodSync(cwdOnlyInterpreter, 0o700);
-
-      const cwdOrderInterpreter = join(allowedCwd, "order-interpreter");
-      writeFileSync(cwdOrderInterpreter, "#!/bin/sh\necho FROM_CWD\n", { mode: 0o700 });
-      chmodSync(cwdOrderInterpreter, 0o700);
-
-      const altOrderInterpreter = join(otherBinDir, "order-interpreter");
-      writeFileSync(altOrderInterpreter, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
-      chmodSync(altOrderInterpreter, 0o700);
-
-      const cwdBrokenInterpreter = join(allowedCwd, "order-broken-cwd");
-      writeFileSync(cwdBrokenInterpreter, "#!/nonexistent/missing-interpreter\n", { mode: 0o700 });
-      chmodSync(cwdBrokenInterpreter, 0o700);
-
-      const badBrokenInterpreter = join(badBinDir, "order-broken-cwd");
-      writeFileSync(badBrokenInterpreter, "#!/nonexistent/missing-interpreter\n", { mode: 0o700 });
-      chmodSync(badBrokenInterpreter, 0o700);
-
-      const bad2BrokenInterpreter = join(badBinDir2, "order-broken-cwd");
-      writeFileSync(bad2BrokenInterpreter, "#!/nonexistent/missing-interpreter-2\n", { mode: 0o700 });
-      chmodSync(bad2BrokenInterpreter, 0o700);
-
-      const altValidInterpreter = join(otherBinDir, "order-broken-cwd");
-      writeFileSync(altValidInterpreter, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
-      chmodSync(altValidInterpreter, 0o700);
-
-      const cwdNestedEnvBroken = join(allowedCwd, "nested-env-broken");
-      writeFileSync(cwdNestedEnvBroken, "#!/usr/bin/env nonexistent-missing-interp\n", { mode: 0o700 });
-      chmodSync(cwdNestedEnvBroken, 0o700);
-
-      const altNestedEnvValid = join(otherBinDir, "nested-env-broken");
-      writeFileSync(altNestedEnvValid, "#!/bin/sh\necho FROM_ALT\n", { mode: 0o700 });
-      chmodSync(altNestedEnvValid, 0o700);
-
-      const makeScript = (name: string, shebang: string): string => {
-        const scriptPath = join(allowedCwd, name);
-        writeFileSync(scriptPath, `${shebang}\n`, { mode: 0o700 });
-        chmodSync(scriptPath, 0o700);
-        return scriptPath;
-      };
-
-      const emptyPathScript = makeScript("env-path-empty.sh", "#!/usr/bin/env -S PATH= fixture-interpreter");
-      const leadingEmptyPathScript = makeScript("env-path-leading-empty.sh", "#!/usr/bin/env -S PATH=:/usr/bin:/bin fixture-interpreter");
-      const leadingEmptyAltPathScript = makeScript("env-altpath-leading-empty.sh", "#!/usr/bin/env -S -P :/usr/bin:/bin fixture-interpreter");
-      const dotPathScript = makeScript("env-path-dot.sh", "#!/usr/bin/env -S PATH=.:/usr/bin:/bin fixture-interpreter");
-      const trailingEmptyPathScript = makeScript("env-path-trailing-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin: fixture-interpreter");
-      const middleEmptyPathScript = makeScript("env-path-middle-empty.sh", "#!/usr/bin/env -S PATH=/usr/bin::/bin fixture-interpreter");
-      const trailingEmptyAltPathScript = makeScript("env-altpath-trailing-empty.sh", "#!/usr/bin/env -S -P /usr/bin: fixture-interpreter");
-      const middleEmptyAltPathScript = makeScript("env-altpath-middle-empty.sh", "#!/usr/bin/env -S -P /usr/bin::/bin fixture-interpreter");
-      const orderLeadingPathScript = makeScript("env-order-path-leading.sh", `#!/usr/bin/env -S PATH=:${otherBinDir} order-interpreter`);
-      const orderTrailingPathScript = makeScript("env-order-path-trailing.sh", `#!/usr/bin/env -S PATH=${otherBinDir}: order-interpreter`);
-      const orderLeadingAltBrokenScript = makeScript("env-order-alt-leading-broken.sh", `#!/usr/bin/env -S -P :${otherBinDir} order-broken-cwd`);
-      const orderTrailingAltBrokenScript = makeScript("env-order-alt-trailing-broken.sh", `#!/usr/bin/env -S -P ${otherBinDir}: order-broken-cwd`);
-      const orderLeadingPathBrokenScript = makeScript("env-order-path-leading-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin order-broken-cwd");
-      const orderBadAltPathBrokenScript = makeScript("env-order-path-bad-alt-broken.sh", "#!/usr/bin/env -S PATH=bad-bin:alt-bin order-broken-cwd");
-      const orderTrailingPathBrokenScript = makeScript("env-order-path-trailing-broken.sh", "#!/usr/bin/env -S PATH=alt-bin: order-broken-cwd");
-      const orderAllBrokenPathScript = makeScript("env-order-path-all-broken.sh", "#!/usr/bin/env -S PATH=:bad-bin-2 order-broken-cwd");
-      const orderNestedEnvBrokenScript = makeScript("env-order-path-nested-env-broken.sh", "#!/usr/bin/env -S PATH=:alt-bin nested-env-broken");
-
       const origFetch = globalThis.fetch;
       const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
       const savedPathEnv = process.env.PATH;
+      const savedOpencodeBin = process.env.LLM_ROUTER_OPENCODE_BIN;
 
       globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
         status: 200,
@@ -2610,247 +2647,13 @@ describe("launch CLI", () => {
       })) as typeof fetch;
 
       try {
-        const cases: Array<{
-          label: string;
-          bin: string;
-          opencodeBinForProfile: string;
-          cwd: string;
-          pathEnv: string;
-          expected: { spawned: boolean; exitCode: number; stdout: string; stderr: string; spawnedCount: number };
-        }> = [
-          {
-            label: "PATH= fixture-interpreter",
-            bin: emptyPathScript,
-            opencodeBinForProfile: emptyPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "PATH=:/usr/bin:/bin fixture-interpreter",
-            bin: leadingEmptyPathScript,
-            opencodeBinForProfile: leadingEmptyPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "-P :/usr/bin:/bin fixture-interpreter",
-            bin: leadingEmptyAltPathScript,
-            opencodeBinForProfile: leadingEmptyAltPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "PATH=.:/usr/bin:/bin fixture-interpreter",
-            bin: dotPathScript,
-            opencodeBinForProfile: dotPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "PATH=/usr/bin: fixture-interpreter",
-            bin: trailingEmptyPathScript,
-            opencodeBinForProfile: trailingEmptyPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "PATH=/usr/bin::/bin fixture-interpreter",
-            bin: middleEmptyPathScript,
-            opencodeBinForProfile: middleEmptyPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "-P /usr/bin: fixture-interpreter",
-            bin: trailingEmptyAltPathScript,
-            opencodeBinForProfile: trailingEmptyAltPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "-P /usr/bin::/bin fixture-interpreter",
-            bin: middleEmptyAltPathScript,
-            opencodeBinForProfile: middleEmptyAltPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=:<alt> prefers cwd",
-            bin: orderLeadingPathScript,
-            opencodeBinForProfile: orderLeadingPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_CWD\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=<alt>: prefers alt",
-            bin: orderTrailingPathScript,
-            opencodeBinForProfile: orderTrailingPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order -P :<alt> stops on broken cwd hit before alt",
-            bin: orderLeadingAltBrokenScript,
-            opencodeBinForProfile: orderLeadingAltBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-          {
-            label: "order -P <alt>: resolves valid alt before broken cwd",
-            bin: orderTrailingAltBrokenScript,
-            opencodeBinForProfile: orderTrailingAltBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=:alt-bin falls back past broken cwd to alt",
-            bin: orderLeadingPathBrokenScript,
-            opencodeBinForProfile: orderLeadingPathBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=bad-bin:alt-bin falls back past broken bad-bin to alt",
-            bin: orderBadAltPathBrokenScript,
-            opencodeBinForProfile: orderBadAltPathBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=alt-bin: resolves valid alt before broken cwd",
-            bin: orderTrailingPathBrokenScript,
-            opencodeBinForProfile: orderTrailingPathBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "order PATH=:bad-bin-2 refuses when all candidates have missing shebang interpreters",
-            bin: orderAllBrokenPathScript,
-            opencodeBinForProfile: orderAllBrokenPathScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-          {
-            label: "order PATH=:alt-bin stops on broken nested env shebang without falling back to alt",
-            bin: orderNestedEnvBrokenScript,
-            opencodeBinForProfile: orderNestedEnvBrokenScript,
-            cwd: allowedCwd,
-            pathEnv: "/usr/bin:/bin",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-          {
-            label: "bare bin with PATH=:alt-bin falls back past broken cwd to alt",
-            bin: "order-broken-cwd",
-            opencodeBinForProfile: altValidInterpreter,
-            cwd: allowedCwd,
-            pathEnv: ":alt-bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "bare bin with PATH=bad-bin:alt-bin falls back past broken bad-bin to alt",
-            bin: "order-broken-cwd",
-            opencodeBinForProfile: altValidInterpreter,
-            cwd: allowedCwd,
-            pathEnv: "bad-bin:alt-bin",
-            expected: { spawned: true, exitCode: 0, stdout: "FROM_ALT\n", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "bare bin with PATH=:bad-bin-2 refuses when all candidates have missing shebang interpreters",
-            bin: "order-broken-cwd",
-            opencodeBinForProfile: cwdBrokenInterpreter,
-            cwd: allowedCwd,
-            pathEnv: ":bad-bin-2",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-          {
-            label: "bare bin with PATH=:alt-bin stops on broken nested env shebang without falling back to alt",
-            bin: "nested-env-broken",
-            opencodeBinForProfile: cwdNestedEnvBroken,
-            cwd: allowedCwd,
-            pathEnv: ":alt-bin",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-          {
-            label: "explicit cwd bare bin with PATH=''",
-            bin: "fixture-interpreter",
-            opencodeBinForProfile: cwdOnlyInterpreter,
-            cwd: allowedCwd,
-            pathEnv: "",
-            expected: { spawned: true, exitCode: 0, stdout: "", stderr: "", spawnedCount: 1 },
-          },
-          {
-            label: "different cwd without fixture-interpreter refuses PATH=''",
-            bin: "fixture-interpreter",
-            opencodeBinForProfile: cwdOnlyInterpreter,
-            cwd: emptyCwd,
-            pathEnv: "",
-            expected: { spawned: false, exitCode: 1, stdout: "", stderr: "", spawnedCount: 0 },
-          },
-        ];
-
-        const observed: Array<{
-          label: string;
-          spawned: boolean;
-          exitCode: number;
-          stdout: string;
-          stderr: string;
-          spawnedCount: number;
-        }> = [];
-        for (const testCase of cases) {
-          const sbpl = buildSeatbeltProfile({
-            proxyPort: 49152,
-            tmpDir: testCase.cwd,
-            cwd: testCase.cwd,
-            opencodeBin: testCase.opencodeBinForProfile,
-          });
-          const spawnedPids: number[] = [];
-          const runnerRes = await defaultLaunchRunner(
-            {
-              bin: testCase.bin,
-              args: [],
-              cwd: testCase.cwd,
-              env: { PATH: testCase.pathEnv },
-              seatbeltProfile: sbpl,
-            },
-            (pid) => { spawnedPids.push(pid); },
-          );
-          observed.push({
-            label: testCase.label,
-            spawned: runnerRes.spawned,
-            exitCode: runnerRes.exitCode,
-            stdout: runnerRes.stdout,
-            stderr: runnerRes.stderr,
-            spawnedCount: spawnedPids.length,
-          });
-        }
-
-        expect(observed).toEqual(cases.map((c) => ({ label: c.label, ...c.expected })));
-
-        // CLI private launch positive regression: cwd-only interpreter resolved via empty PATH / -P segment
-        // launches cleanly, keeps its active reservation, and releases the gateway slot.
         process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = slotsPath;
         process.env.PATH = "/usr/bin:/bin";
         const cliScripts: Array<readonly [string, string]> = [
-          ["t-priv-empty-path", emptyPathScript],
-          ["t-priv-leading-empty-path", leadingEmptyPathScript],
-          ["t-priv-leading-empty-altpath", leadingEmptyAltPathScript],
-          ["t-priv-path-fallback", orderLeadingPathBrokenScript],
+          ["t-priv-empty-path", scripts.emptyPath],
+          ["t-priv-leading-empty-path", scripts.leadingPath],
+          ["t-priv-leading-empty-altpath", scripts.leadingAlt],
+          ["t-priv-path-fallback", scripts.cwdFallback],
         ];
         const expectedActiveTasks: string[] = [];
         for (const [taskId, script] of cliScripts) {
@@ -2873,13 +2676,11 @@ describe("launch CLI", () => {
           expect(activePrivateGatewaySlots("litellm_inkling", { stateFile: slotsPath, config: loadGatewayConfig() })).toBe(0);
         }
 
-        // CLI private launch refusal regressions: -P :alt stop-on-first, all-broken PATH,
-        // and broken nested env shebang all fail closed, cancel only their own reservation,
-        // and release gateway slots.
+        // Keep the admitted reservations in the ledger to detect a refusal that cancels another launch.
         const cliRefusedScripts: Array<readonly [string, string]> = [
-          ["t-priv-altpath-stop-broken", orderLeadingAltBrokenScript],
-          ["t-priv-path-all-broken", orderAllBrokenPathScript],
-          ["t-priv-path-nested-env-broken", orderNestedEnvBrokenScript],
+          ["t-priv-altpath-stop-broken", scripts.altStops],
+          ["t-priv-path-all-broken", scripts.allBroken],
+          ["t-priv-path-nested-env-broken", scripts.nestedEnv],
         ];
         for (const [taskId, script] of cliRefusedScripts) {
           process.env.LLM_ROUTER_OPENCODE_BIN = script;
@@ -2901,11 +2702,11 @@ describe("launch CLI", () => {
         else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
         if (savedPathEnv === undefined) delete process.env.PATH;
         else process.env.PATH = savedPathEnv;
-        rmSync(allowedCwd, { recursive: true, force: true });
-        rmSync(emptyCwd, { recursive: true, force: true });
+        if (savedOpencodeBin === undefined) delete process.env.LLM_ROUTER_OPENCODE_BIN;
+        else process.env.LLM_ROUTER_OPENCODE_BIN = savedOpencodeBin;
       }
-    },
-  );
+    });
+  });
 
   it.runIf(canApplySeatbelt())(
     "refuses entirely empty Darwin env -P '' while preserving explicit-path targets and reservation cleanup",
