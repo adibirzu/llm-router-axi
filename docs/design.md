@@ -447,6 +447,50 @@ An admitted metered OpenCode launch preserves the operator's
 `OPENCODE_CONFIG`. The isolated private-gateway launcher supplies its own
 configuration.
 
+##### OCI Grok lifetime budget
+
+`oci-grok serve` is the OpenAI-compatible implementation for the existing
+port 4000 route. It binds only to `127.0.0.1`. Chat calls require an exact
+`aetherops` or `pentforge` project header and its own local bearer key. Local
+processes that can read a project's key can act as that project; this is not
+an OS isolation boundary. The OCI profile belongs to the gateway process,
+not the client. The transport signs a single OCI on-demand Chat call without
+redirects or automatic retries. Only the pinned Grok 4.7 model, text messages
+and caller-side function tools are supported. A streaming client receives
+OpenAI-style completion events after OCI returns its final usage, not live
+partial tokens.
+
+The ledger is explicitly initialized and never created or reset by `serve`.
+A SQLite write transaction checks the total and commits a reservation before
+OCI is contacted. It counts both outstanding reservations and settled charges
+toward one $90 limit. A second transaction replaces the reservation with the
+charge computed from OCI's reported input, cached input and completion tokens.
+Unknown usage, lost replies and interrupted calls keep their reservations.
+If OCI reports a different model, an unpriced processing tier or token
+counts beyond the reserved bounds, the gateway freezes the budget instead of
+making another call. No prompts, replies, raw errors or credentials are logged.
+
+[Oracle's price list](https://www.oracle.com/sg/a/ocom/docs/corporate/pricing/oracle-paas-and-iaas-global-price-list.pdf)
+quotes these amounts in USD per million tokens:
+
+| Processing | Context | Input | Cached input | Output |
+| --- | --- | ---: | ---: | ---: |
+| Standard | Short | 2 | 0.50 | 6 |
+| Standard | Long | 4 | 1 | 12 |
+| Priority | Short | 4 | 1 | 12 |
+| Priority | Long | 8 | 2 | 24 |
+
+OCI does not document a Grok 4.7 short/long cutoff or a tokenizer bound for the
+fully framed request. For admission, charge the published 500,000-token input
+ceiling at the highest uncached rate and the enforced completion limit at the
+highest output rate. This can refuse even a small prompt when the remaining
+budget cannot cover that bound. The completion limit covers reasoning tokens
+as well as visible output. On settlement use the long-context rate with the
+reported tier, selecting Priority when processing tier is unclear and charging
+unconfirmed cached input as uncached. Keep the same ledger and use the OCI
+profile exclusively through this gateway for this budget; spend incurred
+outside this process cannot be counted by it.
+
 #### OpenCode Console custom providers
 
 An `opencode-custom` candidate declares an exact model and a `customProvider`
