@@ -37,8 +37,8 @@ import {
 import { configDir, readDefaultPolicy } from "../src/policy/index.js";
 import type { Policy } from "../src/policy/types.js";
 import { validatePolicy } from "../src/policy/index.js";
+import { SENTINEL_KEY } from "./fixtures/jev/sentinel.js";
 
-const SENTINEL_KEY = "SENTINEL-JEV-KEY-9f8e7d6c5b4a";
 const FIXTURE_TASK = "Fix the login retry bug in api/auth.py: exponential backoff overshoots after 3 attempts";
 const NOW = 1_786_000_000;
 

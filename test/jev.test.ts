@@ -24,8 +24,8 @@ import {
   type FetchImpl,
 } from "../src/jev/client.js";
 import { isClassifyResult, type ClassifyResult } from "../src/jev/schema.js";
+import { SENTINEL_KEY } from "./fixtures/jev/sentinel.js";
 
-const SENTINEL_KEY = "SENTINEL-JEV-KEY-9f8e7d6c5b4a";
 const FIXTURE_TASK = "Fix the login retry bug in api/auth.py: exponential backoff overshoots after 3 attempts";
 
 function fixture(name: string): any {

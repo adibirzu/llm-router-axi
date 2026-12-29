@@ -32,8 +32,8 @@ import {
   TRIAGE_DEFECT_VALUES,
   type TriageResult,
 } from "../src/jev/triage.js";
+import { SENTINEL_KEY } from "./fixtures/jev/sentinel.js";
 
-const SENTINEL_KEY = "SENTINEL-JEV-KEY-9f8e7d6c5b4a";
 const CANDIDATES = ["opencode:opencode-go/qwen3.8-flash", "claude:claude-opus"];
 const TRIAGE_EVIDENCE = "failed: request failed with status code 429";
 const PICK_TASK = "Fix the login retry bug in api/auth.py: exponential backoff overshoots after 3 attempts";
