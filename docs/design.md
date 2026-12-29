@@ -460,11 +460,13 @@ and caller-side function tools are supported. A streaming client receives
 OpenAI-style completion events after OCI returns its final usage, not live
 partial tokens.
 
-The ledger is explicitly initialized and never created or reset by `serve`.
-A SQLite write transaction checks the total and commits a reservation before
-OCI is contacted. It counts both outstanding reservations and settled charges
-toward one $90 limit. A second transaction replaces the reservation with the
-charge computed from OCI's reported input, cached input and completion tokens.
+The ledger and its continuity file are initialized together; `serve` never
+creates or resets either. A missing, damaged or stale single file is a refusal,
+not an empty budget. A SQLite rollback transaction checks the matching ledger
+revision and commits the reservation and next revision across both files
+before OCI is contacted. It counts both outstanding reservations and settled
+charges toward one $90 limit. A second transaction replaces the reservation
+with the charge from OCI's reported input, cached input and completion tokens.
 Unknown usage, lost replies and interrupted calls keep their reservations.
 If OCI reports a different model, an unpriced processing tier or token
 counts beyond the reserved bounds, the gateway freezes the budget instead of

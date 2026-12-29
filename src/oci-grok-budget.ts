@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,24 +11,44 @@ export interface OciGrokTokens {
   output: number;
 }
 
+function continuityPath(path: string): string {
+  return `${path}.continuity`;
+}
+
 export function initializeOciGrokBudget(path: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // The continuity file's exclusive create prevents a lost count from becoming a fresh budget.
+  closeSync(openSync(continuityPath(path), "wx", 0o600));
   closeSync(openSync(path, "wx", 0o600));
-  withBudget(path, (db) => db.exec(`
-    CREATE TABLE guard (id INTEGER PRIMARY KEY CHECK(id = 1), frozen INTEGER NOT NULL CHECK(frozen IN (0, 1))) STRICT;
-    INSERT INTO guard VALUES (1, 0);
-    CREATE TABLE calls (
-      id INTEGER PRIMARY KEY,
-      time TEXT NOT NULL,
-      project TEXT NOT NULL CHECK(project IN ('aetherops', 'pentforge')),
-      input_tokens INTEGER CHECK(input_tokens >= 0),
-      cached_tokens INTEGER CHECK(cached_tokens >= 0 AND cached_tokens <= input_tokens),
-      output_tokens INTEGER CHECK(output_tokens >= 0),
-      cost_microusd INTEGER NOT NULL CHECK(cost_microusd >= 0),
-      CHECK((input_tokens IS NULL AND cached_tokens IS NULL AND output_tokens IS NULL AND cost_microusd > 0) OR
-            (input_tokens IS NOT NULL AND cached_tokens IS NOT NULL AND output_tokens IS NOT NULL))
-    ) STRICT;
-  `));
+  withBudget(path, (db) => {
+    db.exec(`
+      CREATE TABLE main.guard (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        identity TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        frozen INTEGER NOT NULL CHECK(frozen IN (0, 1))
+      ) STRICT;
+      CREATE TABLE continuity.guard (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        identity TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision >= 0)
+      ) STRICT;
+      CREATE TABLE calls (
+        id INTEGER PRIMARY KEY,
+        time TEXT NOT NULL,
+        project TEXT NOT NULL CHECK(project IN ('aetherops', 'pentforge')),
+        input_tokens INTEGER CHECK(input_tokens >= 0),
+        cached_tokens INTEGER CHECK(cached_tokens >= 0 AND cached_tokens <= input_tokens),
+        output_tokens INTEGER CHECK(output_tokens >= 0),
+        cost_microusd INTEGER NOT NULL CHECK(cost_microusd >= 0),
+        CHECK((input_tokens IS NULL AND cached_tokens IS NULL AND output_tokens IS NULL AND cost_microusd > 0) OR
+              (input_tokens IS NOT NULL AND cached_tokens IS NOT NULL AND output_tokens IS NOT NULL))
+      ) STRICT;
+    `);
+    const identity = randomUUID();
+    db.prepare("INSERT INTO main.guard VALUES (1, ?, 0, 0)").run(identity);
+    db.prepare("INSERT INTO continuity.guard VALUES (1, ?, 0)").run(identity);
+  }, true);
 }
 
 function writableFile(path: string) {
@@ -38,19 +59,39 @@ function writableFile(path: string) {
   return file;
 }
 
-function withBudget<T>(path: string, operation: (db: DatabaseSync) => T): T {
-  const before = writableFile(path);
+function withBudget<T>(path: string, operation: (db: DatabaseSync) => T, initializing = false): T {
+  const files = [path, continuityPath(path)];
+  const before = files.map(writableFile);
   const db = new DatabaseSync(path);
   try {
-    db.exec("PRAGMA synchronous=EXTRA; BEGIN IMMEDIATE;");
+    db.prepare("ATTACH DATABASE ? AS continuity").run(files[1]);
+    // SQLite can commit two attached files atomically only with rollback journaling, not WAL.
+    for (const schema of ["main", "continuity"] as const) {
+      if (db.prepare(`PRAGMA ${schema}.journal_mode`).get()?.journal_mode !== "delete") {
+        throw new Error("budget requires rollback journaling");
+      }
+      db.exec(`PRAGMA ${schema}.synchronous=EXTRA`);
+    }
+    db.exec("BEGIN IMMEDIATE");
+    if (!initializing && !db.prepare(`SELECT 1 FROM main.guard AS budget
+      JOIN continuity.guard USING (id, identity, revision) WHERE budget.id = 1`).get()) {
+      throw new Error("budget does not match its continuity record");
+    }
     const result = operation(db);
     db.exec("COMMIT;");
-    const after = writableFile(path);
-    if (before.ino !== after.ino || before.dev !== after.dev) throw new Error("budget file was replaced");
+    for (const [index, path] of files.entries()) {
+      const after = writableFile(path);
+      if (before[index].ino !== after.ino || before[index].dev !== after.dev) throw new Error("budget file was replaced");
+    }
     return result;
   } finally {
     db.close();
   }
+}
+
+function advanceBudget(db: DatabaseSync): void {
+  db.exec(`UPDATE main.guard SET revision = revision + 1 WHERE id = 1;
+    UPDATE continuity.guard SET revision = revision + 1 WHERE id = 1;`);
 }
 
 function total(db: DatabaseSync): number {
@@ -65,7 +106,8 @@ function total(db: DatabaseSync): number {
 
 export function ociGrokBudgetReady(path: string): boolean {
   return withBudget(path, (db) => {
-    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("budget is damaged");
+    if (db.prepare("PRAGMA main.quick_check").get()?.quick_check !== "ok" ||
+        db.prepare("PRAGMA continuity.quick_check").get()?.quick_check !== "ok") throw new Error("budget is damaged");
     return total(db) < OCI_GROK_LIMIT_MICROUSD;
   });
 }
@@ -75,12 +117,16 @@ export function reserveOciGrokCall(path: string, project: string, cost: number):
     if (total(db) + cost > OCI_GROK_LIMIT_MICROUSD) return undefined;
     const result = db.prepare("INSERT INTO calls (time, project, cost_microusd) VALUES (?, ?, ?)")
       .run(new Date().toISOString(), project, cost);
+    advanceBudget(db);
     return Number(result.lastInsertRowid);
   });
 }
 
 export function freezeOciGrokBudget(path: string): void {
-  withBudget(path, (db) => db.exec("UPDATE guard SET frozen = 1 WHERE id = 1"));
+  withBudget(path, (db) => {
+    db.exec("UPDATE main.guard SET frozen = 1 WHERE id = 1");
+    advanceBudget(db);
+  });
 }
 
 export function settleOciGrokCall(path: string, id: number, tokens: OciGrokTokens, cost: number, outOfBounds: boolean): void {
@@ -90,6 +136,7 @@ export function settleOciGrokCall(path: string, id: number, tokens: OciGrokToken
       .run(tokens.input, tokens.cached, tokens.output, cost, id, cost, Number(outOfBounds));
     if (result.changes !== 1) throw new Error("budget reservation is missing or inconsistent");
     // A provider that exceeds its documented bounds invalidates all future reservations.
-    if (outOfBounds) db.prepare("UPDATE guard SET frozen = 1 WHERE id = 1").run();
+    if (outOfBounds) db.prepare("UPDATE main.guard SET frozen = 1 WHERE id = 1").run();
+    advanceBudget(db);
   });
 }

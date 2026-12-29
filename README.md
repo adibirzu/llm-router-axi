@@ -214,12 +214,12 @@ wait "$gateway_pid"
 Alternatively, run `llm-router-axi oci-grok serve` in the foreground and
 press Ctrl-C to stop it.
 
-Use the same state directory for the lifetime of the credit budget. Never
-reinitialize a missing or damaged `oci-grok-budget.sqlite` after any spend.
-The SQLite ledger under the router state directory survives restarts and
-has no time-based reset. It retains only time, project, tokens and cost
-plus accounting state. An uncertain or interrupted call keeps its entire
-reservation. See the [reservation and prices](docs/design.md#oci-grok-lifetime-budget).
+Use the same state directory for the lifetime of the credit budget. Keep
+`oci-grok-budget.sqlite` and its `.continuity` file together. Do not delete,
+roll back or reinitialize either file after any spend. The SQLite ledger
+survives restarts and has no time-based reset. It retains only time, project,
+tokens and cost plus accounting state. An uncertain or interrupted call
+keeps its entire reservation. See the [reservation and prices](docs/design.md#oci-grok-lifetime-budget).
 
 In each authorized Orca/OpenCode worktree, use the matching project in the
 provider options. Here is an OpenCode `opencode.jsonc` example for AetherOps;

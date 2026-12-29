@@ -63,7 +63,7 @@ async function setup(respond: (payload: unknown) => unknown | Promise<unknown> =
     },
   }));
   const gateway = await start();
-  return { gateway, budgetPath, upstreamRequests, start };
+  return { gateway, budgetPath, upstreamRequests, start, initializeOciGrokBudget };
 }
 
 function chat(gateway: string, project: string | null = "aetherops", options: Record<string, unknown> = {}, key = keys.aetherops) {
@@ -145,8 +145,26 @@ it("HAL-68: authenticates gateway probes and lists the model the router already 
   expect(upstreamRequests).toEqual([]);
 });
 
+it("HAL-68: losing an initialized ledger after spend neither admits calls nor permits a new zero budget", async () => {
+  const { gateway, budgetPath, start, upstreamRequests, initializeOciGrokBudget } = await setup();
+  expect((await chat(gateway)).status).toBe(200);
+  unlinkSync(budgetPath);
+  expect((await chat(await start())).status).toBe(503);
+  expect(() => initializeOciGrokBudget(budgetPath)).toThrow();
+  expect(() => readFileSync(budgetPath)).toThrow();
+  expect(upstreamRequests).toHaveLength(1);
+});
+
+it("HAL-68: a valid older ledger image cannot restore spent headroom after restart", async () => {
+  const { gateway, budgetPath, start, upstreamRequests } = await setup();
+  const olderImage = readFileSync(budgetPath);
+  expect((await chat(gateway)).status).toBe(200);
+  writeFileSync(budgetPath, olderImage);
+  expect((await chat(await start())).status).toBe(503);
+  expect(upstreamRequests).toHaveLength(1);
+});
+
 it.each([
-  ["missing", (path: string) => unlinkSync(path)],
   ["damaged", (path: string) => writeFileSync(path, "interrupted ledger write")],
   ["unwritable", (path: string) => chmodSync(path, 0o400)],
 ] as const)("HAL-68: fails closed before contacting OCI when the ledger is %s", async (_condition, breakLedger) => {
