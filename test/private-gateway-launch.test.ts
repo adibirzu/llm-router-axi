@@ -2639,7 +2639,6 @@ describe("launch CLI", () => {
       const origFetch = globalThis.fetch;
       const savedSlotsEnv = process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE;
       const savedPathEnv = process.env.PATH;
-      const savedOpencodeBin = process.env.LLM_ROUTER_OPENCODE_BIN;
 
       globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "orca-inkling-2-mini" }] }), {
         status: 200,
@@ -2702,8 +2701,6 @@ describe("launch CLI", () => {
         else process.env.LLM_ROUTER_PRIVATE_GATEWAY_STATE_FILE = savedSlotsEnv;
         if (savedPathEnv === undefined) delete process.env.PATH;
         else process.env.PATH = savedPathEnv;
-        if (savedOpencodeBin === undefined) delete process.env.LLM_ROUTER_OPENCODE_BIN;
-        else process.env.LLM_ROUTER_OPENCODE_BIN = savedOpencodeBin;
       }
     });
   });
