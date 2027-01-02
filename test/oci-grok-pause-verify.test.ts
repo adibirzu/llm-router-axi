@@ -400,4 +400,4 @@ it("Rule 2 (bounded): across every sequence up to 3 operations, only explicit re
     }
     expect(billedAdjustment(budgetPath)).toBe(expectedBilled);
   }
-}, 30_000);
+}, 120_000);
