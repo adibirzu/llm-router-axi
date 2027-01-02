@@ -81,11 +81,19 @@ export async function ociGrokCommand(args: string[]): Promise<string> {
       "Check the existing ledger; do not replace it or reinitialize a budget with prior spend",
     ]);
   }
+  const transport = ociGrokTransport(process.env.OCI_GROK_PYTHON || "python3", profile, region);
+  try {
+    await transport.preflight();
+  } catch {
+    throw new AxiError("OCI Grok transport setup failed", "OCI_GROK_TRANSPORT_UNAVAILABLE", [
+      "Check the configured Python interpreter, OCI SDK, requests and OCI API-key profile",
+    ]);
+  }
   const server = createOciGrokGateway({
     budgetPath,
     compartment,
     keys: { aetherops, pentforge },
-    upstream: ociGrokTransport(process.env.OCI_GROK_PYTHON || "python3", profile, region),
+    upstream: transport.send,
   });
   try {
     server.listen(PORT, LISTENER);

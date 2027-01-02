@@ -51,7 +51,7 @@ async function setup(respond: (payload: unknown) => unknown | Promise<unknown> =
     upstreamRequests.push(payload);
     const reply = await respond(payload);
     if (reply === false) return res.destroy();
-    res.writeHead(reply === undefined ? 502 : status, { "content-type": "application/json" });
+    res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(reply ?? { message: "unusable upstream response" }));
   }));
   const start = () => listen(createOciGrokGateway({
@@ -82,7 +82,7 @@ function chat(gateway: string, project: string | null = "aetherops", options: Re
 async function expectNoRetry(response: Response, cause: string) {
   expect(response.status).toBe(422);
   expect(response.headers.get("x-should-retry")).toBe("false");
-  expect(await response.json()).toMatchObject({ error: { code: cause } });
+  expect(await response.json()).toEqual({ error: { code: cause, message: cause } });
 }
 
 function readReceipts(path: string) {
@@ -220,6 +220,7 @@ it("HAL-68: a failed reply with no tokens keeps all its cost across gateway rest
 it.each([
   ["upstream_transport_failed", 200, false, 4_002_400],
   ["upstream_failed", 503, completion, 380],
+  ["upstream_failed", 429, { message: "private upstream error" }, 4_002_400],
   ["upstream_reply_unavailable", 200, { ...completion, chatResponse: { ...completion.chatResponse, choices: [] } }, 380],
 ] as const)("reports %s after one attempt without asking the client to retry", async (cause, status, reply, cost) => {
   const { gateway, budgetPath, upstreamRequests } = await setup(() => reply, status);

@@ -268,7 +268,7 @@ export function createOciGrokGateway(options: OciGrokGatewayOptions) {
         return refuseForwarded(res, unknownModel ? "unknown_upstream_model" : "unknown_upstream_price");
       }
       const tokens = usageTokens(chat);
-      if (!tokens) return refuseForwarded(res, "upstream_usage_unavailable");
+      if (!tokens) return refuseForwarded(res, upstreamResult.ok ? "upstream_usage_unavailable" : "upstream_failed");
       const rates = tier === "DEFAULT" ? STANDARD_LONG : PRIORITY_LONG;
       const actual = (tokens.input - tokens.cached) * rates.input + tokens.cached * rates.cached + tokens.output * rates.output;
       const exceeded = tokens.input > CONTEXT_TOKENS || tokens.output > output;

@@ -194,8 +194,9 @@ Use Node.js 22.13 or later and a Python interpreter with the OCI SDK and
 `requests`. Set `OCI_GROK_PYTHON` only if that interpreter is not `python3`.
 Set `OCI_GROK_PROFILE` to the OCI SDK API-key authentication profile name,
 `OCI_GROK_REGION` to the region, and `OCI_GROK_COMPARTMENT` to the authorized
-compartment OCID. The gateway reads the selected profile only when it forwards
-a reserved request. Set distinct random `OCI_GROK_AETHEROPS_KEY` and
+compartment OCID. Before listening, the gateway checks its Python dependencies
+and constructs the selected profile's signer without contacting OCI or reserving
+budget. Set distinct random `OCI_GROK_AETHEROPS_KEY` and
 `OCI_GROK_PENTFORGE_KEY` values (at least 32 URL-safe characters). These are
 local bearer keys, not OCI credentials. Do not commit any settings or keys.
 

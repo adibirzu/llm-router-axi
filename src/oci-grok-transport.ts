@@ -22,6 +22,9 @@ signer = oci.signer.Signer(
 with requests.Session() as session:
     session.trust_env = False
     session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+    if 'body' not in request:
+        json.dump({'ok': True}, sys.stdout)
+        sys.exit(0)
     response = session.post(
         request['endpoint'], json=request['body'], auth=signer,
         timeout=(10, 110), allow_redirects=False,
@@ -35,7 +38,7 @@ with requests.Session() as session:
 
 export function ociGrokTransport(python: string, profile: string, region: string) {
   const endpoint = `https://inference.generativeai.${region}.oci.oraclecloud.com/20231130/actions/chat`;
-  return (body: Record<string, unknown>): Promise<{ ok: boolean; body: unknown }> => new Promise((resolve, reject) => {
+  const run = (body?: Record<string, unknown>): Promise<{ ok: boolean; body: unknown }> => new Promise((resolve, reject) => {
     const child = execFile(python, ["-B", "-c", OCI_CHAT], {
       env: { HOME: process.env.HOME, PATH: process.env.PATH },
       timeout: 120_000,
@@ -54,4 +57,10 @@ export function ociGrokTransport(python: string, profile: string, region: string
     child.stdin?.on("error", () => child.kill("SIGKILL"));
     child.stdin?.end(JSON.stringify({ endpoint, profile, body }));
   });
+  return {
+    async preflight(): Promise<void> {
+      if (!(await run()).ok) throw new Error("OCI transport setup failed");
+    },
+    send: (body: Record<string, unknown>) => run(body),
+  };
 }

@@ -454,10 +454,14 @@ port 4000 route. It binds only to `127.0.0.1`. Chat calls require an exact
 `aetherops` or `pentforge` project header and its own local bearer key. Local
 processes that can read a project's key can act as that project; this is not
 an OS isolation boundary. The OCI profile belongs to the gateway process,
-not the client. The transport signs a single OCI on-demand Chat call without
-redirects or automatic retries. After attempting to forward, any failure
+not the client. Before listening, the gateway loads the Python dependencies
+and constructs the OCI signer without making an HTTP request or reserving
+budget. The transport signs a single OCI on-demand Chat call without redirects
+or automatic retries. After attempting to forward, any failure
 returns a cause code with HTTP 422 and `x-should-retry: false`; another request
-requires a fresh reservation. Only the pinned Grok 4.7 model, text messages
+requires a fresh reservation. An HTTP error without usable usage reports
+`upstream_failed` and keeps the full reservation without exposing OCI's error
+body. Only the pinned Grok 4.7 model, text messages
 and caller-side function tools are supported. A streaming client receives
 OpenAI-style completion events after OCI returns its final usage, not live
 partial tokens.
