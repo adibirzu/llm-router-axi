@@ -33,9 +33,9 @@ export { DESCRIPTION };
 
 const LANE_COUNT = 15;
 
-export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch|reserve|reconcile|daily-status|token-status> [flags]
-commands[17]:
-  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status, token-status
+export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch|reserve|reconcile|daily-status|token-status|oci-grok> [flags]
+commands[18]:
+  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status, token-status, oci-grok=<init-budget|record-billed|serve>
   route chain=<harness step-down walk>
   shadow report=<read-only shadow ledger summary>
 flags[2]:
@@ -91,6 +91,10 @@ export async function main(options: MainOptions = {}): Promise<void> {
       policy: (args) => policyCommand(args),
       shadow: (args) => shadowCommand(args),
       launch: (args) => launchCommand(args),
+      "oci-grok": async (args) => {
+        const { ociGrokCommand } = await import("./commands/oci-grok.js");
+        return ociGrokCommand(args);
+      },
     },
     home: () => homeView(),
     getCommandHelp: (command) => {

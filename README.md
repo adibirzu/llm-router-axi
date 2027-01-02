@@ -160,9 +160,13 @@ is present, Claude Code refuses to start with `--strict-mcp-config`, so the
 zero-MCP launch fails there instead of running.
 
 
-### Metered LiteLLM for OpenCode
+### OCI Grok for OpenCode
 
-Add these entries to your policy to route an AetherOps worker through LiteLLM.
+`llm-router-axi oci-grok serve` implements the existing `oci-litellm` gateway
+contract at `http://127.0.0.1:4000`; it does not require a separate LiteLLM
+process. Use an explicit model selection in an approved project, not a cloud
+fallback for source code. Merge this candidate group and gateway into your
+policy without adding the group to automatic fallback chains:
 
 ```json
 {
@@ -170,32 +174,101 @@ Add these entries to your policy to route an AetherOps worker through LiteLLM.
     "oci-litellm": {
       "baseUrl": "http://127.0.0.1:4000",
       "apiKeyEnv": "LITELLM_API_KEY",
-      "allowedPrefixes": ["oci-grok/"]
+      "allowedModels": ["oci-grok/xai.grok-4.7"]
     }
   },
-  "projects": {
-    "aetherops": {
-      "preferExpiring": false,
-      "candidates": [
-        {
-          "harness": "opencode",
-          "provider": "litellm-cloud",
-          "model": "oci-grok/xai.grok-4.7",
-          "cloudGateway": "oci-litellm"
-        },
-        "workers"
-      ]
+  "candidateGroups": {
+    "ociGrok": [
+      {
+        "harness": "opencode",
+        "provider": "litellm-cloud",
+        "model": "oci-grok/xai.grok-4.7",
+        "cloudGateway": "oci-litellm"
+      }
+    ]
+  }
+}
+```
+
+Use Node.js 22.13 or later and a Python interpreter with the OCI SDK and
+`requests`. Set `OCI_GROK_PYTHON` only if that interpreter is not `python3`.
+Set `OCI_GROK_PROFILE` to the OCI SDK API-key authentication profile name,
+`OCI_GROK_REGION` to the region, and `OCI_GROK_COMPARTMENT` to the authorized
+compartment OCID. Before listening, the gateway checks its Python dependencies
+and constructs the selected profile's signer without contacting OCI or reserving
+budget. Set distinct random `OCI_GROK_AETHEROPS_KEY` and
+`OCI_GROK_PENTFORGE_KEY` values (at least 32 URL-safe characters). These are
+local bearer keys, not OCI credentials. Do not commit any settings or keys.
+
+Initialize the budget **once**, before the first billable use. In the same
+shell, start and stop only the process you launched:
+
+```sh
+llm-router-axi oci-grok init-budget
+llm-router-axi oci-grok serve &
+gateway_pid=$!
+# When finished:
+kill -TERM "$gateway_pid"
+wait "$gateway_pid"
+```
+
+Alternatively, run `llm-router-axi oci-grok serve` in the foreground and
+press Ctrl-C to stop it.
+
+Use the same state directory for the lifetime of the credit budget. Keep
+`oci-grok-budget.sqlite` and its `.continuity` file together. Do not delete,
+roll back or reinitialize either file after any spend. The SQLite ledger
+survives restarts and has no time-based reset. It retains only time, project,
+tokens and cost plus accounting state. An uncertain or interrupted call
+keeps its entire reservation. Failures after forwarding tell the client not to
+retry automatically. See the [reservation and prices](docs/design.md#oci-grok-lifetime-budget).
+
+The gateway cannot detect that both ledger files were restored together from
+an earlier backup. Stop the gateway before restoring either file and leave it
+stopped until Oracle's cumulative billed amount covers all earlier calls.
+With the same state-directory setting used for the restored ledger, run
+`llm-router-axi oci-grok record-billed --usd <amount>` with that total in US
+dollars. Resume only after this succeeds. The command
+never lowers recorded spend, clears an unresolved reservation, or reinstates
+an exhausted or frozen budget. If the billed amount is incomplete or cannot
+be recorded, do not restart the gateway.
+
+In each authorized Orca/OpenCode worktree, use the matching project in the
+provider options. Here is an OpenCode `opencode.jsonc` example for AetherOps;
+use `pentforge` instead for Pentforge and supply only that project's key in
+`LITELLM_API_KEY` for the client and the router's health probes:
+
+```json
+{
+  "provider": {
+    "oci-grok": {
+      "name": "OCI Grok",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:4000/v1",
+        "apiKey": "{env:LITELLM_API_KEY}",
+        "headers": { "x-llm-router-project": "aetherops" }
+      },
+      "models": {
+        "xai.grok-4.7": {
+          "name": "Grok 4.7",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 500000, "output": 4096 }
+        }
+      }
     }
   }
 }
 ```
 
-Configure `oci-grok` in OpenCode to use the same gateway and supply the key
-in the named environment variable. Run
-`llm-router-axi route --project aetherops --flags` for the ship/medium lane.
-The router checks health, model availability, OpenCode worker count, and
-the `litellm-cloud` cooldown. A refused gateway allows the next eligible
-candidate in the chain. LiteLLM bills this usage independently of OpenCode Go.
+Select `oci-grok/xai.grok-4.7` in OpenCode, including in an Orca OpenCode
+session. To launch through the router's existing health, model, worker-count
+and cooldown checks, run `llm-router-axi launch --harness opencode --model
+oci-grok/xai.grok-4.7 --project aetherops`. The project header and its matching
+bearer key are required for every chat request. Keep this provider out of
+shared, unapproved project configurations. OCI bills the calls independently
+of OpenCode Go.
 
 
 ### OpenCode Console connections
