@@ -42,15 +42,19 @@ function matches(actual: string | undefined, key: string): boolean {
   return received.length === expected.length && timingSafeEqual(received, expected);
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   if (!res.destroyed) {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
     res.end(JSON.stringify(body));
   }
 }
 
 function refuse(res: ServerResponse, status: number, code: string): void {
   send(res, status, { error: { code, message: code } });
+}
+
+function refuseForwarded(res: ServerResponse, code: string): void {
+  send(res, 422, { error: { code, message: code } }, { "x-should-retry": "false" });
 }
 
 async function readJson(req: IncomingMessage): Promise<JsonObject | undefined> {
@@ -158,6 +162,8 @@ function chatRequest(body: JsonObject, maxCompletionTokens: number): JsonObject 
 function usageTokens(response: JsonObject | undefined): OciGrokTokens | undefined {
   const usage = object(response?.usage);
   const input = usage?.promptTokens;
+  // OCI already includes reasoning tokens in the completion total used for billing.
+  // https://docs.oracle.com/en-us/iaas/tools/python/latest/api/generative_ai_inference/models/oci.generative_ai_inference.models.CompletionTokensDetails.html
   const output = usage?.completionTokens;
   const cached = object(usage?.promptTokensDetails)?.cachedTokens ?? 0;
   if (!tokenCount(input) || !tokenCount(output) || !tokenCount(cached) || cached > input ||
@@ -248,39 +254,40 @@ export function createOciGrokGateway(options: OciGrokGatewayOptions) {
     try {
       upstreamResult = await upstream({ compartmentId: compartment, servingMode: { servingType: "ON_DEMAND", modelId: MODEL }, chatRequest: request });
     } catch {
-      return refuse(res, 502, "upstream_failed");
-    }
-    const result = object(upstreamResult.body);
-    const chat = object(result?.chatResponse);
-    const tier = chat?.serviceTier;
-    const unknownModel = result?.modelId !== undefined && result.modelId !== MODEL;
-    const unknownTier = tier !== undefined && tier !== null && tier !== "AUTO" && tier !== "DEFAULT" && tier !== "PRIORITY";
-    if (unknownModel || unknownTier) {
-      frozen = true;
-      freezeOciGrokBudget(budgetPath);
-      return refuse(res, 502, unknownModel ? "unknown_upstream_model" : "unknown_upstream_price");
-    }
-    const tokens = usageTokens(chat);
-    if (!tokens) return refuse(res, 502, "upstream_usage_unavailable");
-    const rates = tier === "DEFAULT" ? STANDARD_LONG : PRIORITY_LONG;
-    const actual = (tokens.input - tokens.cached) * rates.input + tokens.cached * rates.cached + tokens.output * rates.output;
-    const exceeded = tokens.input > CONTEXT_TOKENS || tokens.output > output;
-    if (exceeded) frozen = true;
-    if (!Number.isSafeInteger(actual)) {
-      frozen = true;
-      freezeOciGrokBudget(budgetPath);
-      return refuse(res, 502, "upstream_usage_invalid");
+      return refuseForwarded(res, "upstream_transport_failed");
     }
     try {
+      const result = object(upstreamResult.body);
+      const chat = object(result?.chatResponse);
+      const tier = chat?.serviceTier;
+      const unknownModel = result?.modelId !== undefined && result.modelId !== MODEL;
+      const unknownTier = tier !== undefined && tier !== null && tier !== "AUTO" && tier !== "DEFAULT" && tier !== "PRIORITY";
+      if (unknownModel || unknownTier) {
+        frozen = true;
+        freezeOciGrokBudget(budgetPath);
+        return refuseForwarded(res, unknownModel ? "unknown_upstream_model" : "unknown_upstream_price");
+      }
+      const tokens = usageTokens(chat);
+      if (!tokens) return refuseForwarded(res, "upstream_usage_unavailable");
+      const rates = tier === "DEFAULT" ? STANDARD_LONG : PRIORITY_LONG;
+      const actual = (tokens.input - tokens.cached) * rates.input + tokens.cached * rates.cached + tokens.output * rates.output;
+      const exceeded = tokens.input > CONTEXT_TOKENS || tokens.output > output;
+      if (exceeded) frozen = true;
+      if (!Number.isSafeInteger(actual)) {
+        frozen = true;
+        freezeOciGrokBudget(budgetPath);
+        return refuseForwarded(res, "upstream_usage_invalid");
+      }
       settleOciGrokCall(budgetPath, id, tokens, actual, exceeded);
+      if (exceeded) return refuseForwarded(res, "upstream_usage_out_of_bounds");
+      if (!upstreamResult.ok) return refuseForwarded(res, "upstream_failed");
+      const choice = Array.isArray(chat?.choices) && chat.choices.length === 1 ? completionChoice(chat.choices[0]) : undefined;
+      if (!choice) return refuseForwarded(res, "upstream_reply_unavailable");
+      reply(res, body, tokens, choice);
     } catch {
       frozen = true;
-      return refuse(res, 503, "budget_unavailable");
+      if (!res.headersSent) refuseForwarded(res, "budget_unavailable");
     }
-    if (exceeded || !upstreamResult.ok) return refuse(res, 502, "upstream_failed");
-    const choice = Array.isArray(chat?.choices) && chat.choices.length === 1 ? completionChoice(chat.choices[0]) : undefined;
-    if (!choice) return refuse(res, 502, "upstream_reply_unavailable");
-    reply(res, body, tokens, choice);
   }
 
   return createServer({ requestTimeout: 15_000 }, (req, res) => {

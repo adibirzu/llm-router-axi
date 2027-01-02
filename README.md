@@ -219,7 +219,18 @@ Use the same state directory for the lifetime of the credit budget. Keep
 roll back or reinitialize either file after any spend. The SQLite ledger
 survives restarts and has no time-based reset. It retains only time, project,
 tokens and cost plus accounting state. An uncertain or interrupted call
-keeps its entire reservation. See the [reservation and prices](docs/design.md#oci-grok-lifetime-budget).
+keeps its entire reservation. Failures after forwarding tell the client not to
+retry automatically. See the [reservation and prices](docs/design.md#oci-grok-lifetime-budget).
+
+The gateway cannot detect that both ledger files were restored together from
+an earlier backup. Stop the gateway before restoring either file and leave it
+stopped until Oracle's cumulative billed amount covers all earlier calls.
+With the same state-directory setting used for the restored ledger, run
+`llm-router-axi oci-grok record-billed --usd <amount>` with that total in US
+dollars. Resume only after this succeeds. The command
+never lowers recorded spend, clears an unresolved reservation, or reinstates
+an exhausted or frozen budget. If the billed amount is incomplete or cannot
+be recorded, do not restart the gateway.
 
 In each authorized Orca/OpenCode worktree, use the matching project in the
 provider options. Here is an OpenCode `opencode.jsonc` example for AetherOps;

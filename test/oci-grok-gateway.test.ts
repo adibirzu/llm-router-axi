@@ -8,7 +8,7 @@ import { afterEach, expect, it } from "vitest";
 
 import { run, useSandbox } from "./helpers.js";
 
-const sandbox = useSandbox("oci-grok");
+useSandbox("oci-grok");
 const servers: Server[] = [];
 const model = "xai.grok-4.7";
 const keys = { aetherops: "fixture-aetherops-local-access", pentforge: "fixture-pentforge-local-access" };
@@ -39,9 +39,9 @@ afterEach(async () => {
   }));
 });
 
-async function setup(respond: (payload: unknown) => unknown | Promise<unknown> = () => completion) {
+async function setup(respond: (payload: unknown) => unknown | Promise<unknown> = () => completion, status = 200) {
   const { createOciGrokGateway, initializeOciGrokBudget } = await import("../src/oci-grok-gateway.js");
-  const budgetPath = join(sandbox.dir(), "budget.sqlite");
+  const budgetPath = join(process.env.XDG_STATE_HOME!, "llm-router-axi", "oci-grok-budget.sqlite");
   initializeOciGrokBudget(budgetPath);
   const upstreamRequests: unknown[] = [];
   const upstream = await listen(createServer(async (req, res) => {
@@ -50,7 +50,8 @@ async function setup(respond: (payload: unknown) => unknown | Promise<unknown> =
     const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     upstreamRequests.push(payload);
     const reply = await respond(payload);
-    res.writeHead(reply === undefined ? 502 : 200, { "content-type": "application/json" });
+    if (reply === false) return res.destroy();
+    res.writeHead(reply === undefined ? 502 : status, { "content-type": "application/json" });
     res.end(JSON.stringify(reply ?? { message: "unusable upstream response" }));
   }));
   const start = () => listen(createOciGrokGateway({
@@ -76,6 +77,12 @@ function chat(gateway: string, project: string | null = "aetherops", options: Re
     },
     body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_completion_tokens: 100, ...options }),
   });
+}
+
+async function expectNoRetry(response: Response, cause: string) {
+  expect(response.status).toBe(422);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(await response.json()).toMatchObject({ error: { code: cause } });
 }
 
 function readReceipts(path: string) {
@@ -203,11 +210,41 @@ it("HAL-68: two simultaneous calls cannot together cross $90, and settlement res
 it("HAL-68: a failed reply with no tokens keeps all its cost across gateway restarts", async () => {
   const { gateway, budgetPath, upstreamRequests, start } = await setup(() => undefined);
   seedNearStop(budgetPath);
-  expect((await chat(gateway)).status).toBe(502);
+  await expectNoRetry(await chat(gateway), "upstream_usage_unavailable");
   expect(readReceipts(budgetPath).at(-1)).toMatchObject({ input_tokens: null, output_tokens: null, cost_microusd: 4_002_400 });
   await new Promise<void>((resolve) => servers.pop()?.close(() => resolve()));
   expect((await chat(await start())).status).toBe(429);
   expect(upstreamRequests).toHaveLength(1);
+});
+
+it.each([
+  ["upstream_transport_failed", 200, false, 4_002_400],
+  ["upstream_failed", 503, completion, 380],
+  ["upstream_reply_unavailable", 200, { ...completion, chatResponse: { ...completion.chatResponse, choices: [] } }, 380],
+] as const)("reports %s after one attempt without asking the client to retry", async (cause, status, reply, cost) => {
+  const { gateway, budgetPath, upstreamRequests } = await setup(() => reply, status);
+  await expectNoRetry(await chat(gateway), cause);
+  expect(upstreamRequests).toHaveLength(1);
+  expect(readReceipts(budgetPath)).toMatchObject([{ cost_microusd: cost }]);
+});
+
+it("charges the entered billing floor and retains uncertain reservations after a paired restore", async () => {
+  let calls = 0;
+  const { gateway, budgetPath, start, upstreamRequests } = await setup(() => ++calls === 1 ? completion : undefined);
+  const files = [budgetPath, `${budgetPath}.continuity`];
+  expect((await chat(gateway)).status).toBe(200);
+  await expectNoRetry(await chat(gateway), "upstream_usage_unavailable");
+  const snapshot = files.map((path) => readFileSync(path));
+  await expectNoRetry(await chat(gateway), "upstream_usage_unavailable");
+  await new Promise<void>((resolve) => servers.pop()?.close(() => resolve()));
+  for (const [index, path] of files.entries()) writeFileSync(path, snapshot[index]);
+
+  expect((await run(["oci-grok", "record-billed", "--usd", "85.50"])).exitCode).toBe(0);
+  expect((await run(["oci-grok", "record-billed", "--usd", "1"])).exitCode).toBe(0);
+  expect((await run(["oci-grok", "record-billed", "--usd", "85.5000001"])).exitCode).toBe(2);
+  expect((await chat(await start())).status).toBe(429);
+  expect(upstreamRequests).toHaveLength(3);
+  expect(readReceipts(budgetPath)).toMatchObject([{ cost_microusd: 380 }, { cost_microusd: 4_002_400 }]);
 });
 
 it("HAL-68: settles an unconfirmed service tier at Oracle’s published priority long rates", async () => {
@@ -223,7 +260,7 @@ it("HAL-68: refuses an unpriced upstream processing tier without refunding the r
   const { gateway, budgetPath, start, upstreamRequests } = await setup(() => ({
     ...completion, chatResponse: { ...completion.chatResponse, serviceTier: "FLEX" },
   }));
-  expect((await chat(gateway)).status).toBe(502);
+  await expectNoRetry(await chat(gateway), "unknown_upstream_price");
   expect(readReceipts(budgetPath)).toMatchObject([{ input_tokens: null, cost_microusd: 4_002_400 }]);
   expect((await chat(await start())).status).toBe(503);
   expect(upstreamRequests).toHaveLength(1);
@@ -231,7 +268,7 @@ it("HAL-68: refuses an unpriced upstream processing tier without refunding the r
 
 it("HAL-68: detects completion tokens beyond the reserved output bound and stops later calls", async () => {
   const { gateway, budgetPath, start, upstreamRequests } = await setup();
-  expect((await chat(gateway, "aetherops", { max_completion_tokens: 9 })).status).toBe(502);
+  await expectNoRetry(await chat(gateway, "aetherops", { max_completion_tokens: 9 }), "upstream_usage_out_of_bounds");
   expect(readReceipts(budgetPath)).toMatchObject([{ output_tokens: 10, cost_microusd: 380 }]);
   expect((await chat(await start())).status).toBe(503);
   expect(upstreamRequests).toHaveLength(1);

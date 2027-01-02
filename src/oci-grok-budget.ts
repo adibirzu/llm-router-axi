@@ -26,7 +26,8 @@ export function initializeOciGrokBudget(path: string): void {
         id INTEGER PRIMARY KEY CHECK(id = 1),
         identity TEXT NOT NULL,
         revision INTEGER NOT NULL CHECK(revision >= 0),
-        frozen INTEGER NOT NULL CHECK(frozen IN (0, 1))
+        frozen INTEGER NOT NULL CHECK(frozen IN (0, 1)),
+        billed_adjustment_microusd INTEGER NOT NULL CHECK(billed_adjustment_microusd >= 0)
       ) STRICT;
       CREATE TABLE continuity.guard (
         id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -46,7 +47,7 @@ export function initializeOciGrokBudget(path: string): void {
       ) STRICT;
     `);
     const identity = randomUUID();
-    db.prepare("INSERT INTO main.guard VALUES (1, ?, 0, 0)").run(identity);
+    db.prepare("INSERT INTO main.guard VALUES (1, ?, 0, 0, 0)").run(identity);
     db.prepare("INSERT INTO continuity.guard VALUES (1, ?, 0)").run(identity);
   }, true);
 }
@@ -95,13 +96,34 @@ function advanceBudget(db: DatabaseSync): void {
 }
 
 function total(db: DatabaseSync): number {
-  const guard = db.prepare("SELECT frozen FROM guard WHERE id = 1").get();
-  if (guard?.frozen !== 0) throw new Error("budget is frozen or damaged");
-  const cost = db.prepare("SELECT COALESCE(SUM(cost_microusd), 0) AS cost FROM calls").get()?.cost;
+  const guard = db.prepare("SELECT frozen, billed_adjustment_microusd FROM main.guard WHERE id = 1").get();
+  const adjustment = guard?.billed_adjustment_microusd;
+  if (guard?.frozen !== 0 || typeof adjustment !== "number" || !Number.isSafeInteger(adjustment) || adjustment < 0) {
+    throw new Error("budget is frozen or damaged");
+  }
+  const cost = db.prepare("SELECT COALESCE(SUM(cost_microusd), 0) + ? AS cost FROM calls").get(adjustment)?.cost;
   if (typeof cost !== "number" || !Number.isSafeInteger(cost) || cost < 0 || cost > OCI_GROK_LIMIT_MICROUSD) {
     throw new Error("budget total is invalid");
   }
   return cost;
+}
+
+export function recordOciGrokBilled(path: string, billed: number): void {
+  if (!Number.isSafeInteger(billed) || billed < 0) throw new Error("invalid billed amount");
+  withBudget(path, (db) => {
+    const row = db.prepare(`SELECT billed_adjustment_microusd AS adjustment,
+      (SELECT COALESCE(SUM(cost_microusd), 0) FROM calls WHERE input_tokens IS NOT NULL) AS settled
+      FROM main.guard WHERE id = 1`).get();
+    const adjustment = row?.adjustment;
+    const settled = row?.settled;
+    if (typeof adjustment !== "number" || !Number.isSafeInteger(adjustment) || adjustment < 0 ||
+        typeof settled !== "number" || !Number.isSafeInteger(settled) || settled < 0) throw new Error("invalid budget total");
+    // Billed spend replaces only the settled subtotal; unresolved reservations still count.
+    const required = billed - settled;
+    if (required <= adjustment) return;
+    db.prepare("UPDATE main.guard SET billed_adjustment_microusd = ? WHERE id = 1").run(required);
+    advanceBudget(db);
+  });
 }
 
 export function ociGrokBudgetReady(path: string): boolean {

@@ -455,7 +455,9 @@ port 4000 route. It binds only to `127.0.0.1`. Chat calls require an exact
 processes that can read a project's key can act as that project; this is not
 an OS isolation boundary. The OCI profile belongs to the gateway process,
 not the client. The transport signs a single OCI on-demand Chat call without
-redirects or automatic retries. Only the pinned Grok 4.7 model, text messages
+redirects or automatic retries. After attempting to forward, any failure
+returns a cause code with HTTP 422 and `x-should-retry: false`; another request
+requires a fresh reservation. Only the pinned Grok 4.7 model, text messages
 and caller-side function tools are supported. A streaming client receives
 OpenAI-style completion events after OCI returns its final usage, not live
 partial tokens.
@@ -471,6 +473,15 @@ Unknown usage, lost replies and interrupted calls keep their reservations.
 If OCI reports a different model, an unpriced processing tier or token
 counts beyond the reserved bounds, the gateway freezes the budget instead of
 making another call. No prompts, replies, raw errors or credentials are logged.
+
+An older matching pair is indistinguishable from the original pair at that
+revision. After any restore, keep the gateway stopped until all earlier calls
+are reflected in Oracle's cumulative billed amount. Record that amount with
+`oci-grok record-billed --usd <amount>` before resuming. In the existing ledger,
+this raises the settled subtotal to at least the supplied billed amount and
+keeps all outstanding reservations; smaller amounts do not release spend.
+The operation uses the same continuity transaction and never unfreezes the
+budget. There is no separate rollback anchor.
 
 [Oracle's price list](https://www.oracle.com/sg/a/ocom/docs/corporate/pricing/oracle-paas-and-iaas-global-price-list.pdf)
 quotes these amounts in USD per million tokens:

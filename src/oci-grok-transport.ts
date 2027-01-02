@@ -2,9 +2,12 @@ import { execFile } from "node:child_process";
 
 // Keep the signed request body in a pipe, never in argv or a temporary file.
 const OCI_CHAT = String.raw`
-import json
 import sys
 
+# Python's -c adds the current directory before installed dependencies.
+sys.path = [path for path in sys.path if path]
+
+import json
 import oci
 import requests
 
@@ -18,6 +21,7 @@ signer = oci.signer.Signer(
 )
 with requests.Session() as session:
     session.trust_env = False
+    session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
     response = session.post(
         request['endpoint'], json=request['body'], auth=signer,
         timeout=(10, 110), allow_redirects=False,

@@ -35,7 +35,7 @@ const LANE_COUNT = 15;
 
 export const TOP_HELP = `usage: llm-router-axi <route|select|check|explain|capacity|policy|record|classify|doctor|triage|pick|shadow|launch|reserve|reconcile|daily-status|token-status|oci-grok> [flags]
 commands[18]:
-  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status, token-status, oci-grok=<init-budget|serve>
+  policy=<init|show|validate|calibrate>, route, select, check, explain, capacity, record, classify, doctor, triage, pick, shadow, launch, reserve, reconcile, daily-status, token-status, oci-grok=<init-budget|record-billed|serve>
   route chain=<harness step-down walk>
   shadow report=<read-only shadow ledger summary>
 flags[2]:
