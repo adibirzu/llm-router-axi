@@ -158,7 +158,45 @@ export function ociGrokBudgetReady(path: string): boolean {
   });
 }
 
+export function ociGrokBudgetStatusReady(path: string): boolean {
+  const databases: DatabaseSync[] = [];
+  try {
+    const files = [path, continuityPath(path)];
+    for (const file of files) {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || (stat.mode & 0o277) !== 0o200) return false;
+      for (const suffix of ["-journal", "-wal", "-shm"]) {
+        try {
+          lstatSync(`${file}${suffix}`);
+          return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+    }
+    for (const file of files) {
+      const db = new DatabaseSync(file, { readOnly: true });
+      databases.push(db);
+      db.exec("BEGIN");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete" ||
+          db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") return false;
+    }
+    const [budget, continuity] = databases;
+    const guard = budget.prepare("SELECT id, identity, revision FROM guard WHERE id = 1").get();
+    const witness = continuity.prepare("SELECT id, identity, revision FROM guard WHERE id = 1").get();
+    if (!guard || !witness || guard.id !== witness.id || guard.identity !== witness.identity ||
+        guard.revision !== witness.revision) return false;
+    return total(budget) < OCI_GROK_LIMIT_MICROUSD;
+  } catch {
+    return false;
+  } finally {
+    for (const db of databases.reverse()) db.close();
+  }
+}
+
 export function reserveOciGrokCall(path: string, project: string, cost: number): number | undefined {
+  const pause = readOciGrokPause(path);
+  if (!pause.allowed) throw new OciGrokPauseError(pause);
   return withBudget(path, (db) => {
     const pause = readOciGrokPause(path);
     if (!pause.allowed) throw new OciGrokPauseError(pause);

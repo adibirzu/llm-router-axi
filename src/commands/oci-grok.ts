@@ -7,6 +7,7 @@ import { stateDir } from "../policy/index.js";
 import { helpBlock, toon } from "../render.js";
 import {
   ociGrokBudgetReady,
+  ociGrokBudgetStatusReady,
   OciGrokLedgerUninitializedError,
   pauseOciGrokGuard,
   readOciGrokPause,
@@ -101,12 +102,7 @@ export async function ociGrokCommand(args: string[]): Promise<string> {
   }
   if (command === "status") {
     const pause = readOciGrokPause(budgetPath);
-    let ledgerReady: boolean;
-    try {
-      ledgerReady = ociGrokBudgetReady(budgetPath);
-    } catch {
-      ledgerReady = false;
-    }
+    const ledgerReady = ociGrokBudgetStatusReady(budgetPath);
     const admitting = pause.allowed && ledgerReady;
     const summary: Record<string, unknown> = {
       pauseState: pause.state,

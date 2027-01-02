@@ -222,6 +222,12 @@ function writeOciGrokPause(budgetPath: string, paused: boolean): void {
 
     assertWritablePauseTarget(filePath);
     renameSync(tmpPath, filePath);
+    const dirFd = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
   } catch (error) {
     if (fd >= 0) {
       try {

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -348,6 +349,49 @@ async function expectPauseRefusal(response: Response, code: string, messagePatte
   expect(body.error?.code).toBe(code);
   expect(body.error?.message).toMatch(messagePattern);
 }
+
+it.each(["", ".continuity"])("keeps status and paused reservations read-only with a hot journal on %s", async (suffix) => {
+  const { budgetPath, pauseOciGrokGuard } = await setup();
+  const { OciGrokPauseError, reserveOciGrokCall } = await import("../src/oci-grok-budget.js");
+  const crashed = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE guard SET revision=revision+1; CREATE TABLE spill (data BLOB); INSERT INTO spill VALUES (zeroblob(100000));');
+    process.kill(process.pid, 'SIGKILL');
+  `, `${budgetPath}${suffix}`]);
+  expect(crashed.error).toBeUndefined();
+  expect(crashed.signal).toBe("SIGKILL");
+  const journal = `${budgetPath}${suffix}-journal`;
+  expect(readFileSync(journal).subarray(0, 8).toString("hex")).toBe("d9d505f920a163d7");
+  const files = [budgetPath, `${budgetPath}.continuity`, journal];
+  const before = files.map((path) => readFileSync(path));
+
+  const status = await run(["oci-grok", "status"]);
+  expect(status.exitCode).toBe(0);
+  expect(status.output).toContain("pauseState: active");
+  expect(status.output).toContain("ledgerReady: false");
+  expect(status.output).toContain("admitting: false");
+  expect(files.map((path) => readFileSync(path))).toEqual(before);
+
+  pauseOciGrokGuard(budgetPath);
+  expect(() => reserveOciGrokCall(budgetPath, "aetherops", 100)).toThrow(OciGrokPauseError);
+  expect(files.map((path) => readFileSync(path))).toEqual(before);
+});
+
+it.each(["-journal", "-wal", "-shm", ".continuity-journal", ".continuity-wal", ".continuity-shm"])(
+  "reports unavailable without touching a ledger with a %s sidecar",
+  async (suffix) => {
+    const { budgetPath } = await setup();
+    writeFileSync(`${budgetPath}${suffix}`, "recovery state", { mode: 0o600 });
+    const files = [budgetPath, `${budgetPath}.continuity`, `${budgetPath}${suffix}`];
+    const before = files.map((path) => readFileSync(path));
+    const status = await run(["oci-grok", "status"]);
+    expect(status.exitCode).toBe(0);
+    expect(status.output).toContain("ledgerReady: false");
+    expect(status.output).toContain("admitting: false");
+    expect(files.map((path) => readFileSync(path))).toEqual(before);
+  },
+);
 
 it("starts paused after init-budget, pauses and resumes live without recording anything as billed", async () => {
   const { gateway, budgetPath, upstreamRequests } = await setup(undefined, 200, true);
