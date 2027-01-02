@@ -200,20 +200,32 @@ budget. Set distinct random `OCI_GROK_AETHEROPS_KEY` and
 `OCI_GROK_PENTFORGE_KEY` values (at least 32 URL-safe characters). These are
 local bearer keys, not OCI credentials. Do not commit any settings or keys.
 
-Initialize the budget **once**, before the first billable use. In the same
-shell, start and stop only the process you launched:
+Initialize the budget **once**, before the first billable use. Initialization
+starts the guard in the **paused** state (`oci-grok-budget.sqlite.pause.json`
+with `{"paused":true}`), refusing every probe and Oracle Grok call with the
+reason and recording nothing as billed until you explicitly lift the pause. If
+the pause setting is missing, unreadable, or malformed, the guard also refuses
+fail-closed and says why. In the same shell, start and stop only the process
+you launched:
 
 ```sh
 llm-router-axi oci-grok init-budget
+llm-router-axi oci-grok status          # read back the paused state
+# When ready to allow billable calls:
+llm-router-axi oci-grok resume
 llm-router-axi oci-grok serve &
 gateway_pid=$!
+# Pause calls reversibly at any time without recording anything as billed:
+llm-router-axi oci-grok pause
 # When finished:
 kill -TERM "$gateway_pid"
 wait "$gateway_pid"
 ```
 
 Alternatively, run `llm-router-axi oci-grok serve` in the foreground and
-press Ctrl-C to stop it.
+press Ctrl-C to stop it. `pause`, `resume`, and `status` never modify the
+SQLite ledger or record anything as billed; `resume` is the only command that
+lifts the pause, and it never clears an irreversible freeze or billed floor.
 
 Use the same state directory for the lifetime of the credit budget. Keep
 `oci-grok-budget.sqlite` and its `.continuity` file together. Do not delete,

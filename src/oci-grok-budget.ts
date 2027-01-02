@@ -3,6 +3,28 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync } from
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import {
+  assertWritablePauseTarget,
+  OciGrokPauseError,
+  pauseOciGrokGuard,
+  pauseSettingPath,
+  readOciGrokPause,
+} from "./oci-grok-pause.js";
+
+export {
+  OciGrokLedgerUninitializedError,
+  OciGrokPauseError,
+  OciGrokPauseWriteError,
+  pauseOciGrokGuard,
+  pauseSettingPath,
+  readOciGrokPause,
+  resumeOciGrokGuard,
+  type OciGrokPauseActive,
+  type OciGrokPauseRefusal,
+  type OciGrokPauseRefusalCode,
+  type OciGrokPauseState,
+} from "./oci-grok-pause.js";
+
 export const OCI_GROK_LIMIT_MICROUSD = 90_000_000;
 
 export interface OciGrokTokens {
@@ -16,6 +38,7 @@ function continuityPath(path: string): string {
 }
 
 export function initializeOciGrokBudget(path: string): void {
+  assertWritablePauseTarget(pauseSettingPath(path));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // The continuity file's exclusive create prevents a lost count from becoming a fresh budget.
   closeSync(openSync(continuityPath(path), "wx", 0o600));
@@ -50,6 +73,7 @@ export function initializeOciGrokBudget(path: string): void {
     db.prepare("INSERT INTO main.guard VALUES (1, ?, 0, 0, 0)").run(identity);
     db.prepare("INSERT INTO continuity.guard VALUES (1, ?, 0)").run(identity);
   }, true);
+  pauseOciGrokGuard(path);
 }
 
 function writableFile(path: string) {
@@ -136,6 +160,8 @@ export function ociGrokBudgetReady(path: string): boolean {
 
 export function reserveOciGrokCall(path: string, project: string, cost: number): number | undefined {
   return withBudget(path, (db) => {
+    const pause = readOciGrokPause(path);
+    if (!pause.allowed) throw new OciGrokPauseError(pause);
     if (total(db) + cost > OCI_GROK_LIMIT_MICROUSD) return undefined;
     const result = db.prepare("INSERT INTO calls (time, project, cost_microusd) VALUES (?, ?, ?)")
       .run(new Date().toISOString(), project, cost);

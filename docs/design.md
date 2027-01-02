@@ -468,7 +468,24 @@ partial tokens.
 
 The ledger and its continuity file are initialized together; `serve` never
 creates or resets either. A missing, damaged or stale single file is a refusal,
-not an empty budget. A SQLite rollback transaction checks the matching ledger
+not an empty budget. Alongside the ledger, one reversible fail-closed pause
+setting (`oci-grok-budget.sqlite.pause.json`, private mode `0600`, strict JSON
+`{"paused":true|false}`) controls whether Oracle Grok calls are admitted.
+`oci-grok init-budget` writes the pause setting as `{"paused":true}` so a newly
+initialized guard admits no calls until explicitly lifted. Every gateway probe
+(`/health/liveliness`, `/v1/models`), chat request (`/v1/chat/completions`), and
+reservation transaction re-reads this setting from disk and refuses fail-closed
+with HTTP 503 (`x-should-retry: false`) and a cause code and message naming why
+whenever it is paused (`oci_grok_paused`), missing
+(`oci_grok_pause_setting_missing`), unreadable — including symlinks,
+non-regular files, or non-private permissions
+(`oci_grok_pause_setting_unreadable`) — or malformed
+(`oci_grok_pause_setting_malformed`). Only the explicit `oci-grok resume`
+command lifts the pause (and requires an initialized ledger); `oci-grok pause`
+re-enables it reversibly, and `oci-grok status` reads back the pause state and
+ledger readiness without mutating state. Pausing, resuming, reading status, and
+pause-setting refusals never modify the SQLite ledger or its continuity file,
+never unfreeze an irreversibly frozen ledger, and record nothing as billed. A SQLite rollback transaction checks the matching ledger
 revision and commits the reservation and next revision across both files
 before OCI is contacted. It counts both outstanding reservations and settled
 charges toward one $90 limit. A second transaction replaces the reservation
