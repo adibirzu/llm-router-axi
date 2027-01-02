@@ -4,18 +4,31 @@ import { join } from "node:path";
 import { AxiError } from "axi-sdk-js";
 
 import { stateDir } from "../policy/index.js";
-import { toon } from "../render.js";
-import { ociGrokBudgetReady, recordOciGrokBilled } from "../oci-grok-budget.js";
+import { helpBlock, toon } from "../render.js";
+import {
+  ociGrokBudgetReady,
+  ociGrokBudgetStatusReady,
+  OciGrokLedgerUninitializedError,
+  pauseOciGrokGuard,
+  readOciGrokPause,
+  recordOciGrokBilled,
+  resumeOciGrokGuard,
+} from "../oci-grok-budget.js";
 import { createOciGrokGateway, initializeOciGrokBudget } from "../oci-grok-gateway.js";
 import { ociGrokTransport } from "../oci-grok-transport.js";
 
 const LISTENER = "127.0.0.1";
 const PORT = 4000;
 
-const HELP = `usage: llm-router-axi oci-grok <init-budget|record-billed|serve>
-description: Serve the existing OpenCode OCI Grok route with a shared $90 lifetime budget.
-commands[3]:
-  init-budget   create the private ledger once; never overwrite an existing ledger
+const SUBCOMMANDS = new Set(["init-budget", "pause", "resume", "status", "record-billed", "serve"]);
+
+const HELP = `usage: llm-router-axi oci-grok <init-budget|pause|resume|status|record-billed|serve>
+description: Serve the existing OpenCode OCI Grok route with a shared $90 lifetime budget and reversible fail-closed pause.
+commands[6]:
+  init-budget   create the private ledger once in the paused state; never overwrite an existing ledger
+  pause         reversibly pause every Oracle Grok call without recording anything as billed
+  resume        explicitly lift the pause so calls can be admitted; never modifies billed spend or freezes
+  status        read back the pause setting and ledger readiness without mutating state
   record-billed --usd <cumulative-usd>   raise the billed floor of a stopped, restored ledger
   serve         listen in the foreground on 127.0.0.1:4000; press Ctrl-C to stop
 settings:
@@ -26,6 +39,9 @@ settings:
   OCI_GROK_PYTHON        interpreter with OCI SDK and requests (default python3)
 examples:
   llm-router-axi oci-grok init-budget
+  llm-router-axi oci-grok status
+  llm-router-axi oci-grok pause
+  llm-router-axi oci-grok resume
   llm-router-axi oci-grok record-billed --usd 85.50
   llm-router-axi oci-grok serve
 `;
@@ -33,8 +49,7 @@ examples:
 export async function ociGrokCommand(args: string[]): Promise<string> {
   const [command, ...rest] = args;
   if ((args.length === 1 && command === "--help") ||
-      (rest.length === 1 && rest[0] === "--help" &&
-        (command === "init-budget" || command === "record-billed" || command === "serve"))) return HELP;
+      (rest.length === 1 && rest[0] === "--help" && command !== undefined && SUBCOMMANDS.has(command))) return HELP;
   const budgetPath = join(stateDir(), "oci-grok-budget.sqlite");
   if (command === "record-billed") {
     const [flag, amount] = rest;
@@ -51,13 +66,76 @@ export async function ociGrokCommand(args: string[]): Promise<string> {
       throw new AxiError("could not record billed spend in the existing ledger", "OCI_GROK_BUDGET_UNAVAILABLE");
     }
   }
-  if (rest.length > 0 || (command !== "init-budget" && command !== "serve")) {
+  if (rest.length > 0 || command === undefined || !SUBCOMMANDS.has(command)) {
     throw new AxiError("expected exactly one OCI Grok operation", "VALIDATION_ERROR", [HELP]);
+  }
+  if (command === "pause") {
+    try {
+      const pause = pauseOciGrokGuard(budgetPath);
+      return toon(
+        { paused: true, pauseState: pause.state, code: pause.code, reason: pause.message },
+        helpBlock(["Run `llm-router-axi oci-grok resume` to lift the pause"]),
+      );
+    } catch {
+      throw new AxiError("could not write OCI Grok pause setting", "OCI_GROK_PAUSE_UNAVAILABLE");
+    }
+  }
+  if (command === "resume") {
+    try {
+      const active = resumeOciGrokGuard(budgetPath);
+      return toon(
+        { paused: false, pauseState: active.state },
+        helpBlock([
+          "Run `llm-router-axi oci-grok status` to check guard state",
+          "Run `llm-router-axi oci-grok pause` to pause every Oracle Grok call",
+        ]),
+      );
+    } catch (error) {
+      if (error instanceof OciGrokLedgerUninitializedError) {
+        throw new AxiError(
+          "OCI Grok ledger is not initialized; run `llm-router-axi oci-grok init-budget` first",
+          "OCI_GROK_BUDGET_UNAVAILABLE",
+        );
+      }
+      throw new AxiError("could not lift OCI Grok pause setting", "OCI_GROK_PAUSE_UNAVAILABLE");
+    }
+  }
+  if (command === "status") {
+    const pause = readOciGrokPause(budgetPath);
+    const ledgerReady = ociGrokBudgetStatusReady(budgetPath);
+    const admitting = pause.allowed && ledgerReady;
+    const summary: Record<string, unknown> = {
+      pauseState: pause.state,
+      admitting,
+      ledgerReady,
+    };
+    if (!pause.allowed) {
+      summary.code = pause.code;
+      summary.reason = pause.message;
+    } else if (!ledgerReady) {
+      summary.code = "budget_unavailable";
+      summary.reason = "OCI Grok ledger is unavailable or at its lifetime limit";
+    }
+    const nextSteps = !pause.allowed
+      ? pause.state === "paused"
+        ? ["Run `llm-router-axi oci-grok resume` to lift the pause"]
+        : [
+            "Run `llm-router-axi oci-grok pause` to write an explicit paused setting",
+            "Run `llm-router-axi oci-grok resume` to lift the pause and allow calls",
+          ]
+      : ["Run `llm-router-axi oci-grok pause` to pause every Oracle Grok call"];
+    return toon(summary, helpBlock(nextSteps));
   }
   if (command === "init-budget") {
     try {
       initializeOciGrokBudget(budgetPath);
-      return toon({ initialized: true, lifetimeLimitUsd: 90 });
+      return toon(
+        { initialized: true, lifetimeLimitUsd: 90, paused: true, pauseState: "paused" },
+        helpBlock([
+          "Run `llm-router-axi oci-grok status` to read back the paused state",
+          "Run `llm-router-axi oci-grok resume` when ready to allow Oracle Grok calls",
+        ]),
+      );
     } catch {
       throw new AxiError("could not create a new OCI Grok ledger; no existing ledger was overwritten", "OCI_GROK_BUDGET_UNAVAILABLE");
     }

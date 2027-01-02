@@ -468,7 +468,37 @@ partial tokens.
 
 The ledger and its continuity file are initialized together; `serve` never
 creates or resets either. A missing, damaged or stale single file is a refusal,
-not an empty budget. A SQLite rollback transaction checks the matching ledger
+not an empty budget. Alongside the ledger, one reversible fail-closed pause
+setting (`${budgetPath}.pause.json`) controls whether Oracle Grok calls are
+admitted. The writer emits `{"paused":true}` or `{"paused":false}` with a
+trailing newline and mode `0600`, syncing a temporary file before renaming it
+and syncing the containing directory before reporting success. It refuses
+symlinks and non-regular targets. The reader accepts only owner-readable private
+regular files (mode `0400` or `0600`) and at most 1024 bytes of valid UTF-8
+without a BOM. JSON whitespace is allowed, but the object must contain exactly
+one literal `"paused"` key with a boolean value; duplicate or extra keys,
+escaped key spellings, wrong types, and invalid JSON are malformed.
+`oci-grok init-budget` writes the pause setting as `{"paused":true}` so a newly
+initialized guard admits no calls until explicitly lifted. After authentication,
+gateway probes (`/health/liveliness`, `/v1/models`) and chat requests
+(`/v1/chat/completions`) re-read this setting from disk and refuse fail-closed
+with HTTP 503 (`x-should-retry: false`) and a cause code and message naming why
+whenever it is paused (`oci_grok_paused`), missing
+(`oci_grok_pause_setting_missing`), unreadable — including symlinks,
+non-regular files, or non-private permissions
+(`oci_grok_pause_setting_unreadable`) — or malformed
+(`oci_grok_pause_setting_malformed`). Only the explicit `oci-grok resume`
+command lifts the pause and requires the ledger and continuity paths to be
+regular files; this does not establish ledger readiness. `oci-grok pause`
+re-enables it reversibly, even before initialization. `oci-grok status` reads
+back the pause state and ledger readiness without mutating state; readiness
+is false when SQLite journal, WAL, or shared-memory sidecars exist, so status
+does not attempt recovery. Restarts and the other commands never lift the pause.
+Reservations check the setting before opening SQLite and again inside
+`BEGIN IMMEDIATE`. Pausing, resuming, reading status, and
+pause-setting refusals never modify the SQLite ledger or its continuity file,
+never unfreeze an irreversibly frozen ledger, and record nothing as billed.
+A SQLite rollback transaction checks the matching ledger
 revision and commits the reservation and next revision across both files
 before OCI is contacted. It counts both outstanding reservations and settled
 charges toward one $90 limit. A second transaction replaces the reservation

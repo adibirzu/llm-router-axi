@@ -2,10 +2,13 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
 import {
-  freezeOciGrokBudget, ociGrokBudgetReady, reserveOciGrokCall, settleOciGrokCall, type OciGrokTokens,
+  freezeOciGrokBudget, ociGrokBudgetReady, OciGrokPauseError, readOciGrokPause, reserveOciGrokCall, settleOciGrokCall,
+  type OciGrokPauseRefusal, type OciGrokTokens,
 } from "./oci-grok-budget.js";
 
-export { initializeOciGrokBudget } from "./oci-grok-budget.js";
+export {
+  initializeOciGrokBudget, pauseOciGrokGuard, pauseSettingPath, readOciGrokPause, resumeOciGrokGuard,
+} from "./oci-grok-budget.js";
 
 const MODEL = "xai.grok-4.7";
 const CONTEXT_TOKENS = 500_000;
@@ -49,8 +52,12 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
   }
 }
 
-function refuse(res: ServerResponse, status: number, code: string): void {
-  send(res, status, { error: { code, message: code } });
+function refuse(res: ServerResponse, status: number, code: string, message: string = code, headers: Record<string, string> = {}): void {
+  send(res, status, { error: { code, message } }, headers);
+}
+
+function refusePause(res: ServerResponse, pause: OciGrokPauseRefusal): void {
+  refuse(res, 503, pause.code, pause.message, { "x-should-retry": "false" });
 }
 
 function refuseForwarded(res: ServerResponse, code: string): void {
@@ -229,12 +236,16 @@ export function createOciGrokGateway(options: OciGrokGatewayOptions) {
     if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.origin !== undefined) return refuse(res, 403, "loopback_only");
     if (req.method === "GET" && (req.url === "/health/liveliness" || req.url === "/v1/models")) {
       if (![keys.aetherops, keys.pentforge].some((key) => matches(req.headers.authorization, key))) return refuse(res, 403, "project_not_allowed");
+      const pause = readOciGrokPause(budgetPath);
+      if (!pause.allowed) return refusePause(res, pause);
       if (frozen || !ociGrokBudgetReady(budgetPath)) return refuse(res, 503, "budget_unavailable");
       return req.url === "/v1/models" ? send(res, 200, { object: "list", data: [{ id: MODEL, object: "model" }] }) : send(res, 200, { status: "ok" });
     }
     if (req.method !== "POST" || req.url !== "/v1/chat/completions") return refuse(res, 404, "route_not_found");
     const scope = project(req.headers["x-llm-router-project"]);
     if (!scope || !matches(req.headers.authorization, keys[scope])) return refuse(res, 403, "project_not_allowed");
+    const pause = readOciGrokPause(budgetPath);
+    if (!pause.allowed) return refusePause(res, pause);
     const body = await readJson(req);
     if (!body) return refuse(res, 400, "invalid_chat_request");
     if (body.model !== MODEL) return refuse(res, 400, "unknown_model_or_price");
@@ -248,7 +259,13 @@ export function createOciGrokGateway(options: OciGrokGatewayOptions) {
     // OCI publishes a context ceiling, not a byte-to-token bound for its Grok message/tool framing.
     // Reserve that ceiling rather than assume that locally counted bytes safely bound billed input.
     const cost = CONTEXT_TOKENS * PRIORITY_LONG.input + output * PRIORITY_LONG.output;
-    const id = reserveOciGrokCall(budgetPath, scope, cost);
+    let id: number | undefined;
+    try {
+      id = reserveOciGrokCall(budgetPath, scope, cost);
+    } catch (error) {
+      if (error instanceof OciGrokPauseError) return refusePause(res, error.pause);
+      throw error;
+    }
     if (id === undefined) return refuse(res, 429, "budget_limit");
     let upstreamResult: Awaited<ReturnType<typeof upstream>>;
     try {

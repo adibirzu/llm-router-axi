@@ -92,12 +92,17 @@ For explicit OCI Grok use, declare an OpenCode candidate with
 and \`allowedModels: ["oci-grok/xai.grok-4.7"]\`. The
 \`llm-router-axi oci-grok serve\` listener requires an explicitly initialized
 lifetime ledger, OCI settings, and a matching \`x-llm-router-project\` header
-and local bearer key for \`aetherops\` or \`pentforge\`. Use the README's
-worktree configuration and keep this model out of automatic source-code
-fallbacks. Admission still checks gateway health, the listed model, readable
-OpenCode workers below the cap and the provider cooldown. The gateway checks
-and reserves against the shared $90 total on every call; OpenCode Go quota is
-independent.
+and local bearer key for \`aetherops\` or \`pentforge\`. A reversible
+fail-closed pause setting (\`oci-grok-budget.sqlite.pause.json\`) starts
+paused on \`oci-grok init-budget\`, refuses every probe and Oracle Grok call
+with the cause whenever paused, missing, unreadable or malformed, records
+nothing as billed, and is lifted only by \`llm-router-axi oci-grok resume\`
+(use \`oci-grok pause\` to re-pause and \`oci-grok status\` to read it back).
+Use the README's worktree configuration and keep this model out of automatic
+source-code fallbacks. Admission still checks gateway health, the listed model,
+readable OpenCode workers below the cap and the provider cooldown. The gateway
+checks and reserves against the shared $90 total on every call; OpenCode Go
+quota is independent.
 
 For an OpenCode Console connection, declare \`provider: "opencode-custom"\`
 and \`customProvider: "venice"\` on the OpenCode candidate for

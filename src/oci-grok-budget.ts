@@ -3,6 +3,28 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync } from
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import {
+  assertWritablePauseTarget,
+  OciGrokPauseError,
+  pauseOciGrokGuard,
+  pauseSettingPath,
+  readOciGrokPause,
+} from "./oci-grok-pause.js";
+
+export {
+  OciGrokLedgerUninitializedError,
+  OciGrokPauseError,
+  OciGrokPauseWriteError,
+  pauseOciGrokGuard,
+  pauseSettingPath,
+  readOciGrokPause,
+  resumeOciGrokGuard,
+  type OciGrokPauseActive,
+  type OciGrokPauseRefusal,
+  type OciGrokPauseRefusalCode,
+  type OciGrokPauseState,
+} from "./oci-grok-pause.js";
+
 export const OCI_GROK_LIMIT_MICROUSD = 90_000_000;
 
 export interface OciGrokTokens {
@@ -16,6 +38,7 @@ function continuityPath(path: string): string {
 }
 
 export function initializeOciGrokBudget(path: string): void {
+  assertWritablePauseTarget(pauseSettingPath(path));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // The continuity file's exclusive create prevents a lost count from becoming a fresh budget.
   closeSync(openSync(continuityPath(path), "wx", 0o600));
@@ -50,6 +73,7 @@ export function initializeOciGrokBudget(path: string): void {
     db.prepare("INSERT INTO main.guard VALUES (1, ?, 0, 0, 0)").run(identity);
     db.prepare("INSERT INTO continuity.guard VALUES (1, ?, 0)").run(identity);
   }, true);
+  pauseOciGrokGuard(path);
 }
 
 function writableFile(path: string) {
@@ -134,8 +158,47 @@ export function ociGrokBudgetReady(path: string): boolean {
   });
 }
 
+export function ociGrokBudgetStatusReady(path: string): boolean {
+  const databases: DatabaseSync[] = [];
+  try {
+    const files = [path, continuityPath(path)];
+    for (const file of files) {
+      writableFile(file);
+      for (const suffix of ["-journal", "-wal", "-shm"]) {
+        try {
+          lstatSync(`${file}${suffix}`);
+          return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+    }
+    for (const file of files) {
+      const db = new DatabaseSync(file, { readOnly: true });
+      databases.push(db);
+      db.exec("BEGIN");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete" ||
+          db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") return false;
+    }
+    const [budget, continuity] = databases;
+    const guard = budget.prepare("SELECT id, identity, revision FROM guard WHERE id = 1").get();
+    const witness = continuity.prepare("SELECT id, identity, revision FROM guard WHERE id = 1").get();
+    if (!guard || !witness || guard.id !== witness.id || guard.identity !== witness.identity ||
+        guard.revision !== witness.revision) return false;
+    return total(budget) < OCI_GROK_LIMIT_MICROUSD;
+  } catch {
+    return false;
+  } finally {
+    for (const db of databases.reverse()) db.close();
+  }
+}
+
 export function reserveOciGrokCall(path: string, project: string, cost: number): number | undefined {
+  const pause = readOciGrokPause(path);
+  if (!pause.allowed) throw new OciGrokPauseError(pause);
   return withBudget(path, (db) => {
+    const pause = readOciGrokPause(path);
+    if (!pause.allowed) throw new OciGrokPauseError(pause);
     if (total(db) + cost > OCI_GROK_LIMIT_MICROUSD) return undefined;
     const result = db.prepare("INSERT INTO calls (time, project, cost_microusd) VALUES (?, ?, ?)")
       .run(new Date().toISOString(), project, cost);
