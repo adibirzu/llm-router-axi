@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, expect, it } from "vitest";
@@ -392,6 +392,32 @@ it.each(["-journal", "-wal", "-shm", ".continuity-journal", ".continuity-wal", "
     expect(files.map((path) => readFileSync(path))).toEqual(before);
   },
 );
+
+it.skipIf(process.getuid?.() === 0)("reports unavailable when the state directory is not writable", async () => {
+  const { budgetPath } = await setup();
+  const { reserveOciGrokCall } = await import("../src/oci-grok-budget.js");
+  const files = [budgetPath, `${budgetPath}.continuity`];
+  const before = files.map((path) => readFileSync(path));
+  const directory = dirname(budgetPath);
+  chmodSync(directory, 0o500);
+  try {
+    const status = await run(["oci-grok", "status"]);
+    expect(status.exitCode).toBe(0);
+    expect(status.output).toContain("pauseState: active");
+    expect(status.output).toContain("ledgerReady: false");
+    expect(status.output).toContain("admitting: false");
+    expect(() => reserveOciGrokCall(budgetPath, "aetherops", 100)).toThrow();
+    expect(files.map((path) => readFileSync(path))).toEqual(before);
+  } finally {
+    chmodSync(directory, 0o700);
+  }
+  const restored = await run(["oci-grok", "status"]);
+  expect(restored.exitCode).toBe(0);
+  expect(restored.output).toContain("ledgerReady: true");
+  expect(restored.output).toContain("admitting: true");
+  expect(files.map((path) => readFileSync(path))).toEqual(before);
+  expect(reserveOciGrokCall(budgetPath, "aetherops", 100)).toBeTypeOf("number");
+});
 
 it("starts paused after init-budget, pauses and resumes live without recording anything as billed", async () => {
   const { gateway, budgetPath, upstreamRequests } = await setup(undefined, 200, true);

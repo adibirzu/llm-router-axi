@@ -163,8 +163,7 @@ export function ociGrokBudgetStatusReady(path: string): boolean {
   try {
     const files = [path, continuityPath(path)];
     for (const file of files) {
-      const stat = lstatSync(file);
-      if (!stat.isFile() || (stat.mode & 0o277) !== 0o200) return false;
+      writableFile(file);
       for (const suffix of ["-journal", "-wal", "-shm"]) {
         try {
           lstatSync(`${file}${suffix}`);
